@@ -1,0 +1,131 @@
+{
+  "version": "4.1.140.8cc86230",
+  "mode": "strict, private project copy",
+  "documents": [
+    {
+      "document": "PCB",
+      "edits": {
+        "preferenceConfig": 1,
+        "display": 4
+      },
+      "before": {
+        "error": 5,
+        "warning": 0,
+        "info": 1,
+        "byCode": {
+          "SCHEMA_REQUIRED": 5,
+          "REF_UNVERIFIABLE": 1
+        }
+      },
+      "after": {
+        "error": 0,
+        "warning": 0,
+        "info": 1,
+        "byCode": {
+          "REF_UNVERIFIABLE": 1
+        }
+      }
+    },
+    {
+      "document": "sheet-1",
+      "edits": {
+        "blob_reference": 1,
+        "strikeout": 8,
+        "canvas": 1
+      },
+      "before": {
+        "error": 9,
+        "warning": 1,
+        "info": 1,
+        "byCode": {
+          "REF_DANGLING": 1,
+          "SCHEMA_REQUIRED": 8,
+          "COMPANION_MISSING": 1,
+          "REF_UNVERIFIABLE": 1
+        }
+      },
+      "after": {
+        "error": 0,
+        "warning": 0,
+        "info": 1,
+        "byCode": {
+          "REF_UNVERIFIABLE": 1
+        }
+      }
+    },
+    {
+      "document": "sheet-2",
+      "edits": {
+        "blob_reference": 1,
+        "strikeout": 14,
+        "canvas": 1
+      },
+      "before": {
+        "error": 15,
+        "warning": 1,
+        "info": 1,
+        "byCode": {
+          "REF_DANGLING": 1,
+          "SCHEMA_REQUIRED": 14,
+          "COMPANION_MISSING": 1,
+          "REF_UNVERIFIABLE": 1
+        }
+      },
+      "after": {
+        "error": 0,
+        "warning": 0,
+        "info": 1,
+        "byCode": {
+          "REF_UNVERIFIABLE": 1
+        }
+      }
+    },
+    {
+      "document": "sheet-3",
+      "edits": {
+        "blob_reference": 1,
+        "strikeout": 4,
+        "canvas": 1
+      },
+      "before": {
+        "error": 5,
+        "warning": 1,
+        "info": 1,
+        "byCode": {
+          "REF_DANGLING": 1,
+          "SCHEMA_REQUIRED": 4,
+          "COMPANION_MISSING": 1,
+          "REF_UNVERIFIABLE": 1
+        }
+      },
+      "after": {
+        "error": 0,
+        "warning": 0,
+        "info": 1,
+        "byCode": {
+          "REF_UNVERIFIABLE": 1
+        }
+      }
+    }
+  ],
+  "network_check": {
+    "pages": 3,
+    "schematic_parts": 73,
+    "pcb_parts": 73,
+    "single_part_fallbacks": 53,
+    "matched_pins": 267,
+    "issues": 0
+  },
+  "source_unchanged": true,
+  "swap": {
+    "preview": false,
+    "published": true,
+    "passed": true,
+    "files_changed": 2,
+    "bom_changes": 0,
+    "matched_pins": 267,
+    "final_errors": 0,
+    "final_warnings": 0,
+    "final_info": 4
+  }
+}
