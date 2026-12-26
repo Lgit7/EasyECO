@@ -1,0 +1,97 @@
+"""Publish a verified project copy, never edit the input directory."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+import sys
+
+from edit import prepare
+from native import read
+
+
+def publish(stage, dest):
+    # Windows rename already rejects existing directories. On POSIX an
+    # ordinary rename can silently replace an empty destination.
+    if os.name == "nt":
+        stage.rename(dest)
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(dest), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(stage), os.fsencode(dest), 4)
+    else:
+        raise OSError("no atomic no-replace rename available")
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def manifest(root):
+    result = {}
+    for path in root.rglob("*"):
+        info = path.lstat()
+        if path.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("linked project entries are unsupported")
+        if path.is_dir():
+            if path.name == ".git":
+                raise ValueError("select a dedicated EDA project directory")
+            continue
+        if not path.is_file():
+            raise ValueError("special project entries are unsupported")
+        with path.open("rb") as stream:
+            result[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
+def apply(index, proposal, destination, planner, verifier):
+    index = Path(index).resolve(strict=True)
+    source = index.parent
+    dest = Path(destination).absolute()
+    if os.path.lexists(dest) or dest.resolve().is_relative_to(source):
+        raise ValueError("output must be a new directory outside the source")
+    if index.suffix != ".eprj3" or len(list(source.glob("*.eprj3"))) != 1:
+        raise ValueError("select a dedicated single-project folder")
+    if source == source.parent:
+        raise ValueError("invalid source root")
+    if not dest.parent.is_dir():
+        raise ValueError("output parent must exist")
+    initial = manifest(source)
+    if planner(read(index), proposal["target"], proposal["mapping"]) != proposal:
+        raise ValueError("stale or modified plan")
+    with tempfile.TemporaryDirectory(prefix=".easyeco-", dir=dest.parent) as tmp:
+        stage = Path(tmp)/"project"
+        shutil.copytree(source, stage, symlinks=True)
+        if manifest(stage) != initial:
+            raise ValueError("source changed during copy")
+        candidate = stage/index.name
+        docs = prepare(candidate, proposal)
+        expected = dict(initial)
+        for doc in docs:
+            key = doc.path.relative_to(stage).as_posix()
+            raw = b"".join(doc.changes.get(i, line) for i, line in enumerate(doc.lines))
+            expected[key] = hashlib.sha256(raw).hexdigest()
+            doc.save()
+        result = verifier(index, candidate, proposal)
+        if not result["passed"]:
+            return dict(published=False, passed=False, verification=result)
+        if manifest(stage) != expected or manifest(source) != initial:
+            raise ValueError("unexpected staged changes or concurrent source edit")
+        report = dict(plan=proposal, verification=result,
+                      changes={k:dict(before=v,after=expected[k]) for k,v in initial.items()
+                               if v != expected[k]}, status="candidate; native ERC/DRC required")
+        name = "easyeco-report.json"
+        version = 1
+        while (stage/name).exists():
+            version += 1
+            name = f"easyeco-report-{version}.json"
+        with (stage/name).open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, sort_keys=True)
+        if os.path.lexists(dest):
+            raise FileExistsError("output appeared during validation")
+        publish(stage, dest)
+    return dict(published=True, passed=True, project=str(dest/index.name), report_file=str(dest/name), **report)

@@ -1,4 +1,4 @@
-"""Read-only ECO planner and regression checker."""
+"""ECO project editor, planner and regression checker."""
 import argparse
 import json
 import sys
@@ -7,6 +7,7 @@ from pathlib import Path
 from crosscheck import audit, impact
 from native import decode, digest, read
 from review import review
+from transaction import apply
 
 
 def fingerprint(board):
@@ -77,13 +78,18 @@ def verify(before_path, after_path, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
-    for command, fields in {"impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
+    for command, fields in {"apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
         for field in fields:
             parser.add_argument(field)
     args = cli.parse_args()
     try:
+        if args.action == "apply":
+            proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
+            result = apply(args.before, proposal, args.destination, plan, verify)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["passed"] else 1
         if args.action in ("audit", "impact"):
             result = audit(args.before) if args.action == "audit" else impact(args.before, args.target)
             print(json.dumps(result, indent=2, sort_keys=True))
