@@ -56,3 +56,16 @@ audit 从 sch 下各页嵌入的 SYMBOL 读取脚号及坐标，按实例位置�
 本机四页工程抽查中，42 个位号和 137 个引脚网络名匹配。25 个实例的 partId 与符号中唯一一组引脚的 partId 不同，按唯一组匹配，详见 single_part_fallback 标记。多组不做该推断。
 
 限制包括单板、平坦命名空间、同名标签视为同一网络、按页读取嵌入符号。镜像、非直角、无标签、只接到线段中部或无可比 PCB 网络的引脚可能返回 unresolved。多单元重复位号会拒绝解析。工具未计算分层网络、电气连通性或间接影响。请结合 EDA 原生网表复核。
+
+## 联合验收
+
+运行 `python demo.py` 在临时目录生成四组独立的合成记录，逐行输出 JSON。两端都按计划换脚时 both 通过。仅改 PCB、仅改原理图、两端均保持旧接法时 pcb_only、sch_only、unchanged 都被拒绝。临时目录自动清理，脚本只处理仓库内的固定样例。
+
+对已保存的单板工程副本可执行以下命令。请在检查期间停止编辑并保持文件稳定。
+
+```sh
+python easyeco.py plan old/board.eprj3 J1 examples/map.json > proposal.json
+python easyeco.py verify old/board.eprj3 new/board.eprj3 proposal.json
+```
+
+示例映射只适用于要互换 1、2 脚的双脚器件。verify 联合核对原版与新版的跨文档一致性、PCB 回归结果、目标原理图脚号、其他位号的已提取信息。当前联合模式要求目标封装保持不变，并保留单单元推断标记供人工复核。修改封装须另行审查。通过不表示物理布线或器件选型已验证。计划中的摘要只覆盖所提取的 PCB 字段，原理图比较不含图形位置和导线形状。

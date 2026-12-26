@@ -50,11 +50,35 @@ def check(before, after, proposal):
                 errors=errors, passed=not errors)
 
 
+def verify(before_path, after_path, proposal):
+    """Compare two saved projects against an independent PCB proposal."""
+    before, after = read(before_path), read(after_path)
+    pcb = check(before, after, proposal)
+    original, candidate = audit(before_path), audit(after_path)
+    target = proposal["target"]
+    errors = list(pcb["errors"])
+    for label, report in (("baseline", original), ("candidate", candidate)):
+        if not report["passed"]:
+            errors.append(f"{label} schematic/PCB mismatch or insufficient evidence")
+    actual = candidate["schematic"].get(target, {}).get("pins")
+    if actual != proposal["approved"]:
+        errors.append(f"schematic pin map: {target}")
+    if before["parts"][target]["footprint"] != after["parts"].get(target, {}).get("footprint"):
+        errors.append("target footprint change needs separate approval")
+    for ref, old in original["schematic"].items():
+        if ref != target and candidate["schematic"].get(ref) != old:
+            errors.append(f"protected schematic entry: {ref}")
+    return dict(passed=not errors, target=target, errors=errors, pcb=pcb,
+                schematic_observed=actual,
+                baseline={k: original[k] for k in ("summary","issues")},
+                candidate={k: candidate[k] for k in ("summary","issues")})
+
+
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
     for command, fields in {"impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
-                            "check": ["before","after","proposal"]}.items():
+                            "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
         for field in fields:
             parser.add_argument(field)
@@ -62,6 +86,10 @@ def main():
     try:
         if args.action in ("audit", "impact"):
             result = audit(args.before) if args.action == "audit" else impact(args.before, args.target)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["passed"] else 1
+        if args.action == "verify":
+            result = verify(args.before, args.after, decode(Path(args.proposal).read_text(encoding="utf-8-sig")))
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["passed"] else 1
         before = read(args.before)
