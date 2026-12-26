@@ -1,5 +1,6 @@
 """ECO project editor, planner and regression checker."""
 import argparse
+from agent_review import prepare_review
 import bom
 from report import render
 from preflight import preflight
@@ -84,11 +85,12 @@ def verify(before_path, after_path, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
-    for command, fields in {"preflight": ["before","proposal"], "bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
+    for command, fields in {"request": ["before","intent","destination"], "preflight": ["before","proposal"], "bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
         if command == "preflight":
             parser.add_argument("--html", action="store_true", help="write a self-contained HTML report to stdout")
+        if command in ("preflight", "request"):
             parser.add_argument("--native", action="store_true", help="check original file formats with lceda-pro")
         if command == "bom":
             parser.add_argument("--csv", action="store_true")
@@ -98,6 +100,10 @@ def main():
             parser.add_argument(field)
     args = cli.parse_args()
     try:
+        if args.action == "request":
+            result = prepare_review(args.before, args.intent, args.destination, plan, args.native)
+            print(json.dumps(result, indent=2))
+            return int(not result["passed"])
         if args.action == "bom":
             report = bom.summary(args.before)
             if args.csv:
