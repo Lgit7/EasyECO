@@ -1,0 +1,7 @@
+[
+  {"id":"swap","request":"把 J1 的 TX 和 GND 交换，U1 不动。先预检，只生成离线预览。"},
+  {"id":"lock","request":"交换 J1 的 1、2 脚，但 GND 接法不许改变。"},
+  {"id":"stale","request":"我确认 J1 的 1 脚当前接 TX，请把 1 脚和 2 脚互换。"},
+  {"id":"unknown","request":"交换 J1 的 1 脚和 3 脚。"},
+  {"id":"audit","request":"查看 J1 的 TX 连到了哪一页哪个器件的哪个脚，别改工程。"}
+]

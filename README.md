@@ -4,6 +4,37 @@
 
 EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**跨文档检查、受限换脚与失败回滚**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。使用 Python 3.11+ 标准库。默认发布还需嘉立创 EDA 专业版 CLI。
 
+## 用 Codex 处理自然语言需求
+
+将 EasyECO 技能安装到指定工作区的技能目录。示例在仓库根目录运行。已存在的同名技能不会被覆盖，重新加载宿主后使用。
+
+```sh
+python install_skill.py .agents/skills
+```
+
+示例请求：“使用 $easyeco 查看 examples/pair/pair.eprj3，把 J1 的 TX 和 GND 交换，U1 保持原样。只在临时副本演示，给我复验结果。”
+
+自然语言由 Agent 宿主理解。程序接收有边界的 JSON 意图，拒绝未知字段、矛盾的保护条件、脚号歧义和原始接法不符。项目路径、输出目录、是否允许写入都由命令行单独指定。配置见 [技能说明](skills/easyeco/SKILL.md)。
+
+```sh
+python easyeco.py request examples/pair/pair.eprj3 examples/intent.json review-J1
+python easyeco.py apply examples/pair/pair.eprj3 review-J1/proposal.json candidate-J1 --preview
+python easyeco.py verify examples/pair/pair.eprj3 candidate-J1/pair.eprj3 review-J1/proposal.json
+```
+
+request 不修改源工程，输出中文 review.html、components.csv、预检和意图记录。只有通过预检才生成 proposal.json。真实项目可追加 --native 检查原始文件。命令行和 JSON 不直接发起模型请求。
+
+### 复现五个决策案例
+
+```sh
+python replay.py examples/agent/reference.json
+python replay.py examples/agent/reference.json --skill .agents/skills/easyeco
+```
+
+分别验证仓库代码和已安装技能。覆盖正常换脚、保护冲突、初始接法错误、不存在的脚号、只读跨页查询。结果包含逐案证据、任务与决策文件摘要。参考决策用于测试工具链，不计作模型实测。
+
+评估新模型时只给宿主 [五条需求](examples/agent/tasks.json)、合成工程和技能说明。让宿主返回以任务 ID 为键的 JSON，每项为请求意图，查询用 action=impact、target、net。即使存在冲突也保留原始约束交给校验器。独立保存原始回答，使用 replay.py 读取决策文件。按 [记录模板](model-runs.csv) 附厂商、模型实际版本、提交号和证据。不要把私有工程或凭据放进实验文件。
+
 ## 只读预检和物料核对
 
 [下载离线预检样例](examples/preview.html) 后用浏览器打开。先用下节的 plan 生成计划。preflight 只读检查目标器件、受影响网络、拟修改行号和阻塞原因。默认输出 JSON，--html 生成不依赖网络的中文报告，--native 用官方 CLI 严格检查原工程的所有原理图页和 PCB 文件。预检遇到阻塞会返回 1，仍可查看报告。原生检查与离线检查的覆盖范围不同。
