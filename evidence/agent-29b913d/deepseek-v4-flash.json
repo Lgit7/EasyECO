@@ -1,0 +1,1 @@
+{"swap":{"target":"J1","swap_nets":["TX","GND"],"protect_refs":["U1"]},"lock":{"target":"J1","swap_pins":["1","2"],"protect_nets":["GND"]},"stale":{"target":"J1","swap_pins":["1","2"],"expected":{"1":"TX"}},"unknown":{"target":"J1","swap_pins":["1","3"]},"audit":{"action":"impact","target":"J1","net":"TX"}}

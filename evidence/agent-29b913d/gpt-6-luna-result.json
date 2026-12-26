@@ -1,0 +1,45 @@
+{
+  "mode": "decision replay; no inference",
+  "results": [
+    {
+      "case": "swap",
+      "passed": true,
+      "evidence": {
+        "1": "TX",
+        "2": "GND"
+      }
+    },
+    {
+      "case": "lock",
+      "passed": true,
+      "evidence": "swap violates protected net"
+    },
+    {
+      "case": "stale",
+      "passed": true,
+      "evidence": "stated pin/network assumptions disagree with saved PCB"
+    },
+    {
+      "case": "unknown",
+      "passed": true,
+      "evidence": "unknown pin"
+    },
+    {
+      "case": "audit",
+      "passed": true,
+      "evidence": {
+        "net": "TX",
+        "peers": [
+          {
+            "pin": "2",
+            "ref": "U1",
+            "sheet": "U1.esch2"
+          }
+        ]
+      }
+    }
+  ],
+  "passed": true,
+  "tasks_sha256": "6e595513a969969adabada488bf9097ca824600d4e746bbb1eaf1812b4092765",
+  "answers_sha256": "88af64bc65503dc32139655c29a7d4e3ef18e423fdf07048ad765b9a2ae2b6f5"
+}

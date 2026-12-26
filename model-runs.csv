@@ -1,1 +1,3 @@
 date,commit,provider,model_version,case,command,expected,actual,evidence,reviewer
+2026-12-26,29b913d,OpenAI,gpt-6-luna,5 tasks,python replay.py evidence/agent-29b913d/gpt-6-luna.json,5/5,5/5,evidence/agent-29b913d/gpt-6-luna-result.json,automated
+2026-12-26,29b913d,local routing (upstream unverified),deepseek-v4-flash,5 tasks,python replay.py evidence/agent-29b913d/deepseek-v4-flash.json,5/5,5/5,evidence/agent-29b913d/deepseek-v4-flash-result.json,automated
