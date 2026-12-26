@@ -4,6 +4,22 @@
 
 EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**跨文档检查、受限换脚与失败回滚**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。使用 Python 3.11+ 标准库。默认发布还需嘉立创 EDA 专业版 CLI。
 
+## 只读预检和物料核对
+
+[下载离线预检样例](examples/preview.html) 后用浏览器打开。先用下节的 plan 生成计划。preflight 只读检查目标器件、受影响网络、拟修改行号和阻塞原因。默认输出 JSON，--html 生成不依赖网络的中文报告，--native 用官方 CLI 严格检查原工程的所有原理图页和 PCB 文件。预检遇到阻塞会返回 1，仍可查看报告。原生检查与离线检查的覆盖范围不同。
+
+工程计划 v2 保存索引、原理图、PCB、ecfg、evar 文件的字节摘要。任一文件新增、删除或变化后都要重新生成并审核计划。旧版和单独 PCB 计划仍可用于只读比较，命令行 apply 要求 v2 工程计划。请在工程目录之外保存报告和计划。
+
+```sh
+python easyeco.py bom examples/pair/pair.eprj3
+python easyeco.py bom examples/pair/pair.eprj3 --csv > components.csv
+python easyeco.py bom-diff examples/pair/pair.eprj3 preview-J1/pair.eprj3
+```
+
+最后一条在下一节生成预览副本后运行，预期输出 {}，发现差异返回 1。每个位号一行，原理图实例的非空字段优先，缺值时尝试嵌入 DEVICE 元数据。保留 DNP 和 BOM 标记供人工判断。缺失厂商型号和供应商料号会在 JSON 中列出，不从名称猜测，不代表采购清单。verify 同时拦截意外物料变化。若终端重定向导致编码异常，请使用 PowerShell 7.4+。
+
+本机抽查一份未布线工程，73 个位号均有器件名，无独立厂商型号字段。全工程原生预检覆盖 4 个文件，共 34 个既有错误。其中改版涉及的两个文件合计 10 个错误。另一份已布线工程预检统计 1031 条相关图元记录，291 条与计划涉及网络同名，629 条属于其他网络，111 条无明确网名。按网名统计不等价于几何连通性分析，写入仍会拒绝已有布线。
+
 ## 自动换脚与回滚
 
 仅适用于同封装、脚号集合不变、未布线的单板工程。先保存关闭工程，把索引及其配套文件放在独立目录中。整个目录将被复制，请勿混入其他项目或密钥。输出必须是原目录之外的新目录，父目录须存在。
@@ -12,6 +28,7 @@ EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提
 
 ```sh
 python easyeco.py plan examples/pair/pair.eprj3 J1 examples/map.json > proposal.json
+python easyeco.py preflight examples/pair/pair.eprj3 proposal.json --html > review.html
 python easyeco.py apply examples/pair/pair.eprj3 proposal.json preview-J1 --preview
 python easyeco.py verify examples/pair/pair.eprj3 preview-J1/pair.eprj3 proposal.json
 ```
@@ -22,6 +39,7 @@ python easyeco.py verify examples/pair/pair.eprj3 preview-J1/pair.eprj3 proposal
 
 ```sh
 python easyeco.py plan RevA/board.eprj3 J1 pins.json > proposal.json
+python easyeco.py preflight RevA/board.eprj3 proposal.json --native
 python easyeco.py apply RevA/board.eprj3 proposal.json RevB
 ```
 
@@ -96,4 +114,4 @@ python easyeco.py plan old/board.eprj3 J1 examples/map.json > proposal.json
 python easyeco.py verify old/board.eprj3 new/board.eprj3 proposal.json
 ```
 
-示例映射只适用于要互换 1、2 脚的双脚器件。verify 联合核对原版与新版的跨文档一致性、PCB 回归结果、目标原理图脚号、其他位号的已提取信息。当前联合模式要求目标封装保持不变，并保留单单元推断标记供人工复核。修改封装须另行审查。通过不表示物理布线或器件选型已验证。计划中的摘要只覆盖所提取的 PCB 字段，原理图比较不含图形位置和导线形状。
+示例映射只适用于要互换 1、2 脚的双脚器件。verify 联合核对原版与新版的跨文档一致性、PCB 回归结果、目标原理图脚号、其他位号的已提取信息。当前联合模式要求目标封装保持不变，并保留单单元推断标记供人工复核。修改封装须另行审查。通过不表示物理布线或器件选型已验证。单板 v1 计划的摘要只覆盖所提取的 PCB 字段，原理图比较不含图形位置和导线形状。

@@ -54,3 +54,20 @@ class Preview(unittest.TestCase):
         file.write_text(file.read_text().replace('"rotation": 0','"rotation": 0,"locked":true'))
         result = self.inspect()
         self.assertIn("locked",result["blockers"][0])
+
+    def test_html_escape(self):
+        from report import render
+        result = self.inspect()
+        result["target"] = "<script>alert(1)</script>"
+        html = render(result, {"peers":{"TX":["U1.2"]}})
+        self.assertIn("U1.2",html)
+        self.assertIn("&lt;script&gt;",html)
+        self.assertNotIn("<script>",html)
+
+    def test_html_failure(self):
+        from report import render
+        with patch("preflight.validate",return_value=dict(passed=False, summary=dict(error=3))):
+            result = self.inspect(True)
+        html = render(result,{"peers":{}})
+        self.assertIn("暂停改版",html)
+        self.assertIn("未通过",html)

@@ -6,3 +6,5 @@ __pycache__/
 *.eprj3/
 /proposal.json
 /preview-J1/
+/review.html
+/components.csv

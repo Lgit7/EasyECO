@@ -1,6 +1,7 @@
 """ECO project editor, planner and regression checker."""
 import argparse
 import bom
+from report import render
 from preflight import preflight
 import json
 import sys
@@ -87,6 +88,7 @@ def main():
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
         if command == "preflight":
+            parser.add_argument("--html", action="store_true", help="write a self-contained HTML report to stdout")
             parser.add_argument("--native", action="store_true", help="check original file formats with lceda-pro")
         if command == "bom":
             parser.add_argument("--csv", action="store_true")
@@ -110,7 +112,10 @@ def main():
         if args.action == "preflight":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
             result = preflight(args.before, proposal, plan, args.native)
-            print(json.dumps(result, indent=2, sort_keys=True))
+            if args.html:
+                sys.stdout.buffer.write(render(result, proposal).encode("utf-8"))
+            else:
+                print(json.dumps(result, indent=2, sort_keys=True))
             return int(not result["passed"])
         if args.action == "apply":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
