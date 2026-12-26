@@ -49,6 +49,26 @@ def manifest(root):
     return result
 
 
+def binding(index):
+    """Bind the plan to the actual saved design, ignoring temporary/log files."""
+    index = Path(index)
+    names = {".eprj3", ".epcb2", ".esch2", ".ecfg", ".evar"}
+    return {k: v for k, v in manifest(index.parent).items()
+            if Path(k).suffix.lower() in names}
+
+
+def unbind(index, proposal, *, required=False):
+    if not isinstance(proposal, dict):
+        raise ValueError("expected plan object")
+    if "design_files" not in proposal:
+        if required:
+            raise ValueError("regenerate a project plan from .eprj3 before applying")
+        return proposal
+    if proposal.get("version") != 2 or proposal["design_files"] != binding(index):
+        raise ValueError("project file mismatch; regenerate and review the plan")
+    return dict({k: v for k,v in proposal.items() if k != "design_files"}, version=1)
+
+
 def validate(path):
     exe = shutil.which("lceda-pro")
     if not exe:
@@ -80,7 +100,7 @@ def apply(index, proposal, destination, planner, verifier, *, preview=False):
     if not dest.parent.is_dir():
         raise ValueError("output parent must exist")
     initial = manifest(source)
-    if planner(read(index), proposal["target"], proposal["mapping"]) != proposal:
+    if planner(read(index), proposal["target"], proposal["mapping"]) != unbind(index, proposal):
         raise ValueError("stale or modified plan")
     with tempfile.TemporaryDirectory(prefix=".easyeco-", dir=dest.parent) as tmp:
         stage = Path(tmp)/"project"

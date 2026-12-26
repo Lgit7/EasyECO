@@ -10,7 +10,7 @@ from unittest.mock import patch
 from easyeco import apply, plan, verify
 from edit import Document
 from native import read
-from transaction import manifest
+from transaction import manifest, binding
 
 
 class Transaction(unittest.TestCase):
@@ -36,7 +36,7 @@ class Transaction(unittest.TestCase):
 
     def test_cli_and_reverse(self):
         file = self.root/"plan.json"
-        file.write_text(json.dumps(self.proposal))
+        file.write_text(json.dumps(dict(self.proposal, version=2, design_files=binding(self.index))))
         response = subprocess.run([sys.executable, Path(__file__).with_name("easyeco.py"),
                                    "apply", "--preview", self.index, file, self.out], capture_output=True)
         self.assertEqual(response.returncode, 0, response.stderr)
@@ -157,3 +157,20 @@ class Transaction(unittest.TestCase):
         self.assertFalse(result["preview"])
         self.assertTrue(result["published"])
         self.assertEqual(mock.call_count,2)
+
+    def test_file_binding(self):
+        proposal = dict(self.proposal, version=2, design_files=binding(self.index))
+        self.page.write_text(self.page.read_text() + "\n")
+        self.initial = manifest(self.src)
+        with self.assertRaisesRegex(ValueError, "file mismatch"):
+            apply(self.index, proposal, self.out, plan, verify, preview=True)
+        self.clean()
+
+    def test_legacy_cli_rejected(self):
+        file = self.root/"legacy.json"
+        file.write_text(json.dumps(self.proposal))
+        result = subprocess.run([sys.executable, Path(__file__).with_name("easyeco.py"),
+                                 "apply", self.index, file, self.out, "--preview"],capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"regenerate", result.stderr)
+        self.clean()

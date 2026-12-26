@@ -8,7 +8,7 @@ from pathlib import Path
 from crosscheck import audit, impact
 from native import decode, digest, read
 from review import review
-from transaction import apply
+from transaction import apply, binding, unbind
 
 
 def fingerprint(board):
@@ -55,7 +55,7 @@ def check(before, after, proposal):
 def verify(before_path, after_path, proposal):
     """Compare two saved projects against an independent PCB proposal."""
     before, after = read(before_path), read(after_path)
-    pcb = check(before, after, proposal)
+    pcb = check(before, after, unbind(before_path, proposal))
     original, candidate = audit(before_path), audit(after_path)
     target = proposal["target"]
     errors = list(pcb["errors"])
@@ -106,6 +106,7 @@ def main():
             return int(bool(changes))
         if args.action == "apply":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
+            unbind(args.before, proposal, required=True)
             result = apply(args.before, proposal, args.destination, plan, verify, preview=args.preview)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["passed"] else 1
@@ -117,14 +118,19 @@ def main():
             result = verify(args.before, args.after, decode(Path(args.proposal).read_text(encoding="utf-8-sig")))
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["passed"] else 1
+        project_plan = args.action == "plan" and Path(args.before).suffix == ".eprj3"
+        files = binding(args.before) if project_plan else None
         before = read(args.before)
         if args.action == "inspect":
             result = before
         elif args.action == "plan":
             result = plan(before, args.target, decode(Path(args.mapping).read_text(encoding="utf-8-sig")))
+            if project_plan:
+                result.update(version=2, design_files=files)
+                unbind(args.before, result)
         else:
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
-            result = check(before, read(args.after), proposal)
+            result = check(before, read(args.after), unbind(args.before, proposal))
         print(json.dumps(result, indent=2, sort_keys=True))
         return 1 if result.get("passed") is False else 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
