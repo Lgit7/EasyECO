@@ -1,0 +1,25 @@
+{
+  "approved": {
+    "1": "TX",
+    "2": "GND"
+  },
+  "baseline": "e8273bfe4394e1b0276c178ee94aa301ce4e85856d944c82629e47b3457d6691",
+  "mapping": {
+    "1": "2",
+    "2": "1"
+  },
+  "original": {
+    "1": "GND",
+    "2": "TX"
+  },
+  "peers": {
+    "GND": [
+      "U1.1"
+    ],
+    "TX": [
+      "U1.2"
+    ]
+  },
+  "target": "J1",
+  "version": 1
+}
