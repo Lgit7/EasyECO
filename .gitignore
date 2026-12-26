@@ -11,3 +11,4 @@ __pycache__/
 /.agents/
 /review-J1/
 /candidate-J1/
+/native-diff.json
