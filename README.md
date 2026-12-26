@@ -2,7 +2,35 @@
 
 #嘉立创EDA AI生态热身赛
 
-EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**只读原理图与 PCB 检查工具**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。只使用 Python 3.11+ 标准库，无需登录 EDA 或配置模型密钥。
+EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**跨文档检查、受限换脚与失败回滚**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。使用 Python 3.11+ 标准库。默认发布还需嘉立创 EDA 专业版 CLI。
+
+## 自动换脚与回滚
+
+仅适用于同封装、脚号集合不变、未布线的单板工程。先保存关闭工程，把索引及其配套文件放在独立目录中。整个目录将被复制，请勿混入其他项目或密钥。输出必须是原目录之外的新目录，父目录须存在。
+
+以下演示使用不完整的合成记录，只可用于离线预览。请在仓库根目录用 PowerShell 7 或 UTF-8 shell 运行，每次选择未占用的输出名。
+
+```sh
+python easyeco.py plan examples/pair/pair.eprj3 J1 examples/map.json > proposal.json
+python easyeco.py apply examples/pair/pair.eprj3 proposal.json preview-J1 --preview
+python easyeco.py verify examples/pair/pair.eprj3 preview-J1/pair.eprj3 proposal.json
+```
+
+预期 J1.1 变为 TX，J1.2 变为 GND，U1 保持原样。输出目录的 easyeco-report.json 包含计划、前后文件摘要、复验结果和 preview 标记。重复指定同一目录将拒绝执行。后续改版保留已有报告，按序号新建报告。请勿将含私人数据的输出加入 Git。
+
+真实工程请独立核对封装、数据手册、引脚定义和换脚表，在 PATH 上准备 lceda-pro。以下路径是占位示例。
+
+```sh
+python easyeco.py plan RevA/board.eprj3 J1 pins.json > proposal.json
+python easyeco.py apply RevA/board.eprj3 proposal.json RevB
+```
+
+- 工具重新计算计划，仅改动目标独立轴向短线的 NET 和对应 PCB 的 PAD_NET。要求符号单元精确匹配、每脚单焊盘。锁定、共线、交叠、已知铜图元等会保守拒绝。未实现通用拓扑求解或自动重新布线。
+- 在输出父目录暂存完整副本，重读验证，再对两个修改文件调用 lceda-pro format validate。进程退出码、外层 ok、内层 value.ok 和错误计数必须全部通过。源文件摘要或副本内容异常均阻止发布。仅最终一步原子改名，不覆盖已有工程。
+- 返回 0 表示所选模式成功，1 表示联合验证或原生格式检查拒绝，2 表示输入、范围或执行错误。正常异常路径清理暂存副本，原件从未写入。断电或强杀可能遗留 .easyeco-* 临时目录。回滚不撤销其他进程的编辑。
+- --preview 跳过原生格式检查，只供离线审查。严格模式也不替代编辑器重开、ERC、DRC、铜连接与实物测试。当前在 Windows 验证，其他平台的无覆盖改名尚未实测。
+
+本机非公开未布线工程实测：交换一个双脚开关的网络后，预览副本 3 页、73 个器件、267 个引脚网络一致，53 个非目标符号使用单单元推断。官方 CLI 4.1.140 对原版和候选的两份文件分别报 5 项 PCB 错误及 5 项原理图错误（含缺失必填字段和图片引用）。严格模式拒绝发布，暂存目录已清除，原工程文件摘要未变。严格发布成功分支目前通过模拟 CLI 测试，尚无真实工程严格通过记录。
 
 ## 三分钟复现
 
@@ -33,7 +61,7 @@ python easyeco.py check examples/before.epcb2 examples/moved.epcb2 proposal.json
 
 - 比较目标的已记录焊盘网络、位置、角度和层，其他器件还比较封装属性和已记录焊盘网络。允许目标封装变化，尚未验证其机械兼容性。
 - 对 LINE、VIA、ARC、POLY、POUR、TEARDROP、REGION 全量比较，任何变化均需人工复核，包括合理的局部重新布线。
-- 不解析封装库来证明焊盘完整性，不验证实际铜连接。当前没有自动改板、原理图同步、BOM 更新、模型接入或 ERC/DRC。通过仅代表已覆盖字段符合计划。
+- 不解析封装库来证明焊盘完整性，不验证实际铜连接。check 只读。apply 的修改范围见下文。尚无 BOM 更新、模型接入或 ERC/DRC。通过仅代表已覆盖字段符合计划。
 - 本机另用一份非公开工程做只读抽查，读出 42 个器件、137 个脚号映射、1032 条选定几何记录。在内存中注入换脚和未换脚两种结果，分别放行和拦截。未改写原工程。
 
 ## 可选的本机 EDA 自检

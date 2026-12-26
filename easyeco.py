@@ -81,13 +81,15 @@ def main():
     for command, fields in {"apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
+        if command == "apply":
+            parser.add_argument("--preview", action="store_true", help="offline copy without native format validation")
         for field in fields:
             parser.add_argument(field)
     args = cli.parse_args()
     try:
         if args.action == "apply":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
-            result = apply(args.before, proposal, args.destination, plan, verify)
+            result = apply(args.before, proposal, args.destination, plan, verify, preview=args.preview)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["passed"] else 1
         if args.action in ("audit", "impact"):

@@ -7,6 +7,7 @@ import shutil
 import stat
 import tempfile
 import sys
+import subprocess
 
 from edit import prepare
 from native import read
@@ -48,7 +49,25 @@ def manifest(root):
     return result
 
 
-def apply(index, proposal, destination, planner, verifier):
+def validate(path):
+    exe = shutil.which("lceda-pro")
+    if not exe:
+        raise OSError("lceda-pro missing from PATH; use --preview only for offline inspection")
+    try:
+        proc = subprocess.run([exe, "format", "validate", "--file", str(path),
+                               "--max-problems", "10"], capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("native validation timed out") from exc
+    payload = json.loads(proc.stdout)
+    value = payload.get("value") or {}
+    summary = value.get("summary") or {}
+    passed = (proc.returncode == 0 and payload.get("ok") is True
+              and value.get("ok") is True and summary.get("error") == 0)
+    return dict(passed=passed, summary=summary, problems=value.get("problems", []),
+                error=payload.get("error"))
+
+
+def apply(index, proposal, destination, planner, verifier, *, preview=False):
     index = Path(index).resolve(strict=True)
     source = index.parent
     dest = Path(destination).absolute()
@@ -79,11 +98,18 @@ def apply(index, proposal, destination, planner, verifier):
         result = verifier(index, candidate, proposal)
         if not result["passed"]:
             return dict(published=False, passed=False, verification=result)
+        validation = {}
+        if not preview:
+            for doc in docs:
+                key = doc.path.relative_to(stage).as_posix()
+                validation[key] = validate(doc.path)
+            if not all(item["passed"] for item in validation.values()):
+                return dict(passed=False, published=False, native=validation, verification=result)
         if manifest(stage) != expected or manifest(source) != initial:
             raise ValueError("unexpected staged changes or concurrent source edit")
-        report = dict(plan=proposal, verification=result,
+        report = dict(plan=proposal, verification=result, preview=preview, native=validation,
                       changes={k:dict(before=v,after=expected[k]) for k,v in initial.items()
-                               if v != expected[k]}, status="candidate; native ERC/DRC required")
+                               if v != expected[k]}, status="offline preview only" if preview else "format checked; native ERC/DRC required")
         name = "easyeco-report.json"
         version = 1
         while (stage/name).exists():

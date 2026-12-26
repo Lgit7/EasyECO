@@ -76,6 +76,11 @@ def schematic(doc, ref, edits):
                    and a.get("parentId") == ident and a.get("key") == "Symbol"), "symbol")
         candidates, _ = symbols[sid]
         if not candidates:
+            device = decode(obj.get("attrs", {}).get("DeviceName") or "{}")
+            if device.get("name") == "Drawing-Symbol_A4" and not any(
+                    a.get("key") == "Designator" and a.get("parentId") == ident
+                    for _, _, _, a in doc.rows):
+                continue
             raise ValueError("unknown symbol contacts")
         for candidate in candidates.values():
             contact = endpoint(obj, candidate)
