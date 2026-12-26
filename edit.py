@@ -109,12 +109,17 @@ def schematic(doc, ref, edits):
         doc.replace(n, label, "value", old, new)
 
 
+def geometry(tag, obj):
+    return tag in {"LINE", "ARC", "VIA", "POUR", "TEARDROP", "REGION", "FILL",
+                   "PAD", "TRACK", "COPPER", "SOLIDREGION", "PLANE", "POURED"} or (
+        tag == "POLY" and obj.get("polyType") != "BOARD_OUTLINE")
+
+
 def pcb(doc, ref, edits):
     cid, _ = doc.target(ref)
     seen = set()
     for n, tag, ident, obj in doc.rows:
-        if tag in {"LINE","ARC","VIA","POUR","TEARDROP","REGION","FILL","PAD","TRACK"} or (
-                tag == "POLY" and obj.get("polyType") != "BOARD_OUTLINE"):
+        if geometry(tag, obj):
             raise ValueError(f"requires unrouted board; found {tag}")
         if tag == "PAD_NET":
             key = decode(ident)
@@ -128,8 +133,9 @@ def pcb(doc, ref, edits):
         raise ValueError("incomplete PCB pad selection")
 
 
-def prepare(index, proposal):
-    report = audit(index)
+def prepare(index, proposal, report=None):
+    if report is None:
+        report = audit(index)
     if not report["passed"]:
         raise ValueError("baseline cross-check failed")
     ref = proposal["target"]

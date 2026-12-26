@@ -1,6 +1,7 @@
 """ECO project editor, planner and regression checker."""
 import argparse
 import bom
+from preflight import preflight
 import json
 import sys
 from pathlib import Path
@@ -82,9 +83,11 @@ def verify(before_path, after_path, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
-    for command, fields in {"bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
+    for command, fields in {"preflight": ["before","proposal"], "bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
+        if command == "preflight":
+            parser.add_argument("--native", action="store_true", help="check original file formats with lceda-pro")
         if command == "bom":
             parser.add_argument("--csv", action="store_true")
         if command == "apply":
@@ -104,6 +107,11 @@ def main():
             changes = bom.delta(bom.inventory(args.before), bom.inventory(args.after))
             print(json.dumps(changes, indent=2))
             return int(bool(changes))
+        if args.action == "preflight":
+            proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
+            result = preflight(args.before, proposal, plan, args.native)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return int(not result["passed"])
         if args.action == "apply":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
             unbind(args.before, proposal, required=True)
