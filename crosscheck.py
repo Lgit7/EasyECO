@@ -123,3 +123,16 @@ def audit(index):
                 summary=dict(pages=len(pages), schematic_parts=len(sch), pcb_parts=len(pcb),
                              single_part_fallbacks=sum(item["single_part_fallback"] for item in sch.values()),
                              matched_pins=matched, issues=len(issues)))
+
+
+def impact(index, target):
+    """Group direct peers by explicit net label, retaining all audit warnings."""
+    report = audit(index)
+    part = report["schematic"][target]
+    peers = {}
+    for number, name in part["pins"].items():
+        peers[number] = dict(net=name, peers=[
+            entry for entry in report["networks"].get(name, [])
+            if (entry["ref"], entry["pin"]) != (target, number)])
+    return dict(target=target, sheet=part["sheet"], pins=peers,
+                summary=report["summary"], passed=report["passed"], issues=report["issues"])

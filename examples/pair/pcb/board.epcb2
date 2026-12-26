@@ -1,0 +1,11 @@
+{"type": "DOCHEAD", "id": "h"}||{"docType": "PCB"}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"J1\", \"1\", \"e1\"]"}||{"padNet": "GND"}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"J1\", \"2\", \"e2\"]"}||{"padNet": "TX"}|
+{"type": "COMPONENT", "id": "J1"}||{"x": 10, "y": 5, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "J1d"}||{"parentId": "J1", "key": "Designator", "value": "J1"}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"U1\", \"1\", \"e1\"]"}||{"padNet": "GND"}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"U1\", \"2\", \"e2\"]"}||{"padNet": "TX"}|
+{"type": "COMPONENT", "id": "U1"}||{"x": 20, "y": 5, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "U1d"}||{"parentId": "U1", "key": "Designator", "value": "U1"}|
+{"type": "ATTR", "id": "J1f"}||{"parentId": "J1", "key": "Footprint", "value": "pkg-J1"}|
+{"type": "ATTR", "id": "U1f"}||{"parentId": "U1", "key": "Footprint", "value": "pkg-U1"}|

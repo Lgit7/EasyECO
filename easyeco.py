@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from crosscheck import audit
+from crosscheck import audit, impact
 from native import decode, digest, read
 from review import review
 
@@ -53,15 +53,15 @@ def check(before, after, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
-    for command, fields in {"audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
+    for command, fields in {"impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
         for field in fields:
             parser.add_argument(field)
     args = cli.parse_args()
     try:
-        if args.action == "audit":
-            result = audit(args.before)
+        if args.action in ("audit", "impact"):
+            result = audit(args.before) if args.action == "audit" else impact(args.before, args.target)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["passed"] else 1
         before = read(args.before)

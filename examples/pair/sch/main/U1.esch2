@@ -1,0 +1,16 @@
+{"type": "DOCHEAD", "id": "lib"}||{"docType": "SYMBOL", "uuid": "sym"}|
+{"type": "PIN", "id": "p1"}||{"partId": "A", "x": 10, "y": 0}|
+{"type": "ATTR", "id": "num1"}||{"parentId": "p1", "key": "Pin Number", "value": "1"}|
+{"type": "PIN", "id": "p2"}||{"partId": "A", "x": 20, "y": 0}|
+{"type": "ATTR", "id": "num2"}||{"parentId": "p2", "key": "Pin Number", "value": "2"}|
+{"type": "DOCHEAD", "id": "page"}||{"docType": "SCH_PAGE"}|
+{"type": "COMPONENT", "id": "c"}||{"partId": "A", "x": 100, "y": 50, "rotation": 0}|
+{"type": "ATTR", "id": "s"}||{"parentId": "c", "key": "Symbol", "value": "sym"}|
+{"type": "ATTR", "id": "r"}||{"parentId": "c", "key": "Designator", "value": "U1"}|
+{"type": "ATTR", "id": "f"}||{"parentId": "c", "key": "Footprint", "value": "pkg-U1"}|
+{"type": "WIRE", "id": "w1"}||{}|
+{"type": "LINE", "id": "l1"}||{"lineGroup": "w1", "startX": 110, "startY": 50, "endX": 110, "endY": 70}|
+{"type": "ATTR", "id": "n1"}||{"parentId": "w1", "key": "NET", "value": "GND"}|
+{"type": "WIRE", "id": "w2"}||{}|
+{"type": "LINE", "id": "l2"}||{"lineGroup": "w2", "startX": 120, "startY": 50, "endX": 120, "endY": 70}|
+{"type": "ATTR", "id": "n2"}||{"parentId": "w2", "key": "NET", "value": "TX"}|

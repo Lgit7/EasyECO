@@ -2,7 +2,7 @@
 
 #嘉立创EDA AI生态热身赛
 
-EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**只读 PCB 检查工具**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。只使用 Python 3.11+ 标准库，无需登录 EDA 或配置模型密钥。
+EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**只读原理图与 PCB 检查工具**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。只使用 Python 3.11+ 标准库，无需登录 EDA 或配置模型密钥。
 
 ## 三分钟复现
 
@@ -41,3 +41,18 @@ python easyeco.py check examples/before.epcb2 examples/moved.epcb2 proposal.json
 安装嘉立创 EDA 专业版并将 lceda-pro 加入 PATH，打开编辑器后运行 python doctor.py。未连接、版本不一致或结果通道不可用时返回非零。[官方 CLI Skill](https://github.com/easyeda/easyeda-cli-skill) 独立安装，开发基线为 0bbcd31e0903db6b4ca2db35129d8a68fea27bb0。
 
 [目标验收表](ACCEPTANCE.md) · [立项草稿](PROPOSAL.md) · [模型记录模板](model-runs.csv)
+
+## 跨页网络检查与影响清单
+
+```sh
+python easyeco.py audit examples/pair/pair.eprj3
+python easyeco.py impact examples/pair/pair.eprj3 J1
+```
+
+两页合成记录预期匹配 4 个脚号，J1.1 对应 U1.1（GND），J1.2 对应 U1.2（TX）。可在副本中将 J1.esch2 的 TX 标签改成 RX，audit 应以退出码 1 报告 J1.2 的原理图值 RX 和 PCB 值 TX。该目录仅为解析器夹具。
+
+audit 从 sch 下各页嵌入的 SYMBOL 读取脚号及坐标，按实例位置与直角旋转找出明确标有 NET 的导线端点，再按位号、脚号对照 PCB。impact 按同名标签汇总直接关联的脚号与图页，保留整板问题。两条命令均只读。输出中 passed 只表示所覆盖的字段相符。
+
+本机四页工程抽查中，42 个位号和 137 个引脚网络名匹配。25 个实例的 partId 与符号中唯一一组引脚的 partId 不同，按唯一组匹配，详见 single_part_fallback 标记。多组不做该推断。
+
+限制包括单板、平坦命名空间、同名标签视为同一网络、按页读取嵌入符号。镜像、非直角、无标签、只接到线段中部或无可比 PCB 网络的引脚可能返回 unresolved。多单元重复位号会拒绝解析。工具未计算分层网络、电气连通性或间接影响。请结合 EDA 原生网表复核。
