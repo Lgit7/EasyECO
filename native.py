@@ -27,7 +27,7 @@ def records(path, kind):
             try:
                 header, data = line.split("||", 1)
                 if not data.endswith("|"):
-                    if not data.endswith("}"):
+                    if not data.endswith("}") or stream.read(1):
                         raise ValueError("truncated record")
                     data += "|"
                 h = decode(header)
@@ -68,7 +68,7 @@ def board(path):
                 raise ValueError("invalid PAD_NET ID")
             pin, net = str(key[2]), obj["padNet"]
             pins = pads.setdefault(key[1], {})
-            if not pin or not isinstance(net, str) or (pin in pins and pins[pin] != net):
+            if key[2] is None or not pin.strip() or not isinstance(net, str) or (pin in pins and pins[pin] != net):
                 raise ValueError("invalid or conflicting pad map")
             pins[pin] = net
         elif tag in {"LINE", "VIA", "ARC", "POLY", "POUR", "TEARDROP", "REGION"}:
@@ -97,4 +97,3 @@ def read(source):
     if path.suffix != ".epcb2":
         raise ValueError("expected .eprj3 or .epcb2")
     return board(path)
-
