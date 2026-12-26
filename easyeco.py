@@ -1,5 +1,6 @@
 """ECO project editor, planner and regression checker."""
 import argparse
+import bom
 import json
 import sys
 from pathlib import Path
@@ -58,6 +59,9 @@ def verify(before_path, after_path, proposal):
     original, candidate = audit(before_path), audit(after_path)
     target = proposal["target"]
     errors = list(pcb["errors"])
+    changes = bom.delta(bom.inventory(before_path), bom.inventory(after_path))
+    if changes:
+        errors.append("unexpected BOM changes")
     for label, report in (("baseline", original), ("candidate", candidate)):
         if not report["passed"]:
             errors.append(f"{label} schematic/PCB mismatch or insufficient evidence")
@@ -70,7 +74,7 @@ def verify(before_path, after_path, proposal):
         if ref != target and candidate["schematic"].get(ref) != old:
             errors.append(f"protected schematic entry: {ref}")
     return dict(passed=not errors, target=target, errors=errors, pcb=pcb,
-                schematic_observed=actual,
+                bom_changes=changes, schematic_observed=actual,
                 baseline={k: original[k] for k in ("summary","issues")},
                 candidate={k: candidate[k] for k in ("summary","issues")})
 
@@ -78,15 +82,28 @@ def verify(before_path, after_path, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
-    for command, fields in {"apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
+    for command, fields in {"bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
+        if command == "bom":
+            parser.add_argument("--csv", action="store_true")
         if command == "apply":
             parser.add_argument("--preview", action="store_true", help="offline copy without native format validation")
         for field in fields:
             parser.add_argument(field)
     args = cli.parse_args()
     try:
+        if args.action == "bom":
+            report = bom.summary(args.before)
+            if args.csv:
+                sys.stdout.buffer.write(bom.csv_text(report["items"]).encode("utf-8-sig"))
+            else:
+                print(json.dumps(report, indent=2))
+            return int(bool(report["unmatched"]))
+        if args.action == "bom-diff":
+            changes = bom.delta(bom.inventory(args.before), bom.inventory(args.after))
+            print(json.dumps(changes, indent=2))
+            return int(bool(changes))
         if args.action == "apply":
             proposal = decode(Path(args.proposal).read_text(encoding="utf-8-sig"))
             result = apply(args.before, proposal, args.destination, plan, verify, preview=args.preview)

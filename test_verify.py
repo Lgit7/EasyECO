@@ -39,4 +39,4 @@ class JointReview(unittest.TestCase):
         for file in (self.dest/"pcb/board.epcb2", self.dest/"sch/main/J1.esch2"):
             file.write_text(file.read_text().replace("pkg-J1","pkg-other"))
         result = verify(self.base,index,self.proposal)
-        self.assertEqual(result["errors"], ["target footprint change needs separate approval"])
+        self.assertEqual(result["errors"], ["unexpected BOM changes", "target footprint change needs separate approval"])
