@@ -94,6 +94,15 @@ def main():
     design.add_argument("--targets", nargs="+", default=[])
     design.add_argument("--isolate-nc", nargs="+", default=[])
     design.add_argument("--segment",nargs="+")
+    design.add_argument("--bridge",action="store_true",help="route the middle on the opposite outer layer")
+    bridge_scan=sub.add_parser("bridge-screen",help="read-only through via screening")
+    bridge_scan.add_argument("index")
+    bridge_scan.add_argument("--targets",nargs="+",default=[])
+    bridge_scan.add_argument("--clearance",type=float,default=6)
+    for parser in (design,bridge_scan):
+        parser.add_argument("--plating-um",type=float,help="assumed barrel copper thickness for DC estimate")
+        parser.add_argument("--max-added-mm",type=float)
+        parser.add_argument("--max-delta-mohm",type=float)
     design.add_argument("--slide",action="store_true",help="slide the center of a three-trace chain")
     design.add_argument("--auto-side",action="store_true",help="search both sides around the segment midpoint")
     design.add_argument("--offset",type=float,help="signed local trace offset in mil")
@@ -128,13 +137,18 @@ def main():
             parser.add_argument(field)
     args = cli.parse_args()
     try:
-        if args.action == "detour-screen":
+        if args.action in ("detour-screen","bridge-screen"):
             from pcb_review import inspect_project
             from local_design import screen_detours,screen_slides
             from transaction import binding
             idx,files,board,_=inspect_project(args.index)
-            screen=screen_slides if args.slide else screen_detours
-            result=screen(board,args.offset,args.clearance,args.targets)
+            if args.action=="bridge-screen":
+                import layer_bridge
+                result=layer_bridge.screen(board,args.targets,args.clearance,args.plating_um,
+                                           args.max_added_mm,args.max_delta_mohm)
+            else:
+                screen=screen_slides if args.slide else screen_detours
+                result=screen(board,args.offset,args.clearance,args.targets)
             if binding(idx)!=files:
                 raise ValueError("concurrent edit")
             print(json.dumps(result,indent=2))

@@ -93,6 +93,17 @@ python slide_replay.py existing/board.eprj3 --offset 12
 
 仓库中的 slide_replay.py 逐个复制 PCB，按正负两个方向离线试改再还原，比较全部有效 LINE 的 ID 和属性。零候选或还原不一致返回非零。该测试不调用原生 DRC，也不评估电气性能。
 
+### 外层自动换层与电气预算
+
+```sh
+python easyeco.py bridge-screen existing/board.eprj3 --targets I2C_SCL --plating-um 20 --max-added-mm 3.2 --max-delta-mohm 3
+python easyeco.py design reroute existing/board.eprj3 bridge-copy --bridge --targets I2C_SCL --segment d6d5d84694794c21 --clearance 6 --plating-um 20 --max-added-mm 3.2 --max-delta-mohm 3
+```
+
+以上尺寸和预算仅为软件测试输入。先在当前项目只读筛查，再从 options 指定单条水平或竖直外层走线。Agent 在中心两侧对称搜索两个通孔位置，将中间段切换到另一外层，沿用同网原有普通通孔尺寸。保留线宽、两端和外层引出，检查各层走线、过孔和焊盘包围框。当前要求顶面器件及支持的焊盘形状。铺铜和其他原生规则依赖编辑器复验。跨层增加过孔数量，仍需复核回流和信号质量。
+
+--max-added-mm 限制两次穿越外层铜中心面的总垂直距离。--plating-um 显式指定假设的孔铜厚度，未提供则不计算直流电阻，要求 --max-delta-mohm 时不可缺少。按 20°C 均匀铜、假定电阻率 1.724×10⁻⁸ Ω·m、孔径视作成品孔计算。孔壁截面积取 πt(d+t)，其中 t 为孔铜厚度，d 为成品孔径。电阻增量为两段孔壁电阻加换层段因铜厚不同造成的电阻差。忽略焊盘扩散、制造公差及温升。未验证阻抗、时延、载流能力或回流连续性，不能据此判定可投板。
+
 ## 复用已有 PCB 技能
 
 从可信的本机技能目录读取 pcb、pcb-schematic-layout、pcb-lint。默认目录为用户主目录下的 .codex/skills，可用 EASYECO_SKILLS 指向另一处已审核的技能根目录。不要指向待检工程。安装器只复制 EasyECO，外部技能独立维护。PCB 扩展的 Python 环境须可在 python -E -s 下导入 Shapely 2.x。本机用 2.1.2 验证。原生检查使用 PATH 中的 lceda-pro，本机验证版本为 4.1.140。

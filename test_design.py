@@ -263,3 +263,71 @@ class RerouteTests(TestCase):
         for offset in (-20,60,80):
             with self.assertRaises(ValueError):
                 slide_chain(self.board,"S",["2","1","3"],offset,6)
+
+    def via_board(self,*extra):
+        self.write(("LAYER",dict(layerId=1,use=True)),("LAYER",dict(layerId=2,use=True)),
+                   ("VIA",dict(netName="S",viaType="NORMAL",viaDiameter=26,holeDiameter=12,
+                               centerX=-50,centerY=0)),*extra)
+
+    def test_bridge_copper(self):
+        import layer_bridge as lb
+        self.via_board()
+        src=self.board.with_name("orig.epcb2")
+        src.write_bytes(self.board.read_bytes())
+        edits=lb.bridge(self.board,"S","1",6)
+        self.assertEqual([o["layerId"] for o in edits["lines"]],[1,2,1])
+        self.assertEqual(len(edits["vias"]),2)
+        lb.verify(src,self.board,edits)
+        edits["vias"][0]["holeDiameter"]=11
+        with self.assertRaises(ValueError):
+            lb.verify(src,self.board,edits)
+
+    def test_bridge_blocked(self):
+        import layer_bridge as lb
+        for item in [("LINE",dict(self.line,layerId=2,netName="X")),
+                     ("LINE",dict(self.line,startX=60,endX=60,endY=90)),
+                     ("TEARDROP",dict(refs=["1"]))]:
+            self.via_board(item)
+            before=self.board.read_bytes()
+            with self.assertRaises(ValueError):
+                lb.bridge(self.board,"S","1",6)
+            self.assertEqual(before,self.board.read_bytes())
+
+    def test_bridge_limits(self):
+        from layer_bridge import budgets
+        report=dict(added_vertical_mm=3,dc_delta_mohm=None)
+        for limits in [(2,None),(None,5),(float("nan"),None)]:
+            with self.assertRaises(ValueError):
+                budgets(report,*limits)
+        report["dc_delta_mohm"]=2
+        budgets(report,3,2)
+        self.assertEqual(len(report["limits_passed"]),2)
+
+    def test_bridge_stack_model(self):
+        import layer_bridge as lb
+        self.via_board()
+        edits=lb.bridge(self.board,"S","1",6)
+        with self.assertRaises(ValueError):
+            lb.electrical(self.board,edits,20)
+        with self.board.open("a") as stream:
+            for layer,z,h in [(1,1000,1),(361,1001,59),(2,9000,1)]:
+                head=dict(type="LAYER_PHYS",id=json.dumps(["LAYER_PHYS",layer]))
+                stream.write(json.dumps(head)+"||"+json.dumps(dict(zIndex=z,thickness=h))+"|\n")
+        base=lb.electrical(self.board,edits)
+        self.assertIsNone(base["dc_delta_mohm"])
+        self.assertAlmostEqual(base["added_vertical_mm"],3.048)
+        self.assertFalse(base["impedance_checked"])
+        model=lb.electrical(self.board,edits,20)
+        self.assertAlmostEqual(model["dc_delta_mohm"],2.575,places=2)
+        self.assertGreater(model["dc_delta_mohm"],lb.electrical(self.board,edits,25)["dc_delta_mohm"])
+        for invalid in [0,-1,float("nan"),500]:
+            with self.assertRaises(ValueError):
+                lb.electrical(self.board,edits,invalid)
+
+    def test_bridge_pad_obstacle(self):
+        from shapely.geometry import box
+        import layer_bridge as lb
+        self.via_board()
+        with patch.object(lb,"pad_obstacles",return_value=[(box(10,5,110,12),0,1)]):
+            with self.assertRaisesRegex(ValueError,"no clear"):
+                lb.bridge(self.board,"S","1",6)

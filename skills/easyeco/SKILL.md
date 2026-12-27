@@ -21,6 +21,7 @@ description: 嘉立创 EDA 专业版 .eprj3 工程的连接器换脚、引脚互
 使用 python ECO design MODE INDEX NEW_DIR。输出必须是工程外的新目录。真实改版按意图限定对象，先核实基线与保护要求。每次都在副本上执行原生检查。design-review.json 记录改动、两版 DRC、格式检查与审查明细。只交付工程候选，不能据此认定可投板。
 
 - 只读筛查用 python ECO detour-screen INDEX --offset 12 --targets NET。省略 --targets 可扫描全板。独立候选未经过原生检查。明确允许两侧绕行时，在 design reroute 命令中用正偏移量并加 --auto-side，自动选择绕行侧和折点。指定方向时不要加此参数。
+- 外层跨层先用 python ECO bridge-screen INDEX --targets NET 只读筛查。按用户允许的换层范围执行 design reroute INDEX NEW_DIR --bridge --targets NET --segment ID。只支持单条水平或竖直外层线和同网已有普通通孔模板。--max-added-mm 限制新增垂直长度，--plating-um 明确假设孔铜厚度后可用 --max-delta-mohm 限制估算直流电阻增量。两条命令用相同预算。缺少孔铜数据时不要虚构数值，单列新增过孔、回流、阻抗和时序待复核项。
 - 连续三段平移先运行 python ECO detour-screen INDEX --slide --offset 12 --targets NET，再将实际 segments 顺序传给 design reroute 的 --segment，使用相同 --slide 和有符号偏移量。仅适用于水平或竖直中段与两侧 45° 斜线，不与 --auto-side 混用。
 - 多段联合绕行时 --segment 后列出多个不同的线段 ID，--targets 列出这些线段的全部网络，每个网络一次。核对 detours 中各段的偏移和长度、重铺铜结果及原生检查。所选同层线段必须相互分离。
 - reroute --targets NET --segment LINE_ID --offset 12 --clearance 6 仅按指定网络和直线段 ID 在同层绕行。正偏移沿起点至终点的左法线，单位 mil。核对两端、线宽、重铺铜、绕行长度与原生 DRC。关键网络仍需复核等长和回流。

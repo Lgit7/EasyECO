@@ -92,7 +92,7 @@ def gate(before, after, mode, translations=None):
     if "error" in before["netlists"] or after["netlists"].get("differences")!=[]:
         raise ValueError("incomplete or unequal exported netlists")
     if current["pcb"].get("Netlist Error") or delta["added"]:
-        raise ValueError("unresolved netlist or new native violations")
+        raise ValueError("unresolved netlist or new native violations" + str(delta["added"][:3]))
     if mode=="route" and current["pcb"].get("No Connection",0)>=previous["pcb"].get("No Connection",0):
         raise ValueError("no verified connection improvement")
     if mode in ("width","reroute") and current["pcb"]:
@@ -126,7 +126,13 @@ def execute(args):
     if dest.exists() or dest.is_symlink() or not dest.parent.is_dir() or dest.resolve().is_relative_to(idx.parent):
         raise ValueError("new external destination required")
     mode=args.mode
-    if mode=="reroute":
+    if getattr(args,"bridge",False):
+        if (mode!="reroute" or len(args.targets)!=1 or len(args.segment or [])!=1 or args.slide
+                or args.auto_side or args.width is not None or args.offset is not None):
+            raise ValueError("bridge needs one net and one segment, without slide/offset/width")
+    elif any(getattr(args,k,None) is not None for k in ("plating_um","max_added_mm","max_delta_mohm")):
+        raise ValueError("electrical options require bridge")
+    elif mode=="reroute":
         if not args.targets or not args.segment or args.offset is None or args.width is not None:
             raise ValueError("reroute requires target nets, --segment and --offset, preserving width")
         if args.slide and (args.auto_side or len(args.targets)!=1 or len(args.segment)!=3):
@@ -181,7 +187,12 @@ def execute(args):
                 raise ValueError("repair baseline first")
             if mode=="reroute":
                 from local_design import reroute,joint_reroute
-                if args.slide:
+                if args.bridge:
+                    import layer_bridge
+                    edits=layer_bridge.bridge(pcb,args.targets[0],args.segment[0],args.clearance)
+                    edits["electrical"]=layer_bridge.electrical(pcb,edits,args.plating_um)
+                    layer_bridge.budgets(edits["electrical"],args.max_added_mm,args.max_delta_mohm)
+                elif args.slide:
                     from local_design import slide_chain
                     edits=slide_chain(pcb,args.targets[0],args.segment,args.offset,args.clearance)
                 elif len(args.segment)==1 and len(args.targets)==1:
@@ -201,7 +212,9 @@ def execute(args):
                 if binding(stage/idx.name)!=binding(rebuilt/idx.name):
                     raise ValueError("repour copy mismatch")
                 candidate=stage/idx.name
-        if mode=="reroute":
+        if getattr(args,"bridge",False):
+            layer_bridge.verify(board,stage/board.relative_to(idx.parent),edits)
+        elif mode=="reroute":
             from local_design import verify_detour
             verify_detour(board,stage/board.relative_to(idx.parent),edits)
         moved=check_scope(idx,candidate,mode,args.targets,edits.get("after"))
