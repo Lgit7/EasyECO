@@ -97,6 +97,26 @@ def gate(before, after, mode, translations=None):
     return dict(before=previous,after=current,retained=delta["retained"],translated_open_pads=matched,removed=len(delta["removed"]))
 
 
+def verify_routed_pads(board, targets, before, after):
+    """Every selected pin must lose its original open-pad finding, and only those pins."""
+    expected = {net: [] for net in targets}
+    for tag, key, obj in records(board, "PCB"):
+        if tag == "PAD_NET" and obj.get("padNet") in expected:
+            _, component, _, pad = decode(key)
+            expected[obj["padNet"]].append(component + pad)
+    selected = {pad for pads in expected.values() for pad in pads}
+    if not selected or len(selected) != 2 * len(expected) or any(len(v)!=2 for v in expected.values()):
+        raise ValueError("expected exactly two distinct native pads per net")
+
+    def opens(report):
+        return {v["obj1"] for v in report["results"]["pcb"]["violations"]
+                if v["errorType"]=="No Connection"}
+
+    if opens(before) - opens(after) != selected:
+        raise ValueError("resolved pad findings differ from selected endpoints")
+    return expected
+
+
 def execute(args):
     idx,files,board,pages=inspect_project(args.index)
     dest=Path(args.destination).absolute()
@@ -166,6 +186,8 @@ def execute(args):
             raise ValueError("concurrent edit")
         shifts=pad_translations(idx,candidate,moved) if moved else {}
         summary=gate(before,after,mode,shifts)
+        if mode=="route":
+            summary["resolved_pads"]=verify_routed_pads(board,args.targets,before,after)
         data=dict(mode=mode,edits=edits,moved=moved,summary=summary,release_ready=False)
         evidence=stage/"design-review.json"
         version=1

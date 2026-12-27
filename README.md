@@ -15,6 +15,17 @@ EasyECO 将自然语言需求转为可审查的变更计划，在嘉立创 EDA �
 
 使用 Python 3.11+，在仓库根目录运行 `python -m unittest discover`。基础命令只需标准库。原生检查依赖嘉立创 EDA 专业版 CLI，PCB 扩展另需下文列出的本地技能与 Shapely。
 
+## 双焊盘网络绕障验证
+
+在同一份未布线三页工程上，以 6 mil 线宽和 6 mil 间距逐网独立试走，找到候选路径的网络由 2 条增至 12 条。另选 4 条网络联合布线，重开后未连接记录由 267 降至 259。消失的 8 条记录逐一匹配目标焊盘，没有新增原生违规。此实验与上表中的单网实验分别从基线开始。
+
+```sh
+python route_screen.py repaired/board.eprj3 --width 6 --clearance 6
+python easyeco.py design route repaired/board.eprj3 four-net --targets GPIO1_PD GPIO2_PD TFT_LED_K BL_COLLECTOR --width 6 --clearance 6
+```
+
+第一条命令仅在临时副本独立试走，不执行原生检查。第二条按目标顺序联合布线，支持顶层直线和最多两个 45 度折角，要求每个目标的两个焊盘均消除未连接记录。试走范围限于矩形板框、未旋转顶面器件和已支持的焊盘几何。仍需工程师核对电流、隔离、阻抗及回流。
+
 ## 网表修复与局部自动设计
 
 [开发验证记录](DESIGN-REGRESSION.md) · [Agent 操作说明](skills/easyeco/SKILL.md)

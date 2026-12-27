@@ -83,9 +83,59 @@ def replace(doc,n,obj):
     doc.changes[n] = header+b"||"+json.dumps(obj,separators=(",",":"),ensure_ascii=False).encode()+b"|\n"
 
 
+def paths(start, end, step):
+    """Shortest octilinear alternatives followed by bounded parallel detours."""
+    a,b=start
+    c,d=end
+    if start==end:
+        return
+    if abs(d-b)>abs(c-a):
+        for path in paths((b,a),(d,c),step):
+            yield [(y,x) for x,y in path]
+        return
+    sign=1 if c>a else -1
+    span=abs(c-a)
+    def offsets(length):
+        yield 0
+        if length>1e-6:
+            yield length
+            count=min(64,math.ceil(length/step))
+            for i in range(1,count):
+                yield length*i/count
+    delta=abs(d-b)
+    for x in offsets(span-delta if delta else 0):
+        yield list(dict.fromkeys([start,(a+sign*x,b),(a+sign*(x+delta),d),end]))
+    if delta>0:
+        for x in offsets(delta):
+            y=b+math.copysign(x,d-b)
+            yield list(dict.fromkeys([start,(a+sign*x,y),(c-sign*(delta-x),y),end]))
+    for i in range(1,17):
+        gap=step*i
+        if delta+2*gap+step>span:
+            break
+        for y in (max(b,d)+gap,min(b,d)-gap):
+            yield [start,(a+sign*abs(y-b),y),(c-sign*abs(y-d),y),end]
+
+
 def route(doc,parts,nets,width,clearance):
     from shapely.geometry import box,LineString
+    from shapely.strtree import STRtree
     groups = bounds(doc,parts)
+    shapes=[]
+    names=[]
+    library=pads(doc.path)
+    for ref,part in parts.items():
+        for pad in library[part["footprint"]].values():
+            shape=pad["defaultPad"]
+            if (pad.get("specialPad") or pad.get("padOffsetX") or pad.get("padOffsetY")
+                    or pad["padAngle"]%180 or shape["padType"] not in ("RECT","ELLIPSE")):
+                raise ValueError("unsupported pad geometry")
+            x=part["x"]+pad["centerX"]
+            y=part["y"]+pad["centerY"]
+            w,h=shape["width"]/2,shape["height"]/2
+            shapes.append(box(x-w,y-h,x+w,y+h))
+            names.append(part["pins"].get(str(pad["num"]),""))
+    tree=STRtree(shapes)
     outline, = [o["path"] for _,t,i,o in doc.rows if t=="POLY" and o.get("polyType")=="BOARD_OUTLINE"]
     if outline[0]!="R" or any(outline[5:]):
         raise ValueError("rectangular board required")
@@ -100,17 +150,15 @@ def route(doc,parts,nets,width,clearance):
         if net in ("","NC") or len(groups[net])!=2:
             raise ValueError("requires two physical pads per named net")
         (_,a,b,_),(_,c,d,_) = groups[net]
-        dx,dy=c-a,d-b
-        s=min(abs(dx),abs(dy))
-        u,v=math.copysign(s,dx),math.copysign(s,dy)
-        obstacles=[box(px-r,py-r,px+r,py+r) for name,pins in groups.items() if name!=net for _,px,py,r in pins]
-        for mid in [(a+u,b+v),(c-u,d-v)]:
-            points=list(dict.fromkeys([(a,b),mid,(c,d)]))
-            if len(points)<2:
-                continue
+        margin=clearance+width/2
+        for points in paths((a,b),(c,d),clearance+width):
             line=LineString(points)
-            if (not area.contains(line) or any(line.distance(z)<clearance+width/2 for z in obstacles)
-                    or any(line.distance(z)<clearance+width for z in tracks)):
+            if not area.contains(line) or not line.is_simple:
+                continue
+            nearby=tree.query(line,predicate="dwithin",distance=margin)
+            if any(names[i]!=net for i in nearby) or any(line.distance(z)<clearance+width for z in tracks):
+                continue
+            if any(math.dist(p,q)<1e-5 for p,q in zip(points,points[1:])):
                 continue
             tracks.append(line)
             result[net]=round(line.length,4)
@@ -122,7 +170,7 @@ def route(doc,parts,nets,width,clearance):
                 doc.lines.append((json.dumps(head)+"||"+json.dumps(obj)+"|\n").encode())
             break
         else:
-            raise ValueError("blocked direct route: "+net)
+            raise ValueError("no clear bounded path: "+net)
     if not result:
         raise ValueError("no routes")
 

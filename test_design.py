@@ -67,3 +67,32 @@ class DesignTests(TestCase):
             delta=dict(added=[row(name,x)],removed=[row("a",1)])
             self.assertEqual(reconcile_moves(delta,{"a":(4,0)}),expected)
             self.assertEqual(len(delta["added"]),0 if expected else 1)
+
+    def test_paths_are_octilinear_and_bounded(self):
+        from local_design import paths
+        for end in ((120,0),(-120,25),(30,-150),(0,-90),(25,25)):
+            options=list(paths((0,0),end,10))
+            self.assertTrue(options)
+            for line in options:
+                self.assertEqual((line[0],line[-1]),((0,0),end))
+                self.assertLessEqual(len(line),4)
+                for (a,b),(c,d) in zip(line,line[1:]):
+                    self.assertTrue(a==c or b==d or abs(abs(a-c)-abs(b-d))<1e-6)
+        self.assertEqual(list(paths((1,1),(1,1),10)),[])
+
+    def test_detour_around_middle(self):
+        from local_design import paths
+        options=list(paths((0,0),(100,0),10))
+        self.assertIn([(0,0),(10,10),(90,10),(100,0)],options)
+        self.assertIn([(0,0),(10,-10),(90,-10),(100,0)],options)
+
+    def test_routing_must_resolve_the_requested_pads(self):
+        from design_flow import verify_routed_pads
+        rows=[("PAD_NET",json.dumps(["PAD_NET",r,"1","p"]),{"padNet":"A"}) for r in ("x","y")]
+        report=test_pcb_review.DRC().report
+        with patch("design_flow.records",return_value=rows):
+            old=report(["xp","yp","zp"])
+            self.assertEqual(verify_routed_pads(None,["A"],old,report(["zp"])),{"A":["xp","yp"]})
+            for remaining in (["xp"],["zp","yp"],[]):
+                with self.assertRaises(ValueError):
+                    verify_routed_pads(None,["A"],old,report(remaining))
