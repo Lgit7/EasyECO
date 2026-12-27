@@ -94,12 +94,14 @@ def main():
     design.add_argument("--targets", nargs="+", default=[])
     design.add_argument("--isolate-nc", nargs="+", default=[])
     design.add_argument("--segment",nargs="+")
+    design.add_argument("--slide",action="store_true",help="slide the center of a three-trace chain")
     design.add_argument("--auto-side",action="store_true",help="search both sides around the segment midpoint")
     design.add_argument("--offset",type=float,help="signed local trace offset in mil")
     design.add_argument("--width", type=float, help="trace width in mil")
     design.add_argument("--clearance", type=float, default=6)
     scan = sub.add_parser("detour-screen", help="read-only independent trace and via screening")
     scan.add_argument("index")
+    scan.add_argument("--slide",action="store_true")
     scan.add_argument("--offset",type=float,required=True)
     scan.add_argument("--clearance",type=float,default=6)
     scan.add_argument("--targets",nargs="+",default=[])
@@ -128,10 +130,11 @@ def main():
     try:
         if args.action == "detour-screen":
             from pcb_review import inspect_project
-            from local_design import screen_detours
+            from local_design import screen_detours,screen_slides
             from transaction import binding
             idx,files,board,_=inspect_project(args.index)
-            result=screen_detours(board,args.offset,args.clearance,args.targets)
+            screen=screen_slides if args.slide else screen_detours
+            result=screen(board,args.offset,args.clearance,args.targets)
             if binding(idx)!=files:
                 raise ValueError("concurrent edit")
             print(json.dumps(result,indent=2))

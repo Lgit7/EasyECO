@@ -129,7 +129,9 @@ def execute(args):
     if mode=="reroute":
         if not args.targets or not args.segment or args.offset is None or args.width is not None:
             raise ValueError("reroute requires target nets, --segment and --offset, preserving width")
-    elif getattr(args,"auto_side",False) or getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
+        if args.slide and (args.auto_side or len(args.targets)!=1 or len(args.segment)!=3):
+            raise ValueError("slide needs one net and three ordered traces without auto-side")
+    elif getattr(args,"slide",False) or getattr(args,"auto_side",False) or getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
         raise ValueError("segment and offset require reroute")
     if mode=="width" and args.width is None:
         raise ValueError("an explicit width in mil is required")
@@ -179,7 +181,10 @@ def execute(args):
                 raise ValueError("repair baseline first")
             if mode=="reroute":
                 from local_design import reroute,joint_reroute
-                if len(args.segment)==1 and len(args.targets)==1:
+                if args.slide:
+                    from local_design import slide_chain
+                    edits=slide_chain(pcb,args.targets[0],args.segment,args.offset,args.clearance)
+                elif len(args.segment)==1 and len(args.targets)==1:
                     edits=reroute(pcb,args.targets[0],args.segment[0],args.offset,args.clearance,args.auto_side)
                 else:
                     edits=joint_reroute(pcb,args.targets,args.segment,args.offset,args.clearance,args.auto_side)

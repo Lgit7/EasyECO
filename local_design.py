@@ -402,5 +402,116 @@ def verify_detour(source, candidate, edits):
         points=plan["points"]
         for (x,y),(xx,yy) in zip(points,points[1:]):
             expected[key("LINE",dict(line,startX=x,startY=y,endX=xx,endY=yy))]+=1
-    if expected!=Counter(key(t,o) for t,i,o in tracks(candidate)):
+    actual=tracks(candidate)
+    if "slide_mil" in edits:
+        for plan in plans:
+            changed,=[o for t,i,o in actual if t=="LINE" and i==plan["segment"]]
+            from edit import bounds as endpoints
+            if endpoints(changed)!=[tuple(pt) for pt in plan["points"]]:
+                raise ValueError("slide trace ID or endpoint mismatch")
+    if expected!=Counter(key(t,o) for t,i,o in actual):
         raise ValueError("post-repour trace, via or teardrop mismatch")
+
+def plan_slide(doc,net,segments,offset,clearance):
+    """Slide an axial segment along its 45-degree neighbors, preserving IDs."""
+    from edit import one,bounds as endpoints
+    from shapely.geometry import LineString,Point
+    if (len(segments)!=3 or len(set(segments))!=3 or not net or not offset
+            or not math.isfinite(offset) or not math.isfinite(clearance) or clearance<=0):
+        raise ValueError("slide needs three distinct traces and finite nonzero offset")
+    rows=[one(((n,o) for n,t,i,o in doc.rows if t=="LINE" and i==s and o),"trace")
+          for s in segments]
+    mid=rows[1][1]
+    for _,o in rows:
+        if (o.get("netName")!=net or o.get("locked") or o.get("groupId")
+                or o["layerId"]!=mid["layerId"] or o["width"]!=mid["width"]):
+            raise ValueError("protected or incompatible chain")
+    if any(set(segments).intersection(o.get("refs",[])) for _,_,_,o in doc.rows):
+        raise ValueError("referenced chain")
+    a,b=endpoints(mid)
+    if (a[0]==b[0])==(a[1]==b[1]):
+        raise ValueError("axial center required")
+    length=math.dist(a,b)
+    u,v=(b[0]-a[0])/length,(b[1]-a[1])/length
+    def shift(row,joint,direction):
+        ends=endpoints(row)
+        if joint not in ends:
+            raise ValueError("disconnected chain")
+        outer=ends[1-ends.index(joint)]
+        dx,dy=joint[0]-outer[0],joint[1]-outer[1]
+        if abs(dx)!=abs(dy) or direction*(dx*u+dy*v)<=0:
+            raise ValueError("expected forward 45 degree neighbors")
+        scale=1+offset/(dy*u-dx*v)
+        if scale<=0:
+            raise ValueError("collapsed or reversed diagonal")
+        delta=offset if dy*u-dx*v>0 else -offset
+        moved=(joint[0]+(delta if dx>0 else -delta),joint[1]+(delta if dy>0 else -delta))
+        ends[ends.index(joint)]=moved
+        return outer,moved,ends
+    start,p,left=shift(rows[0][1],a,1)
+    end,q,right=shift(rows[2][1],b,-1)
+    if (q[0]-p[0])*u+(q[1]-p[1])*v<=0:
+        raise ValueError("collapsed or reversed center")
+    old=LineString([start,a,b,end])
+    new=LineString([start,p,q,end])
+    for _,t,i,o in doc.rows:
+        if not o or i in segments:
+            continue
+        if t=="LINE" and o["layerId"]==mid["layerId"]:
+            shape,width=LineString(endpoints(o)),o["width"]
+        elif t=="VIA":
+            shape,width=Point(o["centerX"],o["centerY"]),o["viaDiameter"]
+        else:
+            continue
+        if o.get("netName")==net:
+            for trace in (old,new):
+                hit=trace.intersection(shape)
+                if not hit.is_empty and not (hit.equals(Point(start)) or hit.equals(Point(end))):
+                    raise ValueError("interior branch or crossing")
+            if shape.distance(new)<(width+mid["width"])/2 and not shape.intersects(new):
+                raise ValueError("same-net copper overlap")
+        elif shape.distance(new)<clearance+(width+mid["width"])/2-1e-7:
+            raise ValueError("chain blocked by "+str(i))
+    selected=[(n,o,dict(segment=s,net=net,points=pts))
+              for (n,o),s,pts in zip(rows,segments,[left,[p,q],right])]
+    return selected,dict(detours=[plan for _,_,plan in selected],slide_mil=offset,
+                old_mil=round(old.length,4),new_mil=round(new.length,4))
+
+def slide_chain(board,net,segments,offset,clearance):
+    doc=Document(board,"PCB")
+    selected,plan=plan_slide(doc,net,segments,offset,clearance)
+    write_detours(doc,selected)
+    return plan
+
+
+def screen_slides(board,offset,clearance,nets=()):
+    from edit import bounds as endpoints
+    if not offset or not math.isfinite(offset) or not math.isfinite(clearance) or clearance<=0:
+        raise ValueError("finite nonzero offset and positive clearance required")
+    doc=Document(board,"PCB")
+    neighbors=defaultdict(list)
+    centers=[]
+    for _,t,i,o in doc.rows:
+        if t!="LINE" or not o or not o.get("netName") or (nets and o["netName"] not in nets):
+            continue
+        a,b=endpoints(o)
+        key=o["netName"],o["layerId"]
+        for pt in (a,b):
+            neighbors[key,pt].append(i)
+        if (a[0]==b[0])!=(a[1]==b[1]):
+            centers.append((key,i,a,b))
+    options,blocked=[],[]
+    for key,i,a,b in centers:
+        left,right=[[j for j in neighbors[key,pt] if j!=i] for pt in (a,b)]
+        if len(left)!=1 or len(right)!=1:
+            blocked.append(dict(net=key[0],center=i,reason="missing or ambiguous neighbors"))
+            continue
+        segments=[left[0],i,right[0]]
+        try:
+            _,plan=plan_slide(doc,key[0],segments,offset,clearance)
+        except ValueError as exc:
+            blocked.append(dict(net=key[0],center=i,reason=str(exc)))
+        else:
+            options.append(dict(plan,net=key[0],layer=key[1],segments=segments))
+    return dict(native_checked=False,available=len(options),rejected=len(blocked),
+                options=options,blocked=blocked)

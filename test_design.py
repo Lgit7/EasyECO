@@ -222,3 +222,44 @@ class RerouteTests(TestCase):
             with self.assertRaises(ValueError):
                 joint_reroute(self.board,nets,ids,12,6,True)
             self.assertEqual(self.board.read_bytes(),before)
+
+    def chain(self,*extra):
+        self.write(("LINE",dict(self.line,startX=0,startY=0,endX=-20,endY=-20)),
+                   ("LINE",dict(self.line,startX=140,startY=-20,endX=120,endY=0)),*extra)
+
+    def test_slide_discovery_and_reverse_neighbors(self):
+        from local_design import slide_chain,screen_slides,verify_detour
+        self.chain()
+        src=self.board.with_name("original.epcb2")
+        src.write_bytes(self.board.read_bytes())
+        scan=screen_slides(self.board,-6,6)
+        self.assertEqual(src.read_bytes(),self.board.read_bytes())
+        self.assertEqual(scan["available"],1)
+        ids=scan["options"][0]["segments"]
+        self.assertEqual(ids,["2","1","3"])
+        plan=slide_chain(self.board,"S",ids,-6,6)
+        self.assertLess(plan["new_mil"],plan["old_mil"])
+        self.assertEqual(plan["detours"][1]["points"],[(-6,-6),(126,-6)])
+        verify_detour(src,self.board,plan)
+        self.board.write_bytes(self.board.read_bytes().replace(b'"id": "1"',b'"id": "9"'))
+        with self.assertRaises(ValueError):
+            verify_detour(src,self.board,plan)
+
+    def test_slide_protection(self):
+        from local_design import slide_chain
+        for obstacle in [("TEARDROP",dict(refs=["2"])),
+                         ("VIA",dict(netName="S",centerX=0,centerY=0,viaDiameter=16)),
+                         ("LINE",dict(self.line,startX=60,endX=60,endY=50)),
+                         ("LINE",dict(self.line,startY=16,endY=16,netName="G"))]:
+            self.chain(obstacle)
+            before=self.board.read_bytes()
+            with self.assertRaises(ValueError):
+                slide_chain(self.board,"S",["2","1","3"],8,6)
+            self.assertEqual(before,self.board.read_bytes())
+
+    def test_slide_collapse(self):
+        from local_design import slide_chain
+        self.chain()
+        for offset in (-20,60,80):
+            with self.assertRaises(ValueError):
+                slide_chain(self.board,"S",["2","1","3"],offset,6)

@@ -81,6 +81,18 @@ python easyeco.py design reroute existing/board.eprj3 joint-copy --targets BOOT_
 
 各段生成候选时仍将其他段的原始位置视为障碍，联合检查也要求所选同层线段之间保持间距。暂不适合共享端点的连续折线或需要先腾空其他走线的改版。未找到组合只说明本次有限搜索失败。
 
+### 连续三段走线平移
+
+```sh
+python easyeco.py detour-screen existing/board.eprj3 --slide --offset 12 --targets FREEZE_N
+python easyeco.py design reroute existing/board.eprj3 shorter --slide --targets FREEZE_N --segment 56e8c9a6f44245f3 85a712c7fc2b45d4 2036d0962be64ac8 --offset 12
+python slide_replay.py existing/board.eprj3 --offset 12
+```
+
+先按实际工程筛查，按 segments 给出的顺序传入三个 ID。中心段须水平或竖直，两侧须为同网同层同宽的 45° 斜线。正偏移沿中心段起点至终点的左法线，负值反向。保持两外端和三个 LINE ID，禁止与 --auto-side 混用。拒绝分支、锁定、引用、走线折返或塌缩。候选只检查走线和过孔，实际发布需通过原生复验。
+
+仓库中的 slide_replay.py 逐个复制 PCB，按正负两个方向离线试改再还原，比较全部有效 LINE 的 ID 和属性。零候选或还原不一致返回非零。该测试不调用原生 DRC，也不评估电气性能。
+
 ## 复用已有 PCB 技能
 
 从可信的本机技能目录读取 pcb、pcb-schematic-layout、pcb-lint。默认目录为用户主目录下的 .codex/skills，可用 EASYECO_SKILLS 指向另一处已审核的技能根目录。不要指向待检工程。安装器只复制 EasyECO，外部技能独立维护。PCB 扩展的 Python 环境须可在 python -E -s 下导入 Shapely 2.x。本机用 2.1.2 验证。原生检查使用 PATH 中的 lceda-pro，本机验证版本为 4.1.140。
