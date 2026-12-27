@@ -146,12 +146,22 @@ def route(doc,parts,nets,width,clearance):
         doc.lines[-1] += b"\n"
     tracks = []
     result = {}
+    strategies = {}
     for net in nets:
         if net in ("","NC") or len(groups[net])!=2:
             raise ValueError("requires two physical pads per named net")
         (_,a,b,_),(_,c,d,_) = groups[net]
         margin=clearance+width/2
-        for points in paths((a,b),(c,d),clearance+width):
+        def candidates():
+            from grid_route import search
+            for path in paths((a,b),(c,d),clearance+width):
+                yield "direct",path
+            obstacles=[shape for name,shape in zip(names,shapes) if name!=net]
+            for step in (12,6):
+                for path in search((a,b),(c,d),step,area,obstacles,tracks,margin,
+                                   clearance+width,paths):
+                    yield f"grid-{step}",path
+        for strategy, points in candidates():
             line=LineString(points)
             if not area.contains(line) or not line.is_simple:
                 continue
@@ -160,6 +170,7 @@ def route(doc,parts,nets,width,clearance):
                 continue
             if any(math.dist(p,q)<1e-5 for p,q in zip(points,points[1:])):
                 continue
+            strategies[net]=strategy
             tracks.append(line)
             result[net]=round(line.length,4)
             for (x1,y1),(x2,y2) in zip(points,points[1:]):
@@ -175,7 +186,7 @@ def route(doc,parts,nets,width,clearance):
         raise ValueError("no routes")
 
     doc.path.write_bytes(b"".join(doc.lines))
-    return dict(length_mil=result)
+    return dict(length_mil=result,strategies=strategies)
 
 
 def edit_board(board,mode,targets,width=6,clearance=6):

@@ -6,7 +6,7 @@ import tempfile
 
 from transaction import publish
 
-MODULES = ("design_flow","design_job","identity","local_design","native_drc", "pcb_review", "agent_review", "bom", "crosscheck", "easyeco", "edit", "native",
+MODULES = ("grid_route","design_flow","design_job","identity","local_design","native_drc", "pcb_review", "agent_review", "bom", "crosscheck", "easyeco", "edit", "native",
            "preflight", "report", "review", "transaction")
 
 
