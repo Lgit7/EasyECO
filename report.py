@@ -19,6 +19,13 @@ def render(data, proposal):
                     for label, count in (("原理图页数",stats["pages"]),("PCB 位号",stats["pcb_parts"]),
                                          ("匹配脚号",stats["matched_pins"]),("布线相关记录",data["routes"]["total"])))
     parts = []
+    if data.get("pcb_review"):
+        pcb = data["pcb_review"]
+        parts.append("<h2>整板初筛 · 未签收</h2><p>换脚预检只判断本次改动能否在副本中执行。"
+                     "逐页和逐层结果见 <a href='pcb-review.json'>PCB 检查明细</a>。</p>")
+        parts.append(table(["类别", "检查结果"], [
+            ("阻塞项", " · ".join(map(str, pcb["blockers"])) or "未发现硬阻塞"),
+            ("未完成", " · ".join(map(str, pcb["incomplete"])) or "初筛已执行")]))
     if data["blockers"]:
         parts.append("<h2>阻塞原因</h2><ul>" + "".join(
             f"<li>{escape(reason)}</li>" for reason in data["blockers"]) + "</ul>")

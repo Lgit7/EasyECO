@@ -34,8 +34,8 @@ class Document:
         cid = one((o["parentId"] for _, t, _, o in self.rows if t == "ATTR"
                    and o.get("key") == "Designator" and o.get("value") == ref), ref)
         comp = one((o for _, t, i, o in self.rows if t == "COMPONENT" and i == cid), "component")
-        if comp.get("locked") or comp.get("pinSwap"):
-            raise ValueError("locked or pin-swapped component")
+        if comp.get("locked") or comp.get("pinSwap") or comp.get("isMirror"):
+            raise ValueError("locked or pin-swapped component or mirrored component")
         return cid, comp
 
     def replace(self, n, obj, field, old, new):

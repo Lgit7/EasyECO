@@ -1,11 +1,52 @@
-# EasyECO · AI 辅助工程改版
+# EasyECO — 基于工程语义理解与自动回归验证的硬件智能改版 Agent
 
-#嘉立创EDA AI生态热身赛
+嘉立创 EDA AI 生态热身赛 · AI Agent 赛道
 
-EasyECO 帮助硬件工程师核对连接器换型后的引脚映射。当前提供**跨文档检查、受限换脚与失败回滚**，输入原板、工程师确认的换脚表和候选新版，输出 JSON 变更计划或差异报告。使用 Python 3.11+ 标准库。默认发布还需嘉立创 EDA 专业版 CLI。
+EasyECO 将自然语言需求转为可审查的变更计划，在嘉立创 EDA 专业版工程副本中执行修改，逐项核对原理图、PCB 和 BOM。原始工程保持不变。
+
+## 当前验证结果
+
+| 真实工程 | 验证范围 | 结果 |
+|---|---|---|
+| 三页原理图，73 个器件 | 器件关联修复、局部布局、双焊盘布线 | 267 个引脚匹配，未连接记录由 267 降至 265 |
+| 四页原理图，四层 PCB | 逐脚不连接标记、器件属性同步、线宽修改及重铺铜 | 197 个引脚匹配，重开后 PCB DRC 为 0 |
+
+两套工程的原生网表错误均已消除，仍分别有 12 和 16 条原理图网格告警。验证使用工程现有规则，未做生产签收。仓库保留测试和脱敏结论，私有工程及完整日志仅在本地保存。
+
+使用 Python 3.11+，在仓库根目录运行 `python -m unittest discover`。基础命令只需标准库。原生检查依赖嘉立创 EDA 专业版 CLI，PCB 扩展另需下文列出的本地技能与 Shapely。
+
+## 网表修复与局部自动设计
+
+[开发验证记录](DESIGN-REGRESSION.md) · [Agent 操作说明](skills/easyeco/SKILL.md)
+
+```sh
+python easyeco.py design repair original/board.eprj3 repaired
+python easyeco.py design place repaired/board.eprj3 placed --targets R40 R41 R42 R43 R44 R45
+python easyeco.py design route placed/board.eprj3 routed --targets BAT9_FUSED --width 6 --clearance 6
+python easyeco.py design width existing/board.eprj3 wider --targets ADC_IN --width 7
+```
+
+命令中的位号、网络名和尺寸为实测样例，必须按项目要求替换。每次生成新目录，原工程保持不变。通过只表示本次变更满足局部检查。输出目录内查看 design-review.json，重复改版自动加序号。只读审查仍使用 pcb-review。
+
+## 复用已有 PCB 技能
+
+从可信的本机技能目录读取 pcb、pcb-schematic-layout、pcb-lint。默认目录为用户主目录下的 .codex/skills，可用 EASYECO_SKILLS 指向另一处已审核的技能根目录。不要指向待检工程。安装器只复制 EasyECO，外部技能独立维护。PCB 扩展的 Python 环境须可在 python -E -s 下导入 Shapely 2.x。本机用 2.1.2 验证。原生检查使用 PATH 中的 lceda-pro，本机验证版本为 4.1.140。
+
+```sh
+python easyeco.py request old/board.eprj3 intent.json review --native --pcb
+python easyeco.py pcb-review old/board.eprj3 > original.json
+python easyeco.py pcb-review new/board.eprj3 --before old/board.eprj3 --drc > comparison.json
+python easyeco.py pcb-review new/board.eprj3 --before old/board.eprj3 --protect ADC_IN GND --ground GND > protected.json
+```
+
+- request --pcb 在原有评审目录中增加 pcb-review.json，并在 HTML 标明整板状态。passed 只描述换脚可执行性。--native 验证文件格式，--drc 运行编辑器规则。后者在临时离线副本中运行，校验文件摘要、重开前后 PCB、逐脚网络和 BOM，记录客户端重写的文件。native_drc.candidate.netlists 独立解析两侧 JLCEDA 2.0 网表，按位号比较器件 ID、封装与逐脚网络，先核对 PCB 网表和磁盘文件是否一致。即使这些字段相符，编辑器 DRC 仍独立生效。一次仅支持一块板和一个原理图目录。
+- pcb-review 逐页执行 schematic_review、wire_spans，在板上执行 board_preflight、route_audit、opening_view、silk_review、teardrop_review。记录脚本与输入文件摘要。按 pcb 的六阶段记录检查状态，布局方案、实际回流、原生图面、装配及制造层仍需独立核查。默认没有 Gerber 证据。未布线的空信号层只表示未布线。
+- pcb-lint 规则目前覆盖 SCH-04、SCH-05 和 PCB-13 的器件坐标。名称中的括号料号只列为候选。--drc 增加 SCH-01 和 PCB-01。--before 与 --drc 合用时按违规对象、规则、位置和重复次数比较。原生检查结果不完整时，不报告通过。--protect 针对已布线网络，再核对端点、摆位、线宽、过孔、泪滴、铺铜和保存的填充记录。它不能证明封装库内部几何和制造铜完全相同。
+- 退出码 0 表示本次初筛完成且没有硬阻塞，1 表示发现阻塞项，2 表示输入、依赖或证据不完整。请同时查看 blockers、incomplete、stages 和各脚本详细候选。release_ready 始终为 false。完整工程、JSON 明细与原生结果应留在本地。
 
 ## 实测与修复
 
+[PCB 技能集成与真实工程复验](PCB-REGRESSION.md) 覆盖三页换脚、四页布线审查、受保护线宽负例和器件 ID 对照实验。首轮两块板均有原生网表错误，后续修复见开发验证记录。
 - [独立模型推理与执行证据](evidence/agent-29b913d/README.md)。GPT-6 Luna 和本地路由报告的 DeepSeek V4 Flash 各在新会话独立解析五条需求，决策经工具执行均为 5/5。第二条路由的上游厂商未独立确认。
 - [真实工程严格复验摘要](evidence/native-4.1.140.json)。在独立目录恢复缺失字段及原始图框图片，四个文档由 34 项错误、3 项警告降至 0 错误、0 警告。随后严格模式完成一次换脚，复验 267 个脚号网络，物料无差异。仍有 4 项跨文档引用信息提示。未作电气、生产或实物性能结论。
 
@@ -115,7 +156,7 @@ python easyeco.py check examples/before.epcb2 examples/moved.epcb2 proposal.json
 
 - 比较目标的已记录焊盘网络、位置、角度和层，其他器件还比较封装属性和已记录焊盘网络。允许目标封装变化，尚未验证其机械兼容性。
 - 对 LINE、VIA、ARC、POLY、POUR、TEARDROP、REGION 全量比较，任何变化均需人工复核，包括合理的局部重新布线。
-- 不解析封装库来证明焊盘完整性，不验证实际铜连接。check 只读。apply 的修改范围见下文。尚无 BOM 更新、模型接入或 ERC/DRC。通过仅代表已覆盖字段符合计划。
+- 不解析封装库来证明焊盘完整性，不验证实际铜连接。check 只读。apply 的修改范围见下文。不会更新 BOM 或自动执行电气检查。通过仅代表已覆盖字段符合计划。
 - 本机另用一份非公开工程做只读抽查，读出 42 个器件、137 个脚号映射、1032 条选定几何记录。在内存中注入换脚和未换脚两种结果，分别放行和拦截。未改写原工程。
 
 ## 可选的本机 EDA 自检
@@ -137,7 +178,7 @@ audit 从 sch 下各页嵌入的 SYMBOL 读取脚号及坐标，按实例位置�
 
 本机四页工程抽查中，42 个位号和 137 个引脚网络名匹配。25 个实例的 partId 与符号中唯一一组引脚的 partId 不同，按唯一组匹配，详见 single_part_fallback 标记。多组不做该推断。
 
-限制包括单板、平坦命名空间、同名标签视为同一网络、按页读取嵌入符号。镜像、非直角、无标签、只接到线段中部或无可比 PCB 网络的引脚可能返回 unresolved。多单元重复位号会拒绝解析。工具未计算分层网络、电气连通性或间接影响。请结合 EDA 原生网表复核。
+限制包括单板、平坦命名空间、同名标签视为同一网络、按页读取嵌入符号。只读核对支持直角旋转后的水平镜像。非直角、无标签、只接到线段中部或无可比 PCB 网络的引脚可能返回 unresolved。多单元重复位号会拒绝解析。工具未计算分层网络、电气连通性或间接影响。请结合 EDA 原生网表复核。
 
 ## 联合验收
 

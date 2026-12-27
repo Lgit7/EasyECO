@@ -19,6 +19,7 @@ def decode(s):
 
 def records(path, kind):
     active = found = False
+    attributes = set()
     with path.open(encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, 1):
             line = line.strip()
@@ -26,18 +27,25 @@ def records(path, kind):
                 continue
             try:
                 header, data = line.split("||", 1)
+                h = decode(header)
+                tag = h["type"]
+                # Native exports can omit the final delimiter on an empty ATTR.
+                # Only tolerate an inert deletion, never a missing value for a live ID.
+                if (active and kind == "SCH_PAGE" and tag == "ATTR" and not data
+                        and h.get("id") and h["id"] not in attributes and not stream.read(1)):
+                    continue
                 if not data.endswith("|"):
                     if not data.endswith("}") or stream.read(1):
                         raise ValueError("truncated record")
                     data += "|"
-                h = decode(header)
-                tag = h["type"]
                 if tag == "DOCHEAD":
                     active = decode(data[:-1])["docType"] == kind
                     if active and found:
                         raise ValueError("multiple main documents")
                     found |= active
                 elif active:
+                    if tag == "ATTR" and data[:-1]:
+                        attributes.add(h.get("id"))
                     yield tag, h.get("id"), decode(data[:-1]) if data[:-1] else {}
             except (KeyError, ValueError, TypeError) as exc:
                 raise ValueError(f"{path.name}:{number}: {exc}") from exc

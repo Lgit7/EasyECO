@@ -1,0 +1,178 @@
+"""Staged PCB edits. Never publish a candidate on a missing or regressed check."""
+from pathlib import Path
+import json
+import shutil
+import tempfile
+from bom import inventory
+from crosscheck import audit
+from design_job import job
+from identity import align, isolate, embed_devices
+from local_design import edit_board
+from native import decode, read, records
+from native_drc import compare, run, summarize
+from pcb_review import inspect_project, review
+from transaction import binding, publish, validate
+
+
+def check_scope(base, candidate, mode, targets):
+    a, b = read(base), read(candidate)
+    if inventory(base)!=inventory(candidate) or not audit(candidate)["passed"]:
+        raise ValueError("material or connectivity regression")
+    if a["parts"].keys()!=b["parts"].keys():
+        raise ValueError("part set changed")
+    moved=[]
+    for ref,old in a["parts"].items():
+        new=b["parts"][ref]
+        if old==new:
+            continue
+        if mode!="place" or ref not in targets or dict(old,x=new["x"],y=new["y"])!=new:
+            raise ValueError("protected component changed: "+ref)
+        moved.append(ref)
+    if mode in ("place","repair") and a["geometry"]!=b["geometry"]:
+        raise ValueError("protected geometry changed")
+    if mode=="repair" and a["parts"]!=b["parts"]:
+        raise ValueError("repair changed pad map")
+    if mode=="place" and not moved:
+        raise ValueError("no move")
+    return moved
+
+
+def pad_translations(base, candidate, moved):
+    old, new = read(base)["parts"], read(candidate)["parts"]
+    def pads(index):
+        rows=list(records(inspect_project(index)[2],"PCB"))
+        names={o["parentId"]:o["value"] for t,i,o in rows
+               if t=="ATTR" and o.get("key")=="Designator"}
+        result={}
+        for t,i,o in rows:
+            if t!="PAD_NET" or not o:
+                continue
+            _,cid,num,suffix=decode(i)
+            ref=names[cid]
+            if ref in moved:
+                result[cid+suffix]=(ref,num,o["padNet"])
+        return result
+    selected=pads(base)
+    if selected!=pads(candidate):
+        raise ValueError("pad identity changed during placement")
+    return {key:tuple(new[ref][axis]-old[ref][axis] for axis in ("x","y"))
+            for key,(ref,_,_) in selected.items()}
+
+
+def reconcile_moves(delta, translations):
+    # Preserve the raw native report. Only match the same previously open pad.
+    matched=[]
+    for row in list(delta["added"]):
+        kind, item = row
+        pad=item.get("obj1")
+        if kind!="pcb" or item.get("errorType")!="No Connection" or pad not in translations:
+            continue
+        for prev in delta["removed"]:
+            src=prev[1]
+            if prev[0]!=kind or dict(src,position=item.get("position"))!=item:
+                continue
+            if all(abs(item["position"][axis]-src["position"][axis]-shift)<1e-5
+                   for axis,shift in zip(("x","y"),translations[pad])):
+                delta["added"].remove(row)
+                delta["removed"].remove(prev)
+                matched.append(pad)
+                break
+    return matched
+
+
+def gate(before, after, mode, translations=None):
+    previous, current = summarize(before), summarize(after)
+    delta=compare(before,after)
+    matched=reconcile_moves(delta,translations or {}) if mode=="place" else []
+    if not previous["unchanged_readback"] or not current["unchanged_readback"]:
+        raise ValueError("native readback changed")
+    if "error" in before["netlists"] or after["netlists"].get("differences")!=[]:
+        raise ValueError("incomplete or unequal exported netlists")
+    if current["pcb"].get("Netlist Error") or delta["added"]:
+        raise ValueError("unresolved netlist or new native violations")
+    if mode=="route" and current["pcb"].get("No Connection",0)>=previous["pcb"].get("No Connection",0):
+        raise ValueError("no verified connection improvement")
+    if mode=="width" and current["pcb"]:
+        raise ValueError("width change requires clean PCB DRC")
+    return dict(before=previous,after=current,retained=delta["retained"],translated_open_pads=matched,removed=len(delta["removed"]))
+
+
+def execute(args):
+    idx,files,board,pages=inspect_project(args.index)
+    dest=Path(args.destination).absolute()
+    if dest.exists() or dest.is_symlink() or not dest.parent.is_dir() or dest.resolve().is_relative_to(idx.parent):
+        raise ValueError("new external destination required")
+    mode=args.mode
+    if mode=="width" and args.width is None:
+        raise ValueError("an explicit width in mil is required")
+    if args.width is None:
+        args.width=6
+    if mode!="repair" and (args.isolate_nc or not args.targets):
+        raise ValueError("supply targets; --isolate-nc is only for repair")
+    if mode=="repair" and args.targets:
+        raise ValueError("repair uses explicit --isolate-nc ref.pin entries only")
+    if len(set(args.targets))!=len(args.targets):
+        raise ValueError("duplicate targets")
+    capture={}
+    before=run(idx,export_capture=capture)
+    if before["design_files"]!=files:
+        raise ValueError("baseline changed")
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage=Path(tmp)/"copy"
+        shutil.copytree(idx.parent,stage,symlinks=True)
+        candidate=stage/idx.name
+        if binding(candidate)!=files:
+            raise ValueError("copy mismatch")
+        pcb=stage/board.relative_to(idx.parent)
+        if mode=="repair":
+            changes=align(pcb,capture)
+            requested=set(args.isolate_nc)
+            if requested:
+                allowed={i["ref"]+"."+i["pin"] for i in before["netlists"]["differences"]
+                         if i["field"]=="net" and i["schematic"]=="NC" and i["pcb"]==""}
+                if not requested<=allowed:
+                    raise ValueError("no matching native NC evidence")
+                done=set().union(*(isolate(stage/p.relative_to(idx.parent),requested) for p in pages))
+                if done!=requested:
+                    raise ValueError("NC coverage mismatch")
+            edits=dict(bindings=changes,isolated=sorted(requested),embedded=embed_devices(pcb))
+        else:
+            if not audit(idx)["passed"]:
+                raise ValueError("repair baseline first")
+            edits=edit_board(pcb,mode,args.targets,args.width,args.clearance)
+            if mode=="width" and any(t=="POUR" and o for t,_,o in records(pcb,"PCB")):
+                rebuilt=Path(tmp)/"rebuild"
+                edits["repour"]=job(candidate,rebuilt,"repour",[])
+                if edits["repour"].get("saved") is not True:
+                    raise ValueError("repour not saved")
+                stage=rebuilt
+                candidate=stage/idx.name
+        moved=check_scope(idx,candidate,mode,args.targets)
+        report=review(candidate,idx)
+        changes=report["route_audit"].get("changes",{})
+        if report["incomplete"] or (mode in ("route","width") and set(changes)!=set(args.targets)):
+            raise ValueError("incomplete skill evidence or unexpected changed nets")
+        if mode=="width" and (report["route_audit"]["failures"] or report["teardrop_review"]["issues"]):
+            raise ValueError("route or teardrop regression")
+        checked={}
+        for rel,h in binding(candidate).items():
+            if files.get(rel)!=h and rel.endswith((".esch2",".epcb2")):
+                checked[rel]=validate(stage/rel)
+                if not checked[rel]["passed"] or checked[rel]["summary"].get("byCode",{}).get("REF_DANGLING"):
+                    raise ValueError("native format error: "+rel)
+        after=run(candidate)
+        if (files!=binding(idx) or binding(candidate)!=report["design_files"]
+                or after["design_files"]!=report["design_files"]):
+            raise ValueError("concurrent edit")
+        shifts=pad_translations(idx,candidate,moved) if moved else {}
+        summary=gate(before,after,mode,shifts)
+        data=dict(mode=mode,edits=edits,moved=moved,summary=summary,release_ready=False)
+        evidence=stage/"design-review.json"
+        version=1
+        while evidence.exists():
+            version+=1
+            evidence=stage/f"design-review-{version}.json"
+        with evidence.open("x",encoding="utf8") as stream:
+            json.dump(dict(**data,skills=report,baseline=before,verification=after,formats=checked),stream,indent=2)
+        publish(stage,dest)
+        return dict(published=True,project=str(dest/idx.name),**data)

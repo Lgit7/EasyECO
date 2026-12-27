@@ -37,27 +37,34 @@ def library(path):
     return symbols
 
 
-def endpoint(component, pin):
+def endpoint(component, pin, *, read_mirror=False):
     x, y = pin["x"], pin["y"]
     angle = component.get("rotation", 0)
-    if component.get("isMirror") or angle not in (0, 90, 180, 270):
+    if (component.get("isMirror") and not read_mirror) or angle not in (0, 90, 180, 270):
         return None
     if any(obj.get("yAxisDirection", "up") != "up" for obj in (component, pin)):
         return None
     for _ in range(int(angle // 90)):
         x, y = -y, x
+    if component.get("isMirror"):
+        x = -x  # horizontal reflection in sheet coordinates after rotation
     return component["x"] + x, component["y"] + y
 
 
 def sheet(path):
     symbols = library(path)
+    nc = {}
+    segments = []
     components, attrs, ends = {}, defaultdict(dict), defaultdict(set)
     for tag, key, obj in records(path, "SCH_PAGE"):
         if tag == "COMPONENT":
             put(components, key, obj)
         elif tag == "ATTR" and obj.get("key") in ("Symbol","Designator","Footprint","NET"):
             put(attrs[obj["parentId"]], obj["key"], obj["value"])
+        elif tag == "ATTR" and obj.get("key") == "NO_CONNECT" and obj.get("value") == "yes":
+            put(nc, obj["parentId"], (obj["x"], obj["y"]))
         elif tag == "LINE" and obj.get("lineGroup"):
+            segments.append((obj["startX"], obj["startY"], obj["endX"], obj["endY"]))
             for side in ("start", "end"):
                 ends[obj[side+"X"], obj[side+"Y"]].add(obj["lineGroup"])
     for key, fields in list(attrs.items()):
@@ -69,17 +76,27 @@ def sheet(path):
         parts = {pin["partId"] for pin in pins.values()}
         single = len(parts) == 1 and comp["partId"] not in parts
         nets = {}
+        isolated = []
         for pid, pin in pins.items():
             if not single and pin["partId"] != comp["partId"]:
                 continue
-            point = endpoint(comp, pin)
+            point = endpoint(comp, pin, read_mirror=True)
             names = {attrs[group].get("NET") for group in ends.get(point, ())}
             net = names.pop() if len(names) == 1 else None
             number = numbers[pid]
             if number is None:
                 raise ValueError("missing pin number")
+            if (key+"-"+pid) in nc:
+                if point is None or point != nc[key+"-"+pid]:
+                    raise ValueError(f"misplaced no-connect: {ref}.{number}")
+                x,y = point
+                if any((x-a)*(d-b)==(y-b)*(c-a) and (x-a)*(x-c)+(y-b)*(y-d)<=0
+                       for a,b,c,d in segments):
+                    raise ValueError(f"wired no-connect: {ref}.{number}")
+                isolated.append(str(number))
+                net = ""
             put(nets, str(number), net)
-        yield ref, dict(sheet=path.name, single_part_fallback=single, footprint=fields.get("Footprint"), pins=nets)
+        yield ref, dict(sheet=path.name, single_part_fallback=single, footprint=fields.get("Footprint"), pins=nets, no_connect=isolated)
 
 
 def audit(index):
@@ -106,6 +123,9 @@ def audit(index):
             issues.append(dict(ref=ref, issue="no symbol pins"))
         for pin in sorted(a["pins"].keys() | b["pins"].keys()):
             left, right = a["pins"].get(pin), b["pins"].get(pin)
+            if pin in a["no_connect"] and left == right == "":
+                matched += 1
+                continue
             if not all(isinstance(v, str) and v.strip() for v in (left,right)):
                 reason = "unresolved"
             elif left != right:

@@ -85,9 +85,25 @@ def verify(before_path, after_path, proposal):
 def main():
     cli = argparse.ArgumentParser()
     sub = cli.add_subparsers(dest="action", required=True)
+    design = sub.add_parser("design", help="create a native-checked engineering copy")
+    design.add_argument("mode", choices=["repair","place","route","width"])
+    design.add_argument("index")
+    design.add_argument("destination")
+    design.add_argument("--targets", nargs="+", default=[])
+    design.add_argument("--isolate-nc", nargs="+", default=[])
+    design.add_argument("--width", type=float, help="trace width in mil")
+    design.add_argument("--clearance", type=float, default=6)
+    pcb = sub.add_parser("pcb-review", help="read-only PCB skill evidence, not production approval")
+    pcb.add_argument("index")
+    pcb.add_argument("--before")
+    pcb.add_argument("--drc", action="store_true", help="run detailed native rules on disposable offline copies")
+    pcb.add_argument("--protect", nargs="+", default=[])
+    pcb.add_argument("--ground", nargs="+", default=["GND"])
     for command, fields in {"request": ["before","intent","destination"], "preflight": ["before","proposal"], "bom": ["before"], "bom-diff": ["before", "after"], "apply": ["before", "proposal", "destination"], "impact": ["before", "target"], "audit": ["before"], "inspect": ["before"], "plan": ["before","target","mapping"],
                             "verify": ["before","after","proposal"], "check": ["before","after","proposal"]}.items():
         parser = sub.add_parser(command)
+        if command == "request":
+            parser.add_argument("--pcb", action="store_true", help="include PCB skill evidence in review package")
         if command == "preflight":
             parser.add_argument("--html", action="store_true", help="write a self-contained HTML report to stdout")
         if command in ("preflight", "request"):
@@ -100,8 +116,18 @@ def main():
             parser.add_argument(field)
     args = cli.parse_args()
     try:
+        if args.action == "design":
+            from design_flow import execute
+            result = execute(args)
+            print(json.dumps(result, indent=2))
+            return int(not result["published"])
+        if args.action == "pcb-review":
+            from pcb_review import review as pcb_review
+            result = pcb_review(args.index, args.before, args.protect, args.ground, drc=args.drc)
+            print(json.dumps(result, indent=2))
+            return 2 if result["incomplete"] else int(bool(result["blockers"]))
         if args.action == "request":
-            result = prepare_review(args.before, args.intent, args.destination, plan, args.native)
+            result = prepare_review(args.before, args.intent, args.destination, plan, args.native, pcb=args.pcb)
             print(json.dumps(result, indent=2))
             return int(not result["passed"])
         if args.action == "bom":

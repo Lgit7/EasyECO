@@ -67,7 +67,7 @@ def resolve(board, request):
     return ref, mapping
 
 
-def prepare_review(index, intent_file, destination, planner, native=False):
+def prepare_review(index, intent_file, destination, planner, native=False, *, pcb=False):
     index = Path(index).resolve(strict=True)
     dest = Path(destination).absolute()
     if index.suffix != ".eprj3" or dest.resolve().is_relative_to(index.parent):
@@ -88,6 +88,15 @@ def prepare_review(index, intent_file, destination, planner, native=False):
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".review-") as tmp:
         folder = Path(tmp)/"review"
         folder.mkdir()
+        if pcb:
+            from pcb_review import review
+            evidence = review(index)
+            if evidence["design_files"] != files:
+                raise ValueError("PCB review baseline mismatch")
+            result["pcb_review"] = dict(status=evidence["status"], release_ready=False,
+                                        blockers=evidence["blockers"], incomplete=evidence["incomplete"])
+            (folder/"pcb-review.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+            report["pcb_review"] = result["pcb_review"]
         for name, obj in (("intent",request),("preflight",report),("summary",result)):
             (folder/(name+".json")).write_text(json.dumps(obj, indent=2, ensure_ascii=False),
                                               encoding="utf-8")

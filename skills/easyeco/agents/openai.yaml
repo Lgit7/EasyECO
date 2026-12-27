@@ -1,4 +1,4 @@
 interface:
   display_name: "EasyECO"
-  short_description: "嘉立创工程换脚、跨页影响分析、物料核对与候选副本验收"
+  short_description: "嘉立创换脚、跨页网络、PCB 布线保护及原生 ERC/DRC 复验"
   default_prompt: "使用 $easyeco 检查 J1 交换 1、2 脚会影响哪些网络，先生成预检报告。"

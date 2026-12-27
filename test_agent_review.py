@@ -63,6 +63,17 @@ class AgentReview(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_review(self.idx,self.intent,folder,plan)
 
+    def test_pcb_evidence_is_separate_from_edit_scope(self):
+        from transaction import binding
+        evidence = dict(design_files=binding(self.idx), status="blocked",
+                        blockers=["SCH-05"], incomplete=[])
+        with patch("pcb_review.review",return_value=evidence):
+            result = prepare_review(self.idx,self.intent,self.out,plan,pcb=True)
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["pcb_review"]["release_ready"])
+        self.assertEqual(json.loads((self.out/"pcb-review.json").read_text()),evidence)
+        self.assertEqual(json.loads((self.out/"summary.json").read_text()),result)
+
     def test_installed_end_to_end(self):
         initial = manifest(self.idx.parent)
         directory = install(self.root/"skills")
