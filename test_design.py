@@ -181,3 +181,44 @@ class RerouteTests(TestCase):
         plan=reroute(self.board,"S","1",12,6,True)
         self.assertGreater(plan["points"][1][0],24)
         self.assertLess(plan["feasible"],plan["attempts"])
+
+    def parallel_pair(self,wall):
+        self.write(("LINE",dict(self.line,startX=120,endX=0,startY=30,endY=30,netName="B")),
+                   ("LINE",dict(self.line,startY=-wall,endY=-wall,netName="G")),
+                   ("LINE",dict(self.line,startY=30+wall,endY=30+wall,netName="G")))
+
+    def test_joint_selects_alternative(self):
+        from local_design import joint_reroute,screen_detours,verify_detour
+        from edit import Document
+        from shapely.geometry import LineString
+        self.parallel_pair(30)
+        source=self.board.with_name("before.epcb2")
+        source.write_bytes(self.board.read_bytes())
+        first=screen_detours(self.board,12,6,["S","B"])["options"]
+        def gap(plans):
+            a,b=[LineString(p["points"]) for p in plans]
+            return a.distance(b)-6
+        self.assertLess(gap(first),6)
+        result=joint_reroute(self.board,["S","B"],["1","2"],12,6,True)
+        self.assertGreaterEqual(gap(result["detours"]),6)
+        self.assertGreater(result["trials"],2)
+        verify_detour(source,self.board,result)
+        rows=Document(self.board,"PCB").rows
+        self.assertEqual(len({i for _,_,i,_ in rows}),12)
+
+    def test_joint_impossible_preserves_input(self):
+        from local_design import joint_reroute
+        self.parallel_pair(20)
+        before=self.board.read_bytes()
+        with self.assertRaisesRegex(ValueError,"jointly"):
+            joint_reroute(self.board,["S","B"],["1","2"],12,6,True)
+        self.assertEqual(self.board.read_bytes(),before)
+
+    def test_joint_scope(self):
+        from local_design import joint_reroute
+        self.parallel_pair(30)
+        before=self.board.read_bytes()
+        for nets,ids in [(["S"],["1","2"]),(["S"],["1","1"]),(["S","B","G"],["1","2"])]:
+            with self.assertRaises(ValueError):
+                joint_reroute(self.board,nets,ids,12,6,True)
+            self.assertEqual(self.board.read_bytes(),before)

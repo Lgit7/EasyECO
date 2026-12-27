@@ -69,6 +69,18 @@ python easyeco.py design reroute existing/board.eprj3 auto-copy --targets TFT_CS
 
 --auto-side 使用正偏移距离，以原段中点为绕行中心，左右两侧最多试 18 种折点组合。按到异网同层走线和过孔的最小边缘间距选优，相同间距优先缩小改动范围。结果中的 offset_mil 带方向。需要指定方向时保留原来的有符号 --offset 用法，不加 --auto-side。仅支持同层直线段，不验证时序、差分等长和回流路径。
 
+### 多网络联合绕行
+
+```sh
+python easyeco.py design reroute existing/board.eprj3 joint-copy --targets BOOT_N I2C_SDA --segment 66dda6cb289a4318 358693cc45514fea --offset 48 --auto-side --clearance 6
+```
+
+--segment 可传入多个不同的 LINE ID。--targets 必须恰好列出这些线段所属的网络，每个网络列一次。请从当前工程的 detour-screen 结果核对 ID。示例尺寸仅用于回归。
+
+先处理候选较少的线段，逐一检查同层候选之间的边缘间距。冲突时回退重选，找到首个可行组合后统一写入副本、重铺铜并复验。design-review.json 中的 trials 是尝试次数，detours 各项的 rank 是所选路径的单段排名。无解或超过 10000 次尝试时停止，原工程保持不变。
+
+各段生成候选时仍将其他段的原始位置视为障碍，联合检查也要求所选同层线段之间保持间距。暂不适合共享端点的连续折线或需要先腾空其他走线的改版。未找到组合只说明本次有限搜索失败。
+
 ## 复用已有 PCB 技能
 
 从可信的本机技能目录读取 pcb、pcb-schematic-layout、pcb-lint。默认目录为用户主目录下的 .codex/skills，可用 EASYECO_SKILLS 指向另一处已审核的技能根目录。不要指向待检工程。安装器只复制 EasyECO，外部技能独立维护。PCB 扩展的 Python 环境须可在 python -E -s 下导入 Shapely 2.x。本机用 2.1.2 验证。原生检查使用 PATH 中的 lceda-pro，本机验证版本为 4.1.140。

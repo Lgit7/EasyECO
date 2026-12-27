@@ -215,7 +215,7 @@ def edit_board(board,mode,targets,width=6,clearance=6):
     doc.save()
     return result
 
-def plan_detour(doc, net, segment, offset, clearance, auto_side=False):
+def plan_detour(doc, net, segment, offset, clearance, auto_side=False, *, ranked=False):
     """Replace the middle of an axial trace with a signed parallel detour."""
     from shapely.geometry import LineString, Point
     from edit import bounds as endpoints, one
@@ -287,11 +287,14 @@ def plan_detour(doc, net, segment, offset, clearance, auto_side=False):
             options.append(((round(gap,6),left+right),side,points,trace))
     if not options:
         raise ValueError("no clear local detour")
-    score,offset,pts,path=max(options,key=lambda x:x[0])
-    return n,line,dict(segment=segment,net=net,points=pts,offset_mil=offset,
+    plans=[]
+    for score,side,pts,path in sorted(options,key=lambda x:x[0],reverse=True):
+        plans.append(dict(segment=segment,net=net,points=pts,offset_mil=side,
                 auto_side=auto_side,attempts=attempts,feasible=len(options),
                 min_trace_via_gap_mil=score[0] if math.isfinite(score[0]) else None,
-                old_mil=length,new_mil=round(path.length,4))
+                old_mil=length,new_mil=round(path.length,4)))
+    return n,line,plans if ranked else plans[0]
+
 
 def screen_detours(board, offset, clearance, nets=()):
     if not all(math.isfinite(x) and x>0 for x in (offset,clearance)):
@@ -315,18 +318,71 @@ def screen_detours(board, offset, clearance, nets=()):
 def reroute(board, net, segment, offset, clearance, auto_side=False):
     doc=Document(board,"PCB")
     n,line,plan=plan_detour(doc,net,segment,offset,clearance,auto_side)
-    pts=plan["points"]
+    write_detours(doc,[(n,line,plan)])
+    return plan
+
+
+def joint_reroute(board,nets,segments,offset,clearance,auto_side):
+    from shapely.geometry import LineString
+    from edit import one
+    if not segments or len(set(segments))!=len(segments):
+        raise ValueError("missing or duplicate trace ID")
+    doc=Document(board,"PCB")
+    tasks=[]
+    for segment in segments:
+        net=one((o.get("netName") for _,t,i,o in doc.rows if t=="LINE" and i==segment and o),"trace")
+        if net not in nets:
+            raise ValueError("unapproved trace net")
+        tasks.append(plan_detour(doc,net,segment,offset,clearance,auto_side,ranked=True))
+    if set(nets)!={line["netName"] for _,line,_ in tasks}:
+        raise ValueError("requested nets differ from trace nets")
+    tasks.sort(key=lambda task:len(task[2]))
+    selected=[]
+    trials=0
+    def search():
+        nonlocal trials
+        if len(selected)==len(tasks):
+            return True
+        n,line,plans=tasks[len(selected)]
+        for rank,plan in enumerate(plans,1):
+            trials+=1
+            if trials>10000:
+                raise ValueError("joint search budget exhausted")
+            shape=LineString(plan["points"])
+            gaps=[]
+            for _,other,prior in selected:
+                if other["layerId"]!=line["layerId"]:
+                    continue
+                gap=shape.distance(LineString(prior["points"]))-(other["width"]+line["width"])/2
+                if gap<clearance-1e-7:
+                    break
+                gaps.append(round(gap,6))
+            else:
+                selected.append((n,line,dict(plan,rank=rank,prior_gap_mil=min(gaps,default=None))))
+                if search():
+                    return True
+                selected.pop()
+        return False
+    if not search():
+        raise ValueError("no jointly clear detours")
+    write_detours(doc,selected)
+    return dict(detours=[plan for _,_,plan in selected],trials=trials)
+
+
+def write_detours(doc,selected):
     ticket = max(decode(l.split(b"||",1)[0].decode("utf-8-sig")).get("ticket",0)
                  for l in doc.lines if l.strip())
-    for j,((x,y),(xx,yy)) in enumerate(zip(pts,pts[1:])):
-        obj = dict(line,startX=x,startY=y,endX=xx,endY=yy)
-        if not j:
-            replace(doc,n,obj)
-        else:
-            head = dict(type="LINE",ticket=ticket+j,id=uuid.uuid4().hex[:16])
-            doc.changes[n] += (json.dumps(head)+"||"+json.dumps(obj)+"|\n").encode()
+    for n,line,plan in selected:
+        pts=plan["points"]
+        for j,((x,y),(xx,yy)) in enumerate(zip(pts,pts[1:])):
+            obj = dict(line,startX=x,startY=y,endX=xx,endY=yy)
+            if not j:
+                replace(doc,n,obj)
+            else:
+                head = dict(type="LINE",ticket=ticket+j,id=uuid.uuid4().hex[:16])
+                doc.changes[n] += (json.dumps(head)+"||"+json.dumps(obj)+"|\n").encode()
+        ticket+=len(pts)-2
     doc.save()
-    return plan
 
 
 def verify_detour(source, candidate, edits):
@@ -338,11 +394,13 @@ def verify_detour(source, candidate, edits):
     def key(t,o):
         return t,tuple(sorted((k,repr(v) if isinstance(v,(dict,list)) else v) for k,v in o.items()))
     rows=tracks(source)
-    segment=edits["segment"]
-    line, = [o for t,i,o in rows if t=="LINE" and i==segment]
-    expected=Counter(key(t,o) for t,i,o in rows if not (t=="LINE" and i==segment))
-    points=edits["points"]
-    for (x,y),(xx,yy) in zip(points,points[1:]):
-        expected[key("LINE",dict(line,startX=x,startY=y,endX=xx,endY=yy))]+=1
+    plans=edits.get("detours",[edits])
+    ids={plan["segment"] for plan in plans}
+    expected=Counter(key(t,o) for t,i,o in rows if not (t=="LINE" and i in ids))
+    for plan in plans:
+        line, = [o for t,i,o in rows if t=="LINE" and i==plan["segment"]]
+        points=plan["points"]
+        for (x,y),(xx,yy) in zip(points,points[1:]):
+            expected[key("LINE",dict(line,startX=x,startY=y,endX=xx,endY=yy))]+=1
     if expected!=Counter(key(t,o) for t,i,o in tracks(candidate)):
         raise ValueError("post-repour trace, via or teardrop mismatch")

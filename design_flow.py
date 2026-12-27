@@ -127,8 +127,8 @@ def execute(args):
         raise ValueError("new external destination required")
     mode=args.mode
     if mode=="reroute":
-        if len(args.targets)!=1 or not args.segment or args.offset is None or args.width is not None:
-            raise ValueError("reroute requires one net, --segment and --offset, preserving width")
+        if not args.targets or not args.segment or args.offset is None or args.width is not None:
+            raise ValueError("reroute requires target nets, --segment and --offset, preserving width")
     elif getattr(args,"auto_side",False) or getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
         raise ValueError("segment and offset require reroute")
     if mode=="width" and args.width is None:
@@ -178,8 +178,11 @@ def execute(args):
             if not audit(idx)["passed"]:
                 raise ValueError("repair baseline first")
             if mode=="reroute":
-                from local_design import reroute
-                edits=reroute(pcb,args.targets[0],args.segment,args.offset,args.clearance,args.auto_side)
+                from local_design import reroute,joint_reroute
+                if len(args.segment)==1 and len(args.targets)==1:
+                    edits=reroute(pcb,args.targets[0],args.segment[0],args.offset,args.clearance,args.auto_side)
+                else:
+                    edits=joint_reroute(pcb,args.targets,args.segment,args.offset,args.clearance,args.auto_side)
             else:
                 edits=edit_board(pcb,mode,args.targets,args.width,args.clearance)
             if mode in ("width","reroute") and any(t=="POUR" and o for t,_,o in records(pcb,"PCB")):

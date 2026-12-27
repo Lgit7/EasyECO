@@ -93,7 +93,7 @@ def main():
     design.add_argument("--to-part")
     design.add_argument("--targets", nargs="+", default=[])
     design.add_argument("--isolate-nc", nargs="+", default=[])
-    design.add_argument("--segment")
+    design.add_argument("--segment",nargs="+")
     design.add_argument("--auto-side",action="store_true",help="search both sides around the segment midpoint")
     design.add_argument("--offset",type=float,help="signed local trace offset in mil")
     design.add_argument("--width", type=float, help="trace width in mil")
