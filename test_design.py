@@ -153,3 +153,31 @@ class RerouteTests(TestCase):
         self.board.write_bytes(self.board.read_bytes().replace(b'"width":6',b'"width":7',1))
         with self.assertRaises(ValueError):
             verify_detour(source,self.board,edits)
+
+    def test_auto_side_and_read_only_screen(self):
+        from local_design import screen_detours,reroute
+        self.write(("LINE",dict(self.line,startY=20,endY=20,netName="G")))
+        before=self.board.read_bytes()
+        report=screen_detours(self.board,12,6,["S"])
+        self.assertEqual(before,self.board.read_bytes())
+        self.assertEqual(report["available"],1)
+        self.assertFalse(report["native_checked"])
+        plan=report["options"][0]
+        self.assertEqual(plan["offset_mil"],-12)
+        self.assertEqual(plan["feasible"],9)
+        self.assertEqual(plan["points"],reroute(self.board,"S","1",12,6,True)["points"])
+
+    def test_auto_blocked_both_sides(self):
+        from local_design import reroute
+        self.write(*[("LINE",dict(self.line,startY=y,endY=y,netName="G")) for y in (-20,20)])
+        before=self.board.read_bytes()
+        with self.assertRaisesRegex(ValueError,"no clear"):
+            reroute(self.board,"S","1",12,6,True)
+        self.assertEqual(before,self.board.read_bytes())
+
+    def test_auto_move_bends_past_obstacles(self):
+        from local_design import reroute
+        self.write(*[("VIA",dict(centerX=24,centerY=y,viaDiameter=16,netName="G")) for y in (-20,20)])
+        plan=reroute(self.board,"S","1",12,6,True)
+        self.assertGreater(plan["points"][1][0],24)
+        self.assertLess(plan["feasible"],plan["attempts"])

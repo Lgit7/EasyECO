@@ -58,7 +58,16 @@ python easyeco.py design reroute existing/board.eprj3 detour --targets TFT_CS_N 
 
 按实际 PCB 中 LINE 的 ID 和网络名指定一段水平或竖直走线。偏移量以 mil 为单位，正值沿起点到终点方向的左法线，负值取反。偏移绝对值至少为线宽，原段长度至少为偏移绝对值的五倍。保留两端、原层和线宽，将中部平移并以 45° 线段连接。拒绝锁定、分组、泪滴引用以及检测到的中间分支。检查其他网络的同层走线和过孔间距，焊盘和铺铜等依赖原生规则复验。重铺铜后逐项比对走线、过孔和泪滴，PCB DRC 须无报项。
 
-仅用于指定直线段的局部调整。不会自动选取绕行侧或换层，不验证时序、差分等长和回流路径。
+### 自动选择绕行侧和折点
+
+```sh
+python easyeco.py detour-screen existing/board.eprj3 --offset 12 --clearance 6 --targets TFT_CS_N
+python easyeco.py design reroute existing/board.eprj3 auto-copy --targets TFT_CS_N --segment c429c883252a4a53 --offset 12 --auto-side
+```
+
+只读筛查可省略 --targets 扫描全板。逐段独立计算 options 和 blocked，列出线段 ID、候选折点、间距或拒绝原因。native_checked 为 false，不能据此判定原生 DRC 通过，也不能直接合并多段结果。
+
+--auto-side 使用正偏移距离，以原段中点为绕行中心，左右两侧最多试 18 种折点组合。按到异网同层走线和过孔的最小边缘间距选优，相同间距优先缩小改动范围。结果中的 offset_mil 带方向。需要指定方向时保留原来的有符号 --offset 用法，不加 --auto-side。仅支持同层直线段，不验证时序、差分等长和回流路径。
 
 ## 复用已有 PCB 技能
 

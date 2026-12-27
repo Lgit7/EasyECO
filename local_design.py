@@ -215,11 +215,10 @@ def edit_board(board,mode,targets,width=6,clearance=6):
     doc.save()
     return result
 
-def reroute(board, net, segment, offset, clearance):
+def plan_detour(doc, net, segment, offset, clearance, auto_side=False):
     """Replace the middle of an axial trace with a signed parallel detour."""
     from shapely.geometry import LineString, Point
     from edit import bounds as endpoints, one
-    doc = Document(board, "PCB")
     n, line = one(((n,o) for n,t,i,o in doc.rows if t=="LINE" and i==segment and o), "trace")
     if not net or line.get("netName") != net or line.get("locked") or line.get("groupId"):
         raise ValueError("wrong net, grouped or locked trace")
@@ -234,28 +233,89 @@ def reroute(board, net, segment, offset, clearance):
     u,v = (b[0]-a[0])/length, (b[1]-a[1])/length
     def at(x,y):
         return (a[0]+u*x-v*y,a[1]+v*x+u*y)
-    pts = [a,at(d,0),at(2*d,offset),at(length-2*d,offset),at(length-d,0),b]
-    path = LineString(pts)
     old = LineString([a,b])
+    obstacles=[]
     for _,t,i,o in doc.rows:
         if not o or i==segment:
             continue
         if t=="LINE" and o["layerId"]==line["layerId"]:
-            shape = LineString(endpoints(o))
-            width = o["width"]
+            shape,width = LineString(endpoints(o)),o["width"]
         elif t=="VIA":
-            shape = Point(o["centerX"],o["centerY"])
-            width = o["viaDiameter"]
+            shape,width = Point(o["centerX"],o["centerY"]),o["viaDiameter"]
         else:
             continue
-        if o.get("netName")==net:
-            for trace in (old,path):
-                hit = trace.intersection(shape)
-                if not hit.is_empty and not (hit.equals(Point(a)) or hit.equals(Point(b))):
-                    raise ValueError("interior branch or self-crossing")
+        same = o.get("netName")==net
+        if same:
+            hit=old.intersection(shape)
+            if not hit.is_empty and not (hit.equals(Point(a)) or hit.equals(Point(b))):
+                raise ValueError("interior branch or self-crossing")
+        obstacles.append((shape,(line["width"]+width)/2,same,i))
+
+    def candidates():
+        if not auto_side:
+            yield offset,d,d
+            return
+        if offset<=0:
+            raise ValueError("auto-side needs positive offset")
+        # Keep a central plateau at least one offset long.
+        extra=(length-5*d)/2
+        for side in (d,-d):
+            for left in sorted({d,d+extra/2,d+extra}):
+                for right in sorted({d,d+extra/2,d+extra}):
+                    yield side,left,right
+
+    options=[]
+    attempts=0
+    for side,left,right in candidates():
+        attempts+=1
+        points=[a,at(left,0),at(left+d,side),at(length-right-d,side),at(length-right,0),b]
+        trace=LineString(points)
+        gap=math.inf
+        for shape,radius,same,i in obstacles:
+            if same:
+                hit=trace.intersection(shape)
+                if hit.is_empty or hit.equals(Point(a)) or hit.equals(Point(b)):
+                    continue
+            else:
+                gap=min(gap,trace.distance(shape)-radius)
+                if gap>=clearance-1e-7:
+                    continue
+            if not auto_side:
+                raise ValueError("detour blocked by "+str(i))
+            break
+        else:
+            options.append(((round(gap,6),left+right),side,points,trace))
+    if not options:
+        raise ValueError("no clear local detour")
+    score,offset,pts,path=max(options,key=lambda x:x[0])
+    return n,line,dict(segment=segment,net=net,points=pts,offset_mil=offset,
+                auto_side=auto_side,attempts=attempts,feasible=len(options),
+                min_trace_via_gap_mil=score[0] if math.isfinite(score[0]) else None,
+                old_mil=length,new_mil=round(path.length,4))
+
+def screen_detours(board, offset, clearance, nets=()):
+    if not all(math.isfinite(x) and x>0 for x in (offset,clearance)):
+        raise ValueError("positive finite offset and clearance required")
+    doc=Document(board,"PCB")
+    options,blocked=[],[]
+    for _,t,i,o in doc.rows:
+        if t!="LINE" or not o or (nets and o.get("netName") not in nets):
             continue
-        if path.distance(shape)<clearance+(line["width"]+width)/2-1e-7:
-            raise ValueError("detour blocked by "+str(i))
+        net=o.get("netName")
+        try:
+            _,_,plan=plan_detour(doc,net,i,offset,clearance,True)
+        except ValueError as exc:
+            blocked.append(dict(segment=i,net=net,reason=str(exc)))
+        else:
+            options.append(dict(plan,layer=o["layerId"],width=o["width"]))
+    return dict(native_checked=False,available=len(options),rejected=len(blocked),
+                options=options,blocked=blocked)
+
+
+def reroute(board, net, segment, offset, clearance, auto_side=False):
+    doc=Document(board,"PCB")
+    n,line,plan=plan_detour(doc,net,segment,offset,clearance,auto_side)
+    pts=plan["points"]
     ticket = max(decode(l.split(b"||",1)[0].decode("utf-8-sig")).get("ticket",0)
                  for l in doc.lines if l.strip())
     for j,((x,y),(xx,yy)) in enumerate(zip(pts,pts[1:])):
@@ -266,8 +326,8 @@ def reroute(board, net, segment, offset, clearance):
             head = dict(type="LINE",ticket=ticket+j,id=uuid.uuid4().hex[:16])
             doc.changes[n] += (json.dumps(head)+"||"+json.dumps(obj)+"|\n").encode()
     doc.save()
-    return dict(segment=segment,net=net,points=pts,offset_mil=offset,
-                old_mil=length,new_mil=round(path.length,4))
+    return plan
+
 
 def verify_detour(source, candidate, edits):
     """Compare actual copper after native repour, including the selected net."""

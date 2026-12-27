@@ -94,9 +94,15 @@ def main():
     design.add_argument("--targets", nargs="+", default=[])
     design.add_argument("--isolate-nc", nargs="+", default=[])
     design.add_argument("--segment")
+    design.add_argument("--auto-side",action="store_true",help="search both sides around the segment midpoint")
     design.add_argument("--offset",type=float,help="signed local trace offset in mil")
     design.add_argument("--width", type=float, help="trace width in mil")
     design.add_argument("--clearance", type=float, default=6)
+    scan = sub.add_parser("detour-screen", help="read-only independent trace and via screening")
+    scan.add_argument("index")
+    scan.add_argument("--offset",type=float,required=True)
+    scan.add_argument("--clearance",type=float,default=6)
+    scan.add_argument("--targets",nargs="+",default=[])
     pcb = sub.add_parser("pcb-review", help="read-only PCB skill evidence, not production approval")
     pcb.add_argument("index")
     pcb.add_argument("--before")
@@ -120,6 +126,16 @@ def main():
             parser.add_argument(field)
     args = cli.parse_args()
     try:
+        if args.action == "detour-screen":
+            from pcb_review import inspect_project
+            from local_design import screen_detours
+            from transaction import binding
+            idx,files,board,_=inspect_project(args.index)
+            result=screen_detours(board,args.offset,args.clearance,args.targets)
+            if binding(idx)!=files:
+                raise ValueError("concurrent edit")
+            print(json.dumps(result,indent=2))
+            return int(not result["available"])
         if args.action == "design":
             from design_flow import execute
             result = execute(args)

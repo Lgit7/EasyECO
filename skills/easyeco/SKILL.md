@@ -20,6 +20,7 @@ description: 嘉立创 EDA 专业版 .eprj3 工程的连接器换脚、引脚互
 
 使用 python ECO design MODE INDEX NEW_DIR。输出必须是工程外的新目录。真实改版按意图限定对象，先核实基线与保护要求。每次都在副本上执行原生检查。design-review.json 记录改动、两版 DRC、格式检查与审查明细。只交付工程候选，不能据此认定可投板。
 
+- 只读筛查用 python ECO detour-screen INDEX --offset 12 --targets NET。省略 --targets 可扫描全板。独立候选未经过原生检查。明确允许两侧绕行时，在 design reroute 命令中用正偏移量并加 --auto-side，自动选择绕行侧和折点。指定方向时不要加此参数。
 - reroute --targets NET --segment LINE_ID --offset 12 --clearance 6 仅按指定网络和直线段 ID 在同层绕行。正偏移沿起点至终点的左法线，单位 mil。核对两端、线宽、重铺铜、绕行长度与原生 DRC。关键网络仍需复核等长和回流。
 - substitute --targets R3 R2 --from-part C25804 --to-part C23162 将首个位号改用同页第二个位号已有的电阻型号，第二个位号保持不变。仅支持两端电阻、同封装、同引脚几何及可核对的物料字段。必须根据用户意图核实原料和新料，禁止从封装一致推断电气等效。阻值不同要明确指出对功能的影响待验证，禁止自行将测试案例当作选型建议。
 - repair 按位号与相同封装同步器件 ID、Channel ID、器件库 UUID 及有差异的字面名称，并从工程补齐缺失库文档。只有确认某些引脚确实应当悬空后，才追加 --isolate-nc J1.2 J1.3 等逐脚清单。仅支持 PCB 端为空、原理图为单脚独立 NC 标签短线的情况。禁止把 NC 批量并网。

@@ -129,7 +129,7 @@ def execute(args):
     if mode=="reroute":
         if len(args.targets)!=1 or not args.segment or args.offset is None or args.width is not None:
             raise ValueError("reroute requires one net, --segment and --offset, preserving width")
-    elif getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
+    elif getattr(args,"auto_side",False) or getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
         raise ValueError("segment and offset require reroute")
     if mode=="width" and args.width is None:
         raise ValueError("an explicit width in mil is required")
@@ -179,7 +179,7 @@ def execute(args):
                 raise ValueError("repair baseline first")
             if mode=="reroute":
                 from local_design import reroute
-                edits=reroute(pcb,args.targets[0],args.segment,args.offset,args.clearance)
+                edits=reroute(pcb,args.targets[0],args.segment,args.offset,args.clearance,args.auto_side)
             else:
                 edits=edit_board(pcb,mode,args.targets,args.width,args.clearance)
             if mode in ("width","reroute") and any(t=="POUR" and o for t,_,o in records(pcb,"PCB")):
