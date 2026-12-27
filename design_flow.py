@@ -14,9 +14,12 @@ from pcb_review import inspect_project, review
 from transaction import binding, publish, validate
 
 
-def check_scope(base, candidate, mode, targets):
+def check_scope(base, candidate, mode, targets, replacement=None):
     a, b = read(base), read(candidate)
-    if inventory(base)!=inventory(candidate) or not audit(candidate)["passed"]:
+    approved=inventory(base)
+    if mode=="substitute":
+        approved[targets[0]]=replacement
+    if approved!=inventory(candidate) or not audit(candidate)["passed"]:
         raise ValueError("material or connectivity regression")
     if a["parts"].keys()!=b["parts"].keys():
         raise ValueError("part set changed")
@@ -28,7 +31,7 @@ def check_scope(base, candidate, mode, targets):
         if mode!="place" or ref not in targets or dict(old,x=new["x"],y=new["y"])!=new:
             raise ValueError("protected component changed: "+ref)
         moved.append(ref)
-    if mode in ("place","repair") and a["geometry"]!=b["geometry"]:
+    if mode in ("place","repair","substitute") and a["geometry"]!=b["geometry"]:
         raise ValueError("protected geometry changed")
     if mode=="repair" and a["parts"]!=b["parts"]:
         raise ValueError("repair changed pad map")
@@ -133,6 +136,11 @@ def execute(args):
         raise ValueError("repair uses explicit --isolate-nc ref.pin entries only")
     if len(set(args.targets))!=len(args.targets):
         raise ValueError("duplicate targets")
+    if mode=="substitute":
+        if len(args.targets)!=2 or not args.from_part or not args.to_part:
+            raise ValueError("substitute needs target, donor, --from-part and --to-part")
+    elif args.from_part or args.to_part:
+        raise ValueError("supplier part options require substitute")
     capture={}
     before=run(idx,export_capture=capture)
     if before["design_files"]!=files:
@@ -144,7 +152,12 @@ def execute(args):
         if binding(candidate)!=files:
             raise ValueError("copy mismatch")
         pcb=stage/board.relative_to(idx.parent)
-        if mode=="repair":
+        if mode=="substitute":
+            from substitution import substitute, check_exports
+            edits=substitute(candidate,pcb,args.targets,args.from_part,args.to_part)
+            check_exports(capture,edits["target"],edits["before"])
+            check_exports(capture,edits["donor"],edits["after"])
+        elif mode=="repair":
             changes=align(pcb,capture)
             requested=set(args.isolate_nc)
             if requested:
@@ -167,7 +180,7 @@ def execute(args):
                     raise ValueError("repour not saved")
                 stage=rebuilt
                 candidate=stage/idx.name
-        moved=check_scope(idx,candidate,mode,args.targets)
+        moved=check_scope(idx,candidate,mode,args.targets,edits.get("after"))
         report=review(candidate,idx)
         changes=report["route_audit"].get("changes",{})
         if report["incomplete"] or (mode in ("route","width") and set(changes)!=set(args.targets)):
@@ -180,7 +193,11 @@ def execute(args):
                 checked[rel]=validate(stage/rel)
                 if not checked[rel]["passed"] or checked[rel]["summary"].get("byCode",{}).get("REF_DANGLING"):
                     raise ValueError("native format error: "+rel)
-        after=run(candidate)
+        updated={}
+        after=run(candidate,export_capture=updated)
+        if mode=="substitute":
+            check_exports(updated,edits["target"],edits["after"])
+            check_exports(updated,edits["donor"],edits["after"])
         if (files!=binding(idx) or binding(candidate)!=report["design_files"]
                 or after["design_files"]!=report["design_files"]):
             raise ValueError("concurrent edit")
