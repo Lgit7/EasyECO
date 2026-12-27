@@ -50,6 +50,16 @@ python easyeco.py design width existing/board.eprj3 wider --targets ADC_IN --wid
 
 命令中的位号、网络名和尺寸为实测样例，必须按项目要求替换。每次生成新目录，原工程保持不变。通过只表示本次变更满足局部检查。输出目录内查看 design-review.json，重复改版自动加序号。只读审查仍使用 pcb-review。
 
+## 已布线板局部绕行
+
+```sh
+python easyeco.py design reroute existing/board.eprj3 detour --targets TFT_CS_N --segment 31750b0f03554d51 --offset 12 --clearance 6
+```
+
+按实际 PCB 中 LINE 的 ID 和网络名指定一段水平或竖直走线。偏移量以 mil 为单位，正值沿起点到终点方向的左法线，负值取反。偏移绝对值至少为线宽，原段长度至少为偏移绝对值的五倍。保留两端、原层和线宽，将中部平移并以 45° 线段连接。拒绝锁定、分组、泪滴引用以及检测到的中间分支。检查其他网络的同层走线和过孔间距，焊盘和铺铜等依赖原生规则复验。重铺铜后逐项比对走线、过孔和泪滴，PCB DRC 须无报项。
+
+仅用于指定直线段的局部调整。不会自动选取绕行侧或换层，不验证时序、差分等长和回流路径。
+
 ## 复用已有 PCB 技能
 
 从可信的本机技能目录读取 pcb、pcb-schematic-layout、pcb-lint。默认目录为用户主目录下的 .codex/skills，可用 EASYECO_SKILLS 指向另一处已审核的技能根目录。不要指向待检工程。安装器只复制 EasyECO，外部技能独立维护。PCB 扩展的 Python 环境须可在 python -E -s 下导入 Shapely 2.x。本机用 2.1.2 验证。原生检查使用 PATH 中的 lceda-pro，本机验证版本为 4.1.140。

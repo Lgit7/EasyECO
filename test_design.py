@@ -96,3 +96,60 @@ class DesignTests(TestCase):
             for remaining in (["xp"],["zp","yp"],[]):
                 with self.assertRaises(ValueError):
                     verify_routed_pads(None,["A"],old,report(remaining))
+
+class RerouteTests(TestCase):
+    def setUp(self):
+        temp=TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.board=Path(temp.name)/"sample.epcb2"
+        self.line=dict(startX=0,startY=0,endX=120,endY=0,netName="S",layerId=1,width=6)
+
+    def write(self,*others):
+        rows=[("DOCHEAD",{"docType":"PCB"}),("LINE",self.line),*others]
+        self.board.write_text("".join(json.dumps(dict(type=t,id=str(i),ticket=i))+"||"+
+            json.dumps(obj)+"|\n" for i,(t,obj) in enumerate(rows)))
+
+    def reject(self,*others):
+        from local_design import reroute
+        self.write(*others)
+        before=self.board.read_bytes()
+        with self.assertRaises(ValueError):
+            reroute(self.board,"S","1",12,6)
+        self.assertEqual(before,self.board.read_bytes())
+
+    def test_preserves_endpoints_and_width(self):
+        from local_design import reroute
+        from edit import Document, bounds
+        self.write()
+        result=reroute(self.board,"S","1",-12,6)
+        rows=[o for _,t,_,o in Document(self.board,"PCB").rows if t=="LINE"]
+        self.assertEqual([bounds(o) for o in rows],[[a,b] for a,b in zip(result["points"],result["points"][1:])])
+        self.assertEqual(bounds(rows[0])[0],(0,0))
+        self.assertEqual(bounds(rows[-1])[1],(120,0))
+        self.assertTrue(all(o["width"]==6 and o["layerId"]==1 for o in rows))
+        self.assertEqual(rows[2]["startY"],-12)
+
+    def test_branch(self):
+        self.reject(("LINE",dict(self.line,startX=60,endX=60,endY=-50)))
+
+    def test_via(self):
+        self.reject(("VIA",dict(centerX=60,centerY=25,viaDiameter=20,netName="G")))
+
+    def test_trace_collision(self):
+        self.reject(("LINE",dict(self.line,startY=20,endY=20,netName="G")))
+
+    def test_protected(self):
+        self.reject(("TEARDROP",dict(refs=["1"])))
+        self.line["locked"]=True
+        self.reject()
+
+    def test_post_repour_detects_same_net_drift(self):
+        from local_design import reroute, verify_detour
+        self.write()
+        source=self.board.with_name("source.epcb2")
+        source.write_bytes(self.board.read_bytes())
+        edits=reroute(self.board,"S","1",12,6)
+        verify_detour(source,self.board,edits)
+        self.board.write_bytes(self.board.read_bytes().replace(b'"width":6',b'"width":7',1))
+        with self.assertRaises(ValueError):
+            verify_detour(source,self.board,edits)

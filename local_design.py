@@ -214,3 +214,75 @@ def edit_board(board,mode,targets,width=6,clearance=6):
         result=place(doc,parts,targets)
     doc.save()
     return result
+
+def reroute(board, net, segment, offset, clearance):
+    """Replace the middle of an axial trace with a signed parallel detour."""
+    from shapely.geometry import LineString, Point
+    from edit import bounds as endpoints, one
+    doc = Document(board, "PCB")
+    n, line = one(((n,o) for n,t,i,o in doc.rows if t=="LINE" and i==segment and o), "trace")
+    if not net or line.get("netName") != net or line.get("locked") or line.get("groupId"):
+        raise ValueError("wrong net, grouped or locked trace")
+    if any(segment in o.get("refs",[]) for _,_,_,o in doc.rows):
+        raise ValueError("referenced trace")
+    a,b = endpoints(line)
+    length = math.dist(a,b)
+    d = abs(offset)
+    if (not math.isfinite(d) or not math.isfinite(clearance) or clearance<=0 or
+            d < line["width"] or length < 5*d or (a[0]!=b[0] and a[1]!=b[1])):
+        raise ValueError("requires long axial trace and finite offset of at least one width")
+    u,v = (b[0]-a[0])/length, (b[1]-a[1])/length
+    def at(x,y):
+        return (a[0]+u*x-v*y,a[1]+v*x+u*y)
+    pts = [a,at(d,0),at(2*d,offset),at(length-2*d,offset),at(length-d,0),b]
+    path = LineString(pts)
+    old = LineString([a,b])
+    for _,t,i,o in doc.rows:
+        if not o or i==segment:
+            continue
+        if t=="LINE" and o["layerId"]==line["layerId"]:
+            shape = LineString(endpoints(o))
+            width = o["width"]
+        elif t=="VIA":
+            shape = Point(o["centerX"],o["centerY"])
+            width = o["viaDiameter"]
+        else:
+            continue
+        if o.get("netName")==net:
+            for trace in (old,path):
+                hit = trace.intersection(shape)
+                if not hit.is_empty and not (hit.equals(Point(a)) or hit.equals(Point(b))):
+                    raise ValueError("interior branch or self-crossing")
+            continue
+        if path.distance(shape)<clearance+(line["width"]+width)/2-1e-7:
+            raise ValueError("detour blocked by "+str(i))
+    ticket = max(decode(l.split(b"||",1)[0].decode("utf-8-sig")).get("ticket",0)
+                 for l in doc.lines if l.strip())
+    for j,((x,y),(xx,yy)) in enumerate(zip(pts,pts[1:])):
+        obj = dict(line,startX=x,startY=y,endX=xx,endY=yy)
+        if not j:
+            replace(doc,n,obj)
+        else:
+            head = dict(type="LINE",ticket=ticket+j,id=uuid.uuid4().hex[:16])
+            doc.changes[n] += (json.dumps(head)+"||"+json.dumps(obj)+"|\n").encode()
+    doc.save()
+    return dict(segment=segment,net=net,points=pts,offset_mil=offset,
+                old_mil=length,new_mil=round(path.length,4))
+
+def verify_detour(source, candidate, edits):
+    """Compare actual copper after native repour, including the selected net."""
+    from collections import Counter
+    from native import records
+    def tracks(board):
+        return [(t,i,o) for t,i,o in records(board,"PCB") if t in ("LINE","VIA","TEARDROP") and o]
+    def key(t,o):
+        return t,tuple(sorted((k,repr(v) if isinstance(v,(dict,list)) else v) for k,v in o.items()))
+    rows=tracks(source)
+    segment=edits["segment"]
+    line, = [o for t,i,o in rows if t=="LINE" and i==segment]
+    expected=Counter(key(t,o) for t,i,o in rows if not (t=="LINE" and i==segment))
+    points=edits["points"]
+    for (x,y),(xx,yy) in zip(points,points[1:]):
+        expected[key("LINE",dict(line,startX=x,startY=y,endX=xx,endY=yy))]+=1
+    if expected!=Counter(key(t,o) for t,i,o in tracks(candidate)):
+        raise ValueError("post-repour trace, via or teardrop mismatch")

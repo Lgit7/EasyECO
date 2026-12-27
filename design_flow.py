@@ -95,8 +95,8 @@ def gate(before, after, mode, translations=None):
         raise ValueError("unresolved netlist or new native violations")
     if mode=="route" and current["pcb"].get("No Connection",0)>=previous["pcb"].get("No Connection",0):
         raise ValueError("no verified connection improvement")
-    if mode=="width" and current["pcb"]:
-        raise ValueError("width change requires clean PCB DRC")
+    if mode in ("width","reroute") and current["pcb"]:
+        raise ValueError("trace change requires clean PCB DRC")
     return dict(before=previous,after=current,retained=delta["retained"],translated_open_pads=matched,removed=len(delta["removed"]))
 
 
@@ -126,6 +126,11 @@ def execute(args):
     if dest.exists() or dest.is_symlink() or not dest.parent.is_dir() or dest.resolve().is_relative_to(idx.parent):
         raise ValueError("new external destination required")
     mode=args.mode
+    if mode=="reroute":
+        if len(args.targets)!=1 or not args.segment or args.offset is None or args.width is not None:
+            raise ValueError("reroute requires one net, --segment and --offset, preserving width")
+    elif getattr(args,"segment",None) is not None or getattr(args,"offset",None) is not None:
+        raise ValueError("segment and offset require reroute")
     if mode=="width" and args.width is None:
         raise ValueError("an explicit width in mil is required")
     if args.width is None:
@@ -172,20 +177,31 @@ def execute(args):
         else:
             if not audit(idx)["passed"]:
                 raise ValueError("repair baseline first")
-            edits=edit_board(pcb,mode,args.targets,args.width,args.clearance)
-            if mode=="width" and any(t=="POUR" and o for t,_,o in records(pcb,"PCB")):
+            if mode=="reroute":
+                from local_design import reroute
+                edits=reroute(pcb,args.targets[0],args.segment,args.offset,args.clearance)
+            else:
+                edits=edit_board(pcb,mode,args.targets,args.width,args.clearance)
+            if mode in ("width","reroute") and any(t=="POUR" and o for t,_,o in records(pcb,"PCB")):
                 rebuilt=Path(tmp)/"rebuild"
                 edits["repour"]=job(candidate,rebuilt,"repour",[])
                 if edits["repour"].get("saved") is not True:
                     raise ValueError("repour not saved")
-                stage=rebuilt
+                # The Windows editor may keep the opened directory locked after close.
+                stage=Path(tmp)/"verified-copy"
+                shutil.copytree(rebuilt,stage,symlinks=True)
+                if binding(stage/idx.name)!=binding(rebuilt/idx.name):
+                    raise ValueError("repour copy mismatch")
                 candidate=stage/idx.name
+        if mode=="reroute":
+            from local_design import verify_detour
+            verify_detour(board,stage/board.relative_to(idx.parent),edits)
         moved=check_scope(idx,candidate,mode,args.targets,edits.get("after"))
         report=review(candidate,idx)
         changes=report["route_audit"].get("changes",{})
-        if report["incomplete"] or (mode in ("route","width") and set(changes)!=set(args.targets)):
+        if report["incomplete"] or (mode in ("route","width","reroute") and set(changes)!=set(args.targets)):
             raise ValueError("incomplete skill evidence or unexpected changed nets")
-        if mode=="width" and (report["route_audit"]["failures"] or report["teardrop_review"]["issues"]):
+        if mode in ("width","reroute") and (report["route_audit"]["failures"] or report["teardrop_review"]["issues"]):
             raise ValueError("route or teardrop regression")
         checked={}
         for rel,h in binding(candidate).items():
