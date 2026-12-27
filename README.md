@@ -4,6 +4,10 @@
 
 EasyECO 将自然语言需求转为可审查的变更计划，在嘉立创 EDA 专业版工程副本中执行修改，逐项核对原理图、PCB 和 BOM。原始工程保持不变。
 
+## Windows 桌面客户端
+
+[桌面使用指南](DESKTOP.md) · 运行 `python desktop.py`，或在 Windows 上使用 `python build_desktop.py 新目录` 构建本地便携包，双击 EasyECO.exe。客户端使用 PyQt6，工程引擎依旧可独立运行。通过侧栏搜索 30 个操作，预览走线、筛查候选、生成副本和回看报告。中文快捷指令只填表，复杂任务规划仍通过 Agent Skill。
+
 ## 当前验证结果
 
 | 真实工程 | 验证范围 | 结果 |
