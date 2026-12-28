@@ -1,0 +1,444 @@
+"""Native copper stage: create/rebuild only in an isolated candidate.
+A successful API call is not a manufacturing or electrical pass.
+"""
+import base64,hashlib,json,math,os,stat,zipfile
+from pathlib import Path
+from collections import Counter
+from native import records,read,decode
+from native_drc import cli,uuid,CODE
+from pcb_review import inspect_project
+from transaction import binding
+from output_paths import copy_project,plain,allowed_destination
+from region_preview import collect_regions,path_commands
+MM=.0254
+JS=CODE.split("for (const id of pages)")[0]+"""
+await open(board);
+const ed=eda.pcb_PrimitivePour, doc=eda.pcb_Document;
+const format=async()=> {
+ const file=await eda.pcb_ManufactureData.getGerberFile('CopperEvidence');
+ if(!file || !file.size) throw Error('Gerber missing');
+ const arr=new Uint8Array(await file.arrayBuffer());
+ let chars='';for(let i=0;i<arr.length;i+=8192) chars+=String.fromCharCode(...arr.slice(i,i+8192));
+ return {name:file.name,size:file.size,base64:btoa(chars)};
+};
+const state=async()=> (await ed.getAll()).map(p=>({id:p.getState_PrimitiveId(),layer:p.getState_Layer(),net:p.getState_Net(),islands:p.getState_PreserveSilos()}));
+const before=await state();
+const created=[];
+if(__CLI__.args.action==='create'){
+ if(before.length)throw Error('Existing pour definitions: creation refused');
+ for(const p of __CLI__.args.regions){
+  const poly=eda.pcb_MathPolygon.createPolygon(p.path);
+  if(!poly)throw Error('no native polygon');
+  const item=await ed.create(p.net,p.layer,poly,'solid',false,p.name,p.priority,p.lineWidth,false);
+  if(!item)throw Error('create failed');
+  created.push(item.getState_PrimitiveId());
+ }
+}
+if(__CLI__.args.action!=='inspect'){
+ const rebuilt=await ed.rebuildAllCopperRegions();
+ if(!Array.isArray(rebuilt)||!rebuilt.length)throw Error('no copper rebuilt');
+ const saved=await doc.save();
+ if(saved!==true)throw Error('save did not return true');
+ return {before,after:await state(),created,rebuilt:rebuilt.length,saved};
+}
+return {before,after:before,manufacture:await format(),drc:await eda.pcb_Drc.checkDetailed({includeGroups:true}),netlist:await eda.pcb_Net.getNetlist('JLCEDA')};
+"""
+def sha(b):return hashlib.sha256(b).hexdigest()
+def invoke(index,action,regions=()):
+ idx,_,board,_=inspect_project(index)
+ s=cli("open","--path",str(idx),"--mode","offline","--headless")
+ sid=str(s["sessionId"])
+ try:
+  if Path(s["path"]).resolve()!=idx.resolve() or s.get("headless") is not True:
+   raise ValueError("unexpected native session")
+  a=dict(board=uuid(board,"PCB"),action=action,regions=regions)
+  # use native typed API in the isolated offline opened copy, no GUI and no debug JS
+  return cli("invoke","--session",sid,"--timeout","120000","--args",json.dumps(a),"--code",JS)
+ finally:cli("session","close","--session",sid)
+
+def geom_commands(cmds):
+ from shapely.geometry import Polygon,box,Point,LineString
+ if len(cmds)==1 and cmds[0][0]=="R":
+  _,x,y,w,h,r=cmds[0]
+  if r:raise ValueError("rounded R copper candidate needs exact curve proof")
+  return box(x*MM,(y-h)*MM,(x+w)*MM,y*MM)
+ if len(cmds)==1 and cmds[0][0]=="CIRCLE":
+  _,x,y,r=cmds[0];return Point(x*MM,y*MM).buffer(r*MM,quad_segs=48)
+ points=[]
+ for cmd in cmds:
+  if cmd[0] in ("M","L"):points.append(tuple(v*MM for v in cmd[1:]))
+  elif cmd[0]=="A":
+   _,x,y,r,a,d,ex,ey=cmd
+   n=max(8,math.ceil(abs(d)/1.5))
+   points.extend(((x+r*math.cos(math.radians(a+d*i/n)))*MM,(y+r*math.sin(math.radians(a+d*i/n)))*MM) for i in range(1,n+1))
+  elif cmd[0]=="Z":pass
+  else:raise ValueError("unknown geometry path")
+ p=Polygon(points)
+ if not p.is_valid or p.is_empty:raise ValueError("invalid native region geometry")
+ return p
+def region_model(board):
+ m=collect_regions(records(board,"PCB"))
+ if m["omitted"]:raise ValueError("unresolved native copper/outline objects: "+str(m["omitted"])[:400])
+ if len(m["outlines"])!=1:raise ValueError("exactly one verified board outline required")
+ return m,geom_commands(m["outlines"][0]["commands"])
+def plan_regions(index,policy):
+ from shapely.geometry import box
+ from shapely.ops import unary_union
+ _,_,board,_=inspect_project(index)
+ m,outline=region_model(board)
+ existing=[p for p in m["objects"] if p["category"]=="pour"]
+ rows=list(records(board,"PCB"))
+ active_layers=set(m["copper_layers"])
+ parts=read(index)["parts"]
+ if existing:
+  if any(not p["net"] or p["layer"] not in active_layers or p["locked"] for p in existing):
+   raise ValueError("locked/unknown native copper definition")
+  if any(p["ignored_paths"] for p in existing):raise ValueError("multiple contour definitions not verified")
+  return "rebuild",[],m
+ plan=policy.get("copper_plan")
+ if not isinstance(plan,dict) or set(plan)!={"net","layers","edge_clearance_mm","excluded_regions_mm","rationale"}:
+  raise ValueError("new copper requires explicit local design policy (net/layers/edge/exclusions/rationale)")
+ net=plan["net"];layers=plan["layers"];edge=plan["edge_clearance_mm"];ex=plan["excluded_regions_mm"]
+ if net!="GND" or not isinstance(layers,list) or not layers or len(set(layers))!=len(layers) or not set(layers)<=active_layers or any(x not in (1,2) for x in layers):
+  raise ValueError("automatic creation supports explicit verified GND on active surface copper only")
+ if sum(v==net for p in parts.values() for v in p["pins"].values())<2:raise ValueError("no multi-pad GND")
+ if type(edge) not in (int,float) or not math.isfinite(edge) or edge<.3 or edge>3 or not isinstance(ex,list) or not isinstance(plan['rationale'],str) or not plan['rationale'].strip():
+  raise ValueError("unsafe/unknown board margin or exclusions")
+ # Known existing prohibitions always preserved. For new automatic creation,
+ # unsupported slots, nonrectangular geometry, plane or solid fill are blockers.
+ if any(o["category"] in ("fill","keepout") for o in m["objects"]) or any(t=="FILL" and o.get("layerId")==12 for t,i,o in rows):raise ValueError("existing copper/keepout/slot requires explicit polygon plan review")
+ if not outline.equals(box(*outline.bounds)):raise ValueError("automatic creation only supports exact rectangle")
+ # Native outline is inset; independent CAM must verify board clearance later.
+ region=outline.buffer(-edge,join_style=2)
+ if region.is_empty:raise ValueError("no valid copper area")
+ result=[]
+ for layer in layers:
+  reg=region
+  for e in ex:
+   if not isinstance(e,dict) or set(e)!={"layer","bounds_mm","reason"} or e["layer"] not in layers or not isinstance(e["reason"],str) or not e['reason'].strip():raise ValueError("unverified exclusion")
+   xy=e["bounds_mm"]
+   if len(xy)!=4 or any(type(v) not in (int,float) or not math.isfinite(v) for v in xy) or not xy[0]<xy[2] or not xy[1]<xy[3]:raise ValueError("bad exclusion polygon")
+   if e["layer"]==layer:reg=reg.difference(box(*xy))
+  geoms=[reg] if reg.geom_type=="Polygon" else list(reg.geoms) if reg.geom_type=="MultiPolygon" else []
+  for k,g in enumerate(geoms):
+   if g.area<4 or g.interiors:raise ValueError("hole/tiny region needs explicit complex polygon review")
+   coords=list(g.exterior.coords)
+   path=[coords[0][0]/MM,coords[0][1]/MM,"L"]+[v/MM for pt in coords[1:] for v in pt]
+   result.append(dict(net=net,layer=layer,path=path,name=f"EasyECO_GND_{layer}_{k+1}",priority=k+1,lineWidth=10))
+ if not result:raise ValueError("empty copper")
+ return "create",result,m
+
+def save_gerber(value,path):
+ raw=base64.b64decode(value["base64"],validate=True)
+ if len(raw)!=value["size"] or not raw:raise ValueError("Gerber byte length mismatch")
+ with path.open("xb") as f:f.write(raw)
+ with zipfile.ZipFile(path) as z:
+  if z.testzip() is not None:raise ValueError("Gerber CRC")
+  names=z.namelist()
+  if len(set(names))!=len(names):raise ValueError("duplicate manufacturing file")
+  files={n:dict(bytes=len(z.read(n)),sha256=sha(z.read(n))) for n in names if not n.endswith("/")}
+ return dict(path=str(path),sha256=sha(raw),files=files)
+def live_noncopper(board):
+ # Every non-copper active record, except native housekeeping records that
+ # do not describe electrical or mechanical design. Do not allow route edits.
+ return Counter(json.dumps([t,i,o],sort_keys=True,ensure_ascii=False) for t,i,o in records(board,"PCB") if t not in {"POUR","POURED","PRIMITIVE","META","CANVAS","ACTIVE_LAYER","SILK_OPTS"} )
+
+def cam_parser():
+    """Use the installed audited PCB-Skill RS274X parser, not an image preview."""
+    import sys,importlib.util
+    # Desktop packaging may bundle these resources; prefer bundled exact parser.
+    bundled=Path(__file__).resolve().parent.parent/"skills"/"pcb-schematic-layout"/"scripts"/"teardrop_cam.py"
+    path=bundled
+    if not path.is_file():raise ValueError("independent CAM parser unavailable")
+    spec=importlib.util.spec_from_file_location("easyeco_copper_cam",path)
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+    return mod,sha(path.read_bytes())
+
+def drill_points(raw):
+    """Strict observed metric absolute Excellon hole-only subset (no slots)."""
+    import re
+    lines=raw.decode("ascii").splitlines()
+    if not lines or lines[0]!=";TYPE=PLATED" or "METRIC,LZ,0000.00000" not in lines or "G90" not in lines:
+        raise ValueError("unknown plated drill grammar")
+    apertures={};active=None;pts=[];header=True
+    for line in lines:
+        if line.startswith(";") or line in ("M48","METRIC,LZ,0000.00000","G05","G90","M30",""):continue
+        if line=="%":header=False;continue
+        m=re.fullmatch(r"T(\d+)C(\d+\.\d+)",line)
+        if m and header:apertures[m[1]]=float(m[2]);continue
+        m=re.fullmatch(r"T(\d+)",line)
+        if m and not header and m[1] in apertures:active=m[1];continue
+        m=re.fullmatch(r"X(-?\d+\.\d+)Y(-?\d+\.\d+)",line)
+        if not m or not active or header:raise ValueError("unsupported Excellon drill/slot command: "+line)
+        pts.append((float(m[1]),float(m[2]),apertures[active]))
+    if lines[-1]!="M30" or not pts:raise ValueError("truncated or empty plated drill")
+    if len(set(pts))!=len(pts):raise ValueError("duplicate plated drill")
+    return pts
+
+def cam_capture(index,archive,policy,outline):
+    """Actual manufacturing copper components, pad/probe binding, drilled vias,
+    island detection and paired reference-plane projection. Strict subset only.
+    No inferred connectivity from a nominal POUR ID or a visual image.
+    """
+    from shapely.geometry import Point,LineString,box,Polygon
+    from shapely import STRtree,union_all
+    from itertools import groupby
+    from pcb_visual import collect_visual
+    parser,parser_sha=cam_parser()
+    _,_,board,_=inspect_project(index)
+    model=read(index)["parts"];vis,_=collect_visual(board,model)
+    if vis["missing_footprints"] or vis["omitted"]:raise ValueError("unknown physical footprint/via geometry")
+    rows=list(records(board,"PCB"))
+    if set(collect_regions(rows)["copper_layers"])!={1,2}:raise ValueError("CAM stage supports exactly two active copper layers")
+    with zipfile.ZipFile(archive) as z:
+        names={1:"Gerber_TopLayer.GTL",2:"Gerber_BottomLayer.GBL"}
+        copper={}
+        for layer,n in names.items():
+            objs=parser.parse(z.read(n));out=Polygon()
+            for dark,group in groupby(objs,key=lambda row:row[0]):
+                piece=union_all([g for _,g in group]);out=out.union(piece) if dark else out.difference(piece)
+            if out.is_empty or not out.is_valid:raise ValueError("incomplete actual copper geometry")
+            copper[layer]=out
+        border=union_all([o for p,o in parser.parse(z.read("Gerber_BoardOutlineLayer.GKO")) if p])
+        # Native outline coordinates and Gerber board outline bound the exact
+        # frame, with 10mil stroke. Probe verifies independently asymmetric parts.
+        if border.is_empty or border.boundary.hausdorff_distance(outline.boundary)>.15:
+            raise ValueError("manufacturing/native board outline transform disagreement")
+        probe=decode(z.read("FlyingProbeTesting.json").decode("utf-8-sig"))
+        if probe.get("lengthUnit")!="mil":raise ValueError("unexpected probe unit")
+        fields=probe["components"]["fields"];crows=[dict(zip(fields,r)) for r in probe["components"]["rows"]]
+        if len(crows)!=len(model) or {r["COMPONENT_NAME"] for r in crows}!=set(model):
+            raise ValueError("probe part inventory mismatch")
+        for r in crows:
+            part=model[r["COMPONENT_NAME"]]
+            if math.hypot(r["X_COORDINATE"]-part["x"],r["Y_COORDINATE"]-part["y"])*MM>.003:
+                raise ValueError("probe/native component coordinates mismatch")
+        fields=probe["pins"]["fields"];known={f"{ref}_{num}":net for ref,o in model.items() for num,net in o["pins"].items()}
+        seen={}
+        for row in probe["pins"]["rows"]:
+            pin=dict(zip(fields,row));key=pin.pop("PIN_NO");name=pin["PIN_NAME"]
+            if name in seen and pin!=seen[name]:raise ValueError("probe repeated pin has different geometry")
+            seen[name]=pin
+        if set(seen)!=set(known):raise ValueError("probe/native pin inventory mismatch")
+        for k,v in known.items():
+            if v and seen[k]["NET_NAME"]!=v:raise ValueError("probe/native named net mismatch: "+k)
+        # Full pin/via coordinate binding; no graph labels derived from nominal net alone.
+        physical={}
+        for p in vis["pads"]:
+            if not p.get("ref") or not p.get("pin"):continue
+            q=p["instance"]
+            x,y=p["x"],p["y"]
+            if q["layer"]==2:y=-y
+            angle=math.radians(q["angle"])
+            px=q["x"]+x*math.cos(angle)-y*math.sin(angle)
+            py=q["y"]+x*math.sin(angle)+y*math.cos(angle)
+            physical.setdefault(p["ref"]+"_"+str(p["pin"]),[]).append((px,py))
+        for k,p in seen.items():
+            if not any(math.hypot(x-p["PIN_X"],y-p["PIN_Y"])*MM<.004 for x,y in physical.get(k,[])):
+                raise ValueError("probe/native physical pad transform mismatch: "+k)
+        holes=drill_points(z.read("Drill_PTH_Through.DRL"))
+        drill_matches=set()
+        def hole(x,y,d):
+            match=[i for i,(a,b,c) in enumerate(holes) if math.hypot(x-a,y-b)<.004 and abs(c-d)<.004]
+            if len(match)!=1:raise ValueError("plated drill/pad/via mismatch")
+            drill_matches.add(match[0]);return holes[match[0]]
+        polygons={layer:([g] if g.geom_type=="Polygon" else list(g.geoms) if g.geom_type=="MultiPolygon" else []) for layer,g in copper.items()}
+        if any(not v for v in polygons.values()):raise ValueError("non-polygon physical copper")
+        trees={layer:STRtree(v) for layer,v in polygons.items()}
+        parent={ (layer,i):(layer,i) for layer,v in polygons.items() for i in range(len(v))}
+        def find(key):
+            while parent[key]!=key:
+                parent[key]=parent[parent[key]];key=parent[key]
+            return key
+        def union(keys):
+            a=find(keys[0])
+            for k in keys[1:]:parent[find(k)]=a
+        def hit(layer,x,y):
+            ids=trees[layer].query(Point(x,y),predicate="intersects")
+            if len(ids)!=1:raise ValueError("unmapped/ambiguous CAM contact")
+            return (layer,int(ids[0]))
+        contacts={};pin_layers={};labels={}
+        def attach(name,net,keys):
+            union(keys);contacts[name]=keys
+            labels[name]=net
+        for name,p in seen.items():
+            x,y=p["PIN_X"]*MM,p["PIN_Y"]*MM
+            if p["PIN_TYPE"]=="DIP":
+                if abs(p["HOLE_SIZE"]-p["HOLE_LEN"])>.001:raise ValueError("slot requires separate plated barrel proof")
+                hole(x,y,p["HOLE_SIZE"]*MM)
+                sel=[1,2]
+            elif p["PIN_TYPE"]=="SMD" and p["LAYER"] in ("T","B"):sel=[1 if p["LAYER"]=="T" else 2]
+            else:raise ValueError("unsupported probe contact")
+            # Physical pin centre is inside a flash on the copper layer. For
+            # PTH an annulus exists on both layers outside the drill radius.
+            keys=[hit(layer,x,y) for layer in sel]
+            if p["PIN_TYPE"]=="DIP":
+                r=(p["HOLE_SIZE"]*MM/2)+.015
+                for layer,k in zip(sel,keys):
+                    if not all(polygons[k[0]][k[1]].covers(Point(x+r*math.cos(i*math.pi/4),y+r*math.sin(i*math.pi/4))) for i in range(8)):
+                        raise ValueError("PTH annular copper not demonstrated")
+            attach(name,known[name] or "NC:"+name,keys)
+            pin_layers[name]=sel
+        for v in vis["vias"]:
+            if v.get("unused_layers"):raise ValueError("via span not independently mapped")
+            x,y=v["x"]*MM,v["y"]*MM;hole(x,y,v["hole"]*MM)
+            keys=[hit(layer,x,y) for layer in (1,2)]
+            r=v["hole"]*MM/2+.015
+            if not all(polygons[k[0]][k[1]].covers(Point(x+r*math.cos(i*math.pi/4),y+r*math.sin(i*math.pi/4))) for k in keys for i in range(8)):
+                raise ValueError("via annular copper not demonstrated")
+            attach("via:"+v["id"], v["net"] or "NC:via:"+v["id"],keys)
+        if len(drill_matches)!=len(holes):raise ValueError("unmapped plated drill")
+        nets_by_root={};roots_by_net={}
+        for name,keys in contacts.items():
+            root=find(keys[0]);net=labels[name]
+            nets_by_root.setdefault(root,set()).add(net)
+            roots_by_net.setdefault(net,set()).add(root)
+        shorts=[sorted(v) for v in nets_by_root.values() if len(v)>1]
+        splits={n:len(v) for n,v in roots_by_net.items() if len(v)>1}
+        gnd_roots=roots_by_net.get("GND",set())
+        ground={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) in gnd_roots]) for layer in copper}
+        orphan={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) not in nets_by_root]) for layer in copper}
+        # Projection is a geometric indicator only, not impedance/return proof.
+        critical=policy.get("critical_nets",[])
+        projection={}
+        for net in critical:
+            lines=[(o["layerId"],LineString([(o["startX"]*MM,o["startY"]*MM),(o["endX"]*MM,o["endY"]*MM)])) for t,i,o in rows if t=="LINE" and o.get("netName")==net and o.get("layerId") in (1,2)]
+            actual=sum(g.length for l,g in lines);coverage=sum(g.intersection(ground[3-l]).length for l,g in lines)
+            projection[net]=dict(length_mm=actual,opposite_ground_projection_mm=coverage,uncovered_mm=max(0,actual-coverage))
+        report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
+                    shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
+        return report,copper,ground,orphan
+def cam_compare(source,candidate,pre,post,policy):
+    _,_,_,_=inspect_project(source)
+    _,_,b,_=inspect_project(candidate)
+    _,outline=region_model(b)
+    a,c0,g0,o0=cam_capture(source,pre,policy,outline)
+    z,c1,g1,o1=cam_capture(candidate,post,policy,outline)
+    plan=policy.get("copper_plan",{})
+    margin=plan.get("edge_clearance_mm",0)
+    inner=outline.buffer(-margin,join_style=2)
+    from shapely.geometry import box
+    for l in (1,2):
+        allowed=inner
+        for e in plan.get("excluded_regions_mm",[]):
+            if e["layer"]==l:allowed=allowed.difference(box(*e["bounds_mm"]))
+        gained=c1[l].difference(c0[l]);lost=c0[l].difference(c1[l])
+        z.setdefault("delta",{})[str(l)]=dict(added_mm2=gained.area,removed_mm2=lost.area,outside_allowed_mm2=gained.difference(allowed).area,added_orphan_mm2=gained.intersection(o1[l]).area,added_non_ground_mm2=gained.difference(g1[l]).area)
+    return dict(before=a,after=z)
+
+def isolate_native_save(source,saved,destination):
+ """Never adopt an editor-rewritten project index. Carry only the PCB into a
+ clean copy and require fresh native inspection of that exact combination."""
+ src,origin,pcb,_=inspect_project(source)
+ work,updated,edited,_=inspect_project(saved)
+ key=pcb.relative_to(src.parent).as_posix()
+ if set(origin)!=set(updated) or edited.relative_to(work.parent).as_posix()!=key:
+  raise ValueError("native save changed document set")
+ if any(origin[k]!=updated[k] for k in origin if k not in (key,src.name)):
+  raise ValueError("native save modified protected design document")
+ if read(src)["parts"]!=read(work)["parts"]:raise ValueError("native save changed parts")
+ copy_project(src.parent,destination,symlinks=False)
+ candidate=destination/src.name
+ if binding(candidate)!=origin:raise ValueError("fresh candidate copy mismatch")
+ target=destination/pcb.relative_to(src.parent)
+ plain(target,directory=False)
+ target.write_bytes(edited.read_bytes())
+ expected=dict(origin);expected[key]=updated[key]
+ if binding(candidate)!=expected or binding(src)!=origin or binding(work)!=updated:
+  raise ValueError("native save extraction binding mismatch")
+ return candidate,dict(discarded_index_change=origin[src.name]!=updated[src.name],
+                       original_index=origin[src.name],editor_index=updated[src.name],pcb_sha256=updated[key])
+
+def via_trial(index,stage,policy,pre,raw):
+ from skill_teardrop_stage import plan,write_candidate,verified_native_save,verify_candidate
+ items,screen=plan(index,pre,policy['teardrop_allowed_nets'],count=policy.get('teardrop_trial_count',2),
+                   clear_mm=max(.18,policy['clearance_mil']*.0254))
+ if not items:return index,dict(status='no_eligible_contact',screen=screen)
+ working=write_candidate(index,stage/'ViaNative',items)
+ verified_native_save(working)
+ target,extraction=isolate_native_save(index,working,stage/'VerifiedVia')
+ verification=verify_candidate(index,target,pre,stage/'after-via.zip',items,raw['netlist'],raw['drc'])
+ return target,dict(status='verified_subset',count=len(items),screen=screen,extraction=extraction,
+                    verification=verification,items=[{k:v for k,v in item.items() if k!='geometry'} for item in items])
+
+def run(index,context):
+ issues=[];ev={};candidate=None;diagnostic_safe=False
+ try:
+  auth=context.get("authorization",{})
+  if auth.get("operate_copies") is not True or auth.get("native_offline") is not True or auth.get("external_ai") is not False or auth.get("publish") is not False:raise ValueError("copper stage lacks bounded local authorization")
+  idx,old,board,pages=inspect_project(index);stage=Path(context["stage_dir"]).resolve(strict=True)
+  if not context.get('source_binding'):raise ValueError('missing workflow source binding')
+  ev['source_binding']=context['source_binding']
+  plain(stage)
+  if not allowed_destination(idx.parent,stage/"CopperCandidate"):raise ValueError("invalid or nested candidate destination")
+  policy=context.get("policy",{})
+  try:action,regions,before=plan_regions(idx,policy)
+  except ValueError as exc:
+   if "explicit local design policy" in str(exc):
+    ev["plan_draft"]={"net":"GND","layers":[1,2],"edge_clearance_mm":.4,"excluded_regions_mm":[],"rationale":"草案，须核对真实叠层、共地/分地、器件禁布和敏感节点，确认后由本地工程政策提交；不自动执行"}
+   raise
+  ev["native_copper_rules"]=[dict(id=i,value=o) for t,i,o in records(board,"PCB") if t=="RULE" and isinstance(i,str) and decode(i)[1] in ("COPPER","PLANE","SAFE")]
+  ev.update(input_binding=old,action=action,regions=regions,pre_regions=before["totals"],source_binding=context.get("source_binding"))
+  dest=stage/"NativeWork";copy_project(idx.parent,dest,symlinks=False);candidate=dest/idx.name
+  if binding(candidate)!=old:raise ValueError("copy mismatch")
+  a=invoke(candidate,"inspect");ev["pre_gerber"]=save_gerber(a.pop("manufacture"),stage/"before-copper.zip")
+  ev["pre_drc"]=a["drc"];ev["pre_native_netlist"]=sha(json.dumps(decode(a["netlist"]),sort_keys=True).encode())
+  copper_base=idx
+  baseline_cam=stage/"before-copper.zip"
+  if policy.get("teardrop_allowed_nets"):
+   try:
+    copper_base,ev["via_trial"]=via_trial(idx,stage,policy,baseline_cam,a)
+   except (ValueError,RuntimeError,OSError,KeyError,TypeError,ImportError,zipfile.BadZipFile) as exc:
+    if binding(idx)!=old or binding(candidate)!=old:raise ValueError("via trial changed protected input") from exc
+    ev["via_trial"]=dict(status="rejected",reason=str(exc))
+    issues.append("过孔泪滴试验失败，保留原路线，不采用失败副本："+str(exc))
+   if copper_base!=idx:
+    baseline_cam=stage/"after-via.zip"
+    copy_project(copper_base.parent,stage/"NativeWithVia",symlinks=False)
+    candidate=stage/"NativeWithVia"/idx.name
+    if binding(candidate)!=binding(copper_base):raise ValueError("via copy mismatch")
+  result=invoke(candidate,action,regions);ev["native_operation"]=result
+  if result["saved"] is not True or result["rebuilt"]<=0:raise ValueError("native copper create/rebuild failed")
+  # Independent close/reopen, fresh export and physical readback.
+  candidate,ev["index_isolation"]=isolate_native_save(copper_base,candidate,stage/"CopperCandidate")
+  _,after,cb,cp=inspect_project(candidate)
+  checked_board=inspect_project(copper_base)[2]
+  b=invoke(candidate,"inspect");ev["post_gerber"]=save_gerber(b.pop("manufacture"),stage/"after-copper.zip")
+  ev["post_drc"]=b["drc"];ev["post_native_netlist"]=sha(json.dumps(decode(b["netlist"]),sort_keys=True).encode())
+  if ev["pre_native_netlist"]!=ev["post_native_netlist"]:
+   # Distinct offline folders can change the editor session's projectId.
+   # Require identical saved index, document identity, all other raw fields
+   # and independently bound UID/footprint/pin maps before accepting it.
+   from skill_teardrop_stage import compare_official
+   ev["session_identity_proof"]=compare_official(idx,candidate,a["netlist"],b["netlist"])
+  if binding(idx)!=old or binding(candidate)!=after:raise ValueError("source/reopened copy changed")
+  if read(idx)["parts"]!=read(candidate)["parts"] or live_noncopper(checked_board)!=live_noncopper(cb):
+   raise ValueError("non-copper geometry changed")
+  if any(old[k]!=after.get(k) for k in old if k.startswith("sch/")):raise ValueError("schematic changed")
+  post,_=region_model(cb);ev["post_regions"]=post["totals"];ev["post_drawn"]=post["drawn"]
+  ev["candidate_binding"]=after
+  defs=[p for p in post["objects"] if p["category"]=="pour"]
+  caches=[p for p in post["objects"] if p["category"]=="cached"]
+  if not defs or not caches or post["missing_cache"]:raise ValueError("saved native copper shapes missing")
+  if action=="create" and (len(defs)!=len(regions) or any(p["keep_island"] is not False or p["net"]!="GND" for p in defs)):raise ValueError("created GND/island policy changed")
+  ev["saved_pours"]=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs]
+  ev["actual_copper"]=[{"id":p["parent_id"],"layer":p["layer"],"net":p["net"],"path_count":p["paths_count"]} for p in caches]
+  # An explicit native full-board check may be valid evidence but is not enough
+  # to certify independent CAM island continuity and sensitive return safety.
+  try:
+   ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}))
+  except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
+   issues.append("独立CAM铜形/连通严格复核失败："+str(exc))
+  else:
+   cr=ev["cam"]["after"]
+   if cr["shorts"] or cr["splits"] or cr["ground_root_count"]!=1:issues.append("独立CAM发现异网相连/未连或GND不连续")
+   if any(d["outside_allowed_mm2"]>.005 or d["added_orphan_mm2"]>.005 or d["added_non_ground_mm2"]>.005 or d["removed_mm2"]>.005 for d in cr["delta"].values()):issues.append("独立CAM发现新增铜范围、孤岛、网别或旧铜缺失问题")
+   if any(float(v)>.005 for v in cr["orphan_area_mm2"].values()):issues.append("独立CAM发现残留孤岛")
+   if action=="create" and sum(d["added_mm2"] for d in cr["delta"].values())<.005:issues.append("无真实Gerber新增铜")
+   if all(v["net"]=="GND" and v["keep_island"] is False for v in defs) and not [x for x in issues if not x.startswith("过孔泪滴试验失败")] and b["drc"].get("state")=="passed" and b["drc"].get("totalCount")==0 and b["drc"].get("failedItems")==0:diagnostic_safe=True
+  if ev.get("via_trial",{}).get("status")=="no_eligible_contact":issues.append("未找到满足条件的泪滴接入点")
+  issues.append("热焊盘实铜及关键回流路径工程复核仍未完成，不能标passed")
+  if b["drc"].get("state")!="passed" or b["drc"].get("totalCount")!=0:issues.append("原生DRC仍有问题")
+  return dict(status="needs_review",diagnostic_safe=diagnostic_safe,issues=issues,evidence=ev,candidate_index=str(candidate))
+ except (OSError,ValueError,KeyError,TypeError,RuntimeError,ImportError,LookupError,zipfile.BadZipFile) as e:
+  issues.append(str(e));return dict(status="blocked",diagnostic_safe=False,issues=issues,evidence=ev)

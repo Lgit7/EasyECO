@@ -1,0 +1,6 @@
+{
+  "target": "J1",
+  "swap_nets": ["GND", "TX"],
+  "expected": {"1": "GND", "2": "TX"},
+  "protect_refs": ["U1"]
+}

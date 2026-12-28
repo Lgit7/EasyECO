@@ -1,0 +1,4 @@
+# Versions used by the verified Windows x64 Python 3.14.2 runtime.
+PyQt6==6.11.0
+numpy==2.3.5
+shapely==2.1.2

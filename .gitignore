@@ -12,3 +12,13 @@ __pycache__/
 /review-J1/
 /candidate-J1/
 /native-diff.json
+
+# Local dependencies and private evidence; not release sources.
+/runtime/
+/tools/
+/app/LocalGrid.exe
+/skills/pcb/
+/skills/pcb-lint/
+/skills/pcb-schematic-layout/references/design-cases/local*
+/skills/pcb-schematic-layout/references/design-cases/atlas/
+/EasyECO-Tasks/

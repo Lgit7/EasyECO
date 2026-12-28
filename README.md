@@ -1,3 +1,52 @@
+# EasyECO · PCB 工程修改、验证与本地设计助手
+
+当前源码入口位于 **app/**。仓库根目录的早期 CLI、测试、构建脚本和历史验证文档仍保留以供兼容和回溯；它们不是新版的完整构建入口。
+
+## 当前源码版（Windows）
+
+软件回归使用 Windows x64 / Python 3.14.2 / PyQt6 6.11.0 / NumPy 2.3.5 / Shapely 2.1.2 环境。
+
+    python -m pip install -r requirements.txt
+    python app/desktop.py
+    python app/easyeco.py --help
+    python app/easyeco.py inspect app/examples/pair/pair.eprj3
+
+[新版桌面使用指南](app/DESKTOP.md) · [完整 PCB 流程](app/FULL-SKILL.md) · [Dot 本地任务交接及有限返工](app/DOT-HANDOFF.md) · [工作台](app/WORKBENCH.md)
+
+### 已完成的源码能力
+
+- 原生工程预览、工程分析、器件/焊盘/网络/走线交互选择、铺铜与禁止区域显示、工程旁输出独立副本；兼容已有工程格式的导入路径和失败保护。
+- 原生预检、功能簇布局、关键网与实际试布、原生铺铜、丝印/泪滴检查、制造层验收阶段，保留实际验收证据及阻断条件。指定路径、本地路径规划、混合与传统布线按实际可用依赖运行。
+- 安全 ECO 等效资格检查、逐对象差异、版本和证据绑定。AI 建议不是执行授权或制造验收。
+- API、受支持的官方账户任务及用户手动发出的 Dot 本地文件任务。未经确认不向外部服务发送工程数据，不读取或分享账号凭据。
+- Dot V1 单次预览仍保留。仅在用户明确勾选、确认时授权 V2 最多 1 或 2 次修订（总 2 或 3 轮）。每轮实际 plan → review；布线流程得到实际试布数据后才进入 audit。拒绝后使用实际反馈重新规划，不改变源/范围、明确板框和最小宽度；请求与回执的 session/round/stage/digest、截止及任务预算绑定。重复或无进展、源被修改、失效回执、取消、超时或预算耗尽即停止。未通过的最佳候选仅供只读查看，不生成工程副本，不假签收。
+- 公共源码版只保留脱敏通用样板指导，不包含私人板、图面、项目名、实测日志或自动上传功能。
+
+### 用户自行准备的依赖
+
+基础解析、合成示例、界面与适用的工程检查可从源码运行。完整原生流程要求用户自行安装兼容的嘉立创 EDA 专业版及官方 lceda-pro CLI，且具有实际工程、元件封装、技能与运行环境。缺失必需文件、CLI 或校验会产生错误/阻断，不能当作通过。
+
+本仓库仅附自研通用 PCB 审查脚本与简化公开规则。第三方 [pcb](https://github.com/daishuge/pcb-skill/blob/main/LICENSE)、[pcb-lint](https://github.com/sheares/easyeda-mcp-fix/blob/main/LICENSE) 上游采用 MIT；它们及其脚本本次不随源码再分发，使用前须自行从合法兼容来源取得并保留原许可声明，分别安装到仓库的 skills/pcb/、skills/pcb-lint/。完整布局与传统布线需要 pcb/scripts/placement/ 和 pcb/scripts/routing/ 的兼容接口。传统或混合 Freerouting 路径还需用户自行取得兼容的 Freerouting 2.5.0 与 Java，按程序要求准备 tools/freerouting-2.5.0.jar 和 tools/java/bin/java.exe；不得绕过版本及几何门禁。
+
+本地路径规划的自研 C# 源文件为 app/LocalGrid.cs，本仓库不包含其编译后的可执行文件。Windows .NET Framework 4.x C# 编译器可在仓库根目录执行：
+
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize+ /platform:x64 /out:app\LocalGrid.exe app\LocalGrid.cs
+
+如使用其他兼容编译环境，请安装 Microsoft 官方开发工具，并将构建产物命名为 app/LocalGrid.exe。未构建时本地栅格布线不能执行。旧版 build_desktop.py 仅对应仓库根目录的早期客户端，不支持当前新版 app 构建，也不应作为新版打包命令；此提交只提供源码及公开示例，不包含 Windows 分发包、解释器、Qt DLL、Java 或 Freerouting 二进制。
+
+### 权利与验证边界
+
+PyQt6 由 Riverbank 依 GPLv3 或商业授权提供，Qt 的授权与 PyQt6 不同；NumPy、Shapely、Freerouting、Java 及 EDA 工具各有独立许可。安装或再分发须遵从各组件的实际许可文件及对应源代码义务。本次源码公开不表示已取得商业授权、第三方再分发许可或完成整体授权审核。
+
+软件测试、合成场景和局部真实原生检查不等于整板自主设计成功。真实外部 AI、复杂整板布通、全部泪滴与制造级验收仍须按各工程的实际证据验证。任何缺失报告或未通过步骤都不能伪造成通过。
+
+---
+
+## 历史版本资料和示例（旧根目录入口）
+
+以下保留早期公开 README 内容以方便对照；其中命令、旧构建说明及历史数据**不是当前 app 的操作或制造验收保证**。
+
+
 # EasyECO — 基于工程语义理解与自动回归验证的硬件智能改版 Agent
 
 嘉立创 EDA AI 生态热身赛 · AI Agent 赛道

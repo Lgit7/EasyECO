@@ -1,0 +1,19 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>EasyECO · J1 改版预检</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:980px;padding:5vw 4vw;color:#162e3a;background:#f5f8f9;font:16px/1.65 system-ui,sans-serif}
+header{border-top:4px solid #08766f;padding:18px 0;color:#526c76}b{color:#075e59;letter-spacing:1px}
+h1{font-size:clamp(24px,4vw,38px);margin:24px 0 8px}h2{font-size:20px;margin:30px 0 10px}
+small,footer{color:#506873}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
+section div,.scroll,ul{background:white;border:1px solid #d4e1e3;border-radius:10px;overflow:auto}
+section div{padding:16px}strong{display:block;font-size:30px}ul{padding:18px 36px;color:#9e3419}
+span{float:right;padding:2px 12px;border-radius:5px;font-weight:600}.pass{background:#d9f4eb;color:#046756}.fail{background:#ffe5da;color:#9e3419}
+table{width:100%;text-align:left;border-collapse:collapse}td,th{padding:12px 16px;border-bottom:1px solid #e1eaec;overflow-wrap:anywhere}
+th{color:#47616b;background:#edf3f4;white-space:nowrap}footer{font-size:14px;margin-top:32px}
+@media print{body{background:white;padding:0}tr{break-inside:avoid}.scroll{overflow:visible}}
+</style><body><header><span class="pass">预检通过</span><b>EasyECO</b> / 工程变更
+<h1>J1 · 换脚预检</h1>未执行原生格式检查 · 仅供变更评审</header>
+<section><div><small>原理图页数</small><strong>2</strong></div><div><small>PCB 位号</small><strong>2</strong></div><div><small>匹配脚号</small><strong>4</strong></div><div><small>布线相关记录</small><strong>0</strong></div></section><h2>引脚网络变化</h2><div class='scroll'><table><thead><tr><th>物理脚号</th><th>原网络</th><th>拟改为</th><th>新网络的其他端点</th></tr></thead><tbody><tr><td>1</td><td>GND</td><td>TX</td><td>U1.2</td></tr><tr><td>2</td><td>TX</td><td>GND</td><td>U1.1</td></tr></tbody></table></div><h2>拟修改的记录</h2><div class='scroll'><table><thead><tr><th>文件</th><th>行号</th></tr></thead><tbody><tr><td>sch/main/J1.esch2</td><td>13, 16</td></tr><tr><td>pcb/board.epcb2</td><td>2, 3</td></tr></tbody></table></div>
+<footer>预检不写入工程。单单元推断匹配 0 处。改版后仍需在 EDA 中重新打开、检查物理连接并执行 ERC 和 DRC。</footer></body></html>
