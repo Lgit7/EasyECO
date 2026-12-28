@@ -41,7 +41,9 @@ class Plan {
  hole[p]=Math.Min(hole[p],z);
  if(!own){if((layers&1)>0)clear[p]=Math.Min(clear[p],z);if((layers&2)>0)clear[p+N]=Math.Min(clear[p+N],z);}
  }}
- static List<int> Search(int a,int b,int al,int bl,double w){
+ static List<int> Search(int a,int b,int al,int bl,double w,int allowed){
+ if(allowed<1||allowed>3)throw new ArgumentException("route layer mask");
+ al&=allowed;bl&=allowed;if(al==0||bl==0)return null;
  size=0;Array.Clear(where,0,where.Length);
  for(int i=0;i<2*N;i++)cost[i]=1e8;
  for(int i=0;i<2;i++)if((al&(1<<i))!=0){int p=a+i*N;cost[p]=0;prev[p]=-1;Put(p,0);}
@@ -51,6 +53,8 @@ class Plan {
  int z=prev[p];int last=z<0?0:p-z;
  for(int k=0;k<9;k++){
  int r=k==8?(p+N)%(2*N):p+dx[k]+W*dy[k];
+ if(r<0||r>=2*N||(allowed&(1<<(r/N)))==0)continue;
+ if(k!=8&&(r/N!=p/N||Math.Abs(X(r)-X(p))>1||Math.Abs(Y(r)-Y(p))>1))continue;
  if(Math.Min(Math.Min(X(r),W-1-X(r)),Math.Min(Y(r),H-1-Y(r)))*h<edge+(k==8?.305:w)+.12||clear[r]<w+gap+.0236)continue;
  double g=cost[p];
  if(k==8){if(hole[r%N]<.305+gap+.023)continue;g+=viaPenalty;}
@@ -76,7 +80,7 @@ class Plan {
  foreach(var l in rows.Where(l=>l[0]==1)){
  for(int i=0;i<N;i++){clear[i]=clear[i+N]=hole[i]=99;}
  foreach(var o in obs)Mark(o[2],o[3],o[4],o[5],(int)o[6],o[7],o[0]==0,o[1]==l[1]||(o.Length>8&&o[8]==l[1]));
- var path=Search(Id(l[2],l[3]),Id(l[4],l[5]),(int)l[6],(int)l[7],l[8]);
+ var path=Search(Id(l[2],l[3]),Id(l[4],l[5]),(int)l[6],(int)l[7],l[8],l.Length>9?(int)l[9]:3);
  if(path==null||path.Count<2){Console.WriteLine("fail");continue;}
  var pts=new List<int>();
  for(int i=0;i<path.Count;i++)if(i==0||i==path.Count-1||2*path[i]!=path[i-1]+path[i+1])pts.Add(path[i]);

@@ -18,6 +18,10 @@ import dot_bridge as bridge
 
 PROTOCOL="easyeco-dot-workflow-v1"
 REWORK_PROTOCOL="easyeco-dot-workflow-v2"
+CONTINUOUS_PROTOCOL="easyeco-dot-workflow-v3"
+UNTIL_MINUTES=(-1,30,60,120)
+MAX_NO_PROGRESS=3
+_CONTINUOUS_START=None
 MAX_REVISIONS=2
 POLL=.35
 STABLE_TICKS=3
@@ -36,7 +40,19 @@ def emit(kind,data):
     print("EASYECO_DOT_"+kind+" "+json.dumps(data,ensure_ascii=False,separators=(",",":")),file=sys.stderr,flush=True)
 
 class DotFlowStopped(bridge.DotBridgeError):
-    pass
+    def __init__(self,message,terminal_state=None):
+        self.terminal_state=terminal_state
+        super().__init__(message)
+
+def begin_continuous(minutes):
+    """Start the explicit total preview deadline before any local work."""
+    global _CONTINUOUS_START
+    if type(minutes) is not int or minutes not in UNTIL_MINUTES:
+        raise DotFlowStopped("Invalid continuous preview time authorization")
+    if _CONTINUOUS_START is not None:
+        raise DotFlowStopped("Continuous preview deadline cannot be restarted")
+    _CONTINUOUS_START=(minutes,now(),time.monotonic())
+
 
 class Flow:
     def __init__(self,config,project,scope,seconds):
@@ -47,18 +63,39 @@ class Flow:
         self.max_revisions=self.scope.get("max_revisions",0)
         if type(self.max_revisions) is not int or not 0<=self.max_revisions<=MAX_REVISIONS:
             raise DotFlowStopped("Invalid explicitly authorized revision limit")
-        self.max_rounds=self.max_revisions+1
+        self.until_minutes=self.scope.get("until_minutes",0)
+        if type(self.until_minutes) is not int or self.until_minutes not in (0,*UNTIL_MINUTES):
+            raise DotFlowStopped("Invalid continuous preview time authorization")
+        if self.until_minutes and self.max_revisions:
+            raise DotFlowStopped("V2 and V3 authorizations are mutually exclusive")
+        self.rework=bool(self.max_revisions or self.until_minutes)
+        self.max_rounds=None if self.until_minutes else self.max_revisions+1
         self.round=1
         self.rounds=[]
-        self.max_requests=len(self.stages)*self.max_rounds
+        self.no_progress_streak=0
+        self.max_requests=None if self.until_minutes else len(self.stages)*self.max_rounds
+        self.manifest_limit=8*1024*1024 if self.until_minutes else 256_000
         self.identity=bridge.project_binding(config,project)
         self.scope_sha=hashlib.sha256(bridge._json_bytes(self.scope)).hexdigest()
         self.source_sha=hashlib.sha256(bridge._json_bytes(self.identity)).hexdigest()
         if config.get("dot_expected_binding") and config["dot_expected_binding"]!=self.source_sha:
             raise DotFlowStopped("工程在用户确认与本地预览启动之间发生变化；请重新确认。")
-        self.started=now()
-        seconds=max(1,min(MAX_SECONDS,int(seconds)))
-        self.deadline=time.monotonic()+seconds
+        if self.until_minutes:
+            if type(seconds) is not int or seconds!=(MAX_SECONDS if self.until_minutes==-1 else self.until_minutes*60):
+                raise DotFlowStopped("V3 wait time must match explicitly authorized total minutes")
+            if _CONTINUOUS_START is not None:
+                minutes,self.started,start_mono=_CONTINUOUS_START
+                if minutes!=self.until_minutes:
+                    raise DotFlowStopped("V3 total scope changed")
+            else:
+                self.started,start_mono=now(),time.monotonic()
+            self.deadline=start_mono+seconds
+            if time.monotonic()>=self.deadline:
+                raise DotFlowStopped("Continuous preview total deadline expired",terminal_state="timeout")
+        else:
+            self.started=now()
+            seconds=max(1,min(MAX_SECONDS,int(seconds)))
+            self.deadline=time.monotonic()+seconds
         self.expiry=self.started+dt.timedelta(seconds=seconds)
         self.session_id=uuid.uuid4().hex
         root=bridge._root(config,Path(project).resolve())
@@ -139,10 +176,12 @@ class Flow:
             except queue.Empty:break
             if c=="cancel":self.cancelled=True
             elif c=="retry":self.retry_requested=True
-        if self.cancelled:raise DotFlowStopped("已取消本地 Dot 预览；保留请求和回执，不生成副本。")
-        if self.max_revisions and self.manifest_data is not None and time.monotonic()-self.last_heartbeat>300:
+        if self.cancelled:raise DotFlowStopped("已取消本地 Dot 预览；保留请求和回执，不生成副本。",terminal_state="cancelled" if self.until_minutes else None)
+        if self.until_minutes and self.state in ("complete","cancelled","failed","timeout","invalid_response"):
+            raise DotFlowStopped("V3 workflow already stopped")
+        if self.rework and self.manifest_data is not None and time.monotonic()-self.last_heartbeat>300:
             raise DotFlowStopped("Workflow heartbeat older than five minutes; stopped")
-        if time.monotonic()>=self.deadline:raise DotFlowStopped("本地 Dot 预览等待已超时，请重新确认预览。")
+        if time.monotonic()>=self.deadline:raise DotFlowStopped("本地 Dot 预览等待已超时，请重新确认预览。",terminal_state="timeout" if self.until_minutes else None)
         retry=self.retry_requested
         if consume_retry:self.retry_requested=False
         return retry
@@ -157,39 +196,48 @@ class Flow:
             saved=ai_service._raw()
             if any(saved.get(k,"")!=self.config.get(k,"") for k in ("enabled","mode","provider","model","dot_dir")):
                 raise DotFlowStopped("AI 工作方式或 Dot 目录已变化；请重新确认预览。")
-        if self.max_revisions and bridge._read(self.manifest,256_000)!=self.manifest_data:
+        if self.rework and bridge._read(self.manifest,self.manifest_limit)!=self.manifest_data:
             raise DotFlowStopped("Workflow manifest changed; stopped")
         self.last_check=time.monotonic()
 
     def record(self,state,detail):
-        data=dict(protocol=REWORK_PROTOCOL if self.max_revisions else PROTOCOL,
+        data=dict(protocol=CONTINUOUS_PROTOCOL if self.until_minutes else REWORK_PROTOCOL if self.max_revisions else PROTOCOL,
                     session_id=self.session_id,source=self.identity,
                     source_binding_sha256=self.source_sha,scope=self.scope,scope_sha256=self.scope_sha,
                     stages=self.stages,max_requests=self.max_requests,created_utc=iso(self.started),
                     expires_utc=iso(self.expiry),updated_utc=iso(now()),state=state,detail=detail,
                     current=self.current,history=list(self.history))
-        if self.max_revisions:
+        if self.rework:
             data.update(round=self.round,max_rounds=self.max_rounds,max_revisions=self.max_revisions,
                         rounds=list(self.rounds))
+        if self.until_minutes:
+            data.update(until_minutes=self.until_minutes,no_progress_streak=self.no_progress_streak,
+                        max_no_progress=None if self.until_minutes==-1 else MAX_NO_PROGRESS)
         return data
 
     def round_history(self):
         return [row for row in self.history if row.get("round")==self.round]
 
     def workflow_binding(self,stage):
-        return dict(session_id=self.session_id,source_binding_sha256=self.source_sha,
+        data=dict(session_id=self.session_id,source_binding_sha256=self.source_sha,
                     scope_sha256=self.scope_sha,round=self.round,max_rounds=self.max_rounds,
                     stage=stage,position=len(self.history)+1,
                     previous_feedback_sha256=self.rounds[-1]["feedback_sha256"] if self.rounds else None)
+        if self.until_minutes:
+            data.update(until_minutes=self.until_minutes,deadline_utc=iso(self.expiry))
+        return data
 
     def round_event(self):
         extras=dict(round=self.round,max_rounds=self.max_rounds,
                     feedback=self.rounds[-1]["feedback"] if self.rounds else None)
+        if self.until_minutes:
+            extras.update(until_minutes=self.until_minutes,no_progress_streak=self.no_progress_streak,
+                          max_no_progress=None if self.until_minutes==-1 else MAX_NO_PROGRESS)
         return extras
 
     def record_round(self,*,accepted,feedback,best_candidate=None,continue_rework=False):
         self.verify()
-        if not self.max_revisions or type(accepted) is not bool or type(continue_rework) is not bool:
+        if not self.rework or type(accepted) is not bool or type(continue_rework) is not bool:
             raise DotFlowStopped("No revision authorization")
         if len(self.rounds)!=self.round-1 or not isinstance(feedback,dict):
             raise DotFlowStopped("Repeated or malformed round completion")
@@ -201,7 +249,17 @@ class Flow:
                 or evidence.get("review",{}).get("revise") is not False
                 or ("audit" in self.stages and evidence.get("audit",{}).get("accept") is not True)):
             raise DotFlowStopped("Incomplete, rejected or inconsistent accepted round")
-        if continue_rework and (accepted or self.round>=self.max_rounds or len(self.history)>=self.max_requests):
+        if self.until_minutes:
+            material=feedback.get("material_progress")
+            if type(material) is not bool or (accepted and not material):
+                raise DotFlowStopped("V3 requires actual objective progress evidence")
+            streak=0 if material else self.no_progress_streak+1
+            if feedback.get("no_progress_streak")!=streak:
+                raise DotFlowStopped("V3 no-progress evidence mismatch")
+            if continue_rework and (accepted or (self.until_minutes!=-1 and streak>=MAX_NO_PROGRESS)):
+                raise DotFlowStopped("V3 continuous preview reached its no-progress stop")
+            self.no_progress_streak=streak
+        elif continue_rework and (accepted or self.round>=self.max_rounds or len(self.history)>=self.max_requests):
             raise DotFlowStopped("Revision limit reached")
         # Bound manifest evidence. Full previous decisions, if provided, live
         # only in the next immutable plan request, not in a control channel.
@@ -219,7 +277,7 @@ class Flow:
             previous=self.round
             self.round+=1
             self.current=None
-            self.update("running","Preparing bounded revision from rejected round")
+            self.update("running","Preparing continuous revision from rejected round" if self.until_minutes else "Preparing bounded revision from rejected round")
             emit("REWORK",dict(session_id=self.session_id,previous_round=previous,
                                detail=self.detail,position=len(self.history)+1,count=self.max_requests,
                                **self.round_event()))
@@ -232,15 +290,15 @@ class Flow:
         # Keep tamper checking exact on the normalized value written to disk.
         value=bridge._normal(self.record(state,detail))
         if self.manifest_data is None:
-            bridge._write_new(self.manifest,value,256_000)
+            bridge._write_new(self.manifest,value,self.manifest_limit)
         else:
             # We own this file. Neither Dot nor any other writer can alter
             # flow control. Detect tampering before updating, never read it
             # as task authority.
-            if bridge._read(self.manifest,256_000)!=self.manifest_data:
+            if bridge._read(self.manifest,self.manifest_limit)!=self.manifest_data:
                 raise DotFlowStopped("Dot 流程记录被改动；为避免串任务，停止本次预览。")
             tmp=self.directory/("workflow-"+uuid.uuid4().hex+".tmp")
-            bridge._write_new(tmp,value,256_000)
+            bridge._write_new(tmp,value,self.manifest_limit)
             try:os.replace(tmp,self.manifest)
             finally:
                 if tmp.exists() and tmp.is_file():tmp.unlink()
@@ -248,6 +306,43 @@ class Flow:
         self.last_heartbeat=time.monotonic()
 
     def workflow_command(self):
+        if self.until_minutes:
+            automatic=self.until_minutes==-1
+            limits=("no overall time or round cap. Each fresh job has a 30-minute response window. "
+                    "Match its deadline_utc to manifest expires_utc; never extend an existing job. "
+                    if automatic else f"absolute deadline {iso(self.expiry)}; stop after "
+                    f"{MAX_NO_PROGRESS} consecutive locally recorded rounds without material progress. ")
+            retry=("and the local controller explicitly issued a new job" if automatic else
+                   f"and no_progress_streak is below {MAX_NO_PROGRESS}")
+            expiry="current job expiry" if automatic else "either deadline (earlier)"
+            return (
+                f"Please use the current Dot and independent subagents for this EasyECO V3 read-only continuous preview. "
+                f"Monitor ONLY this manifest on the connected computer: {self.manifest}; session_id={self.session_id}, "
+                f"source_binding_sha256={self.source_sha}, scope_sha256={self.scope_sha}. "
+                f"Explicit user authorization: until_minutes={self.until_minutes}; max_rounds=null; max_requests=null; "
+                f"each round {' -> '.join(self.stages)}; {limits}"
+                "This is a new V3 session, not permission to extend an old session. "
+                "Read only this manifest and its current request; do not scan unrelated tasks or change manifest/project. "
+                "Process only state=waiting and unchanged session/source/scope/time authorization. "
+                "Match current.stage, round, job_id, input_sha256, request_sha256 and workflow against request and response_template. "
+                "Recompute canonical JSON SHA256 (sorted keys, UTF-8, ensure_ascii=false, no spaces) for scope, source, "
+                "request body (excluding request_sha256/response_template), and input identity "
+                "(stage/source/skill_instructions/payload/result_schema/workflow). Match workflow.position to the next "
+                "accepted response ordinal, previous_feedback_sha256 to the previous rejected round, and "
+                "workflow.until_minutes/deadline_utc to this explicit authorization. "
+                "Each stage requires a suitable independent subagent using only actual request data and result_schema. "
+                "Keep response_template metadata unchanged; atomically write only result in UTF-8 to current.response_path "
+                "without overwrite. If response exists, wait; never repeat completed tasks. "
+                "No signing, fake evidence, manufacturing approval, source writes, unrelated services or other workflows. "
+                "Wait for the next stage in order. Start round+1 plan only if manifest records prior round as rejected, "
+                f"with actual feedback and completed/skipped stages, {retry}. "
+                "The new stage/job/ordinal must be fresh; no round regression/jump, repeated or changed job, inconsistent history. "
+                "Audit requires actual trial routing; never invent an audit for a skipped stage. "
+                f"Stop on stale heartbeat over five minutes, {expiry}, stop/timeout/cancel, source/scope/binding "
+                "changes, invalid response, inconsistent history, or state complete/cancelled/failed/timeout/invalid_response. "
+                "Do not waive a negative independent review or audit; final rejected best preview is read-only, never release. "
+                "Return status when finished. Do not extend any deadline or start another session."
+            )
         if self.max_revisions:
             # V2 explicitly authorizes only this bounded round controller.
             # Dot receives the instruction from the user, not a background send.
@@ -280,7 +375,7 @@ class Flow:
                 "Return status when finished. No additional rounds without a new explicit authorization."
             )
         return (
-            f"请当前 Dot 处理 EasyECO 单次只读预览流程，只监测 connected computer 上这一份 workflow.json：{self.manifest}。"
+            f"请当前 Dot 处理 EasyECO 单次只读预览流程，只监测已连接电脑上这一份 workflow.json：{self.manifest}。"
             f"session_id={self.session_id}，source_binding_sha256={self.source_sha}，scope_sha256={self.scope_sha}。"
             f"最多 {len(self.stages)} 项任务，顺序 {'→'.join(self.stages)}；从当前等待阶段开始，之前已校验阶段不重复；截止 {iso(self.expiry)}。"
             "只读该 manifest；不扫描其它任务或目录，不修改 manifest。只有状态 waiting 且 current 的阶段、job_id、"
@@ -297,7 +392,7 @@ class Flow:
         item=dict(stage=stage,job_id=request["job_id"],input_sha256=request["input_sha256"],
                   request_sha256=request["request_sha256"],request_path=pending.request_path,
                   response_path=pending.response_path,expires_utc=request["expires_utc"])
-        if self.max_revisions:
+        if self.rework:
             expected=self.workflow_binding(stage)
             if request.get("workflow")!=expected or request["response_template"].get("workflow")!=expected:
                 raise DotFlowStopped("Round/request/template binding mismatch")
@@ -307,23 +402,29 @@ class Flow:
         data=pending.to_dict()
         data.update(workflow_path=str(self.manifest),workflow_command=self.workflow_command(),
                     session_id=self.session_id,count=self.max_requests,
-                    position=len(self.history)+1 if self.max_revisions else self.stages.index(stage)+1,
+                    position=len(self.history)+1 if self.rework else self.stages.index(stage)+1,
                     expires_utc=iso(self.expiry),history=list(self.history))
-        if self.max_revisions:data.update(self.round_event())
+        if self.rework:data.update(self.round_event())
         emit("PENDING",data)
 
     def wait_stage(self,system,payload,stage,schema):
         self.verify()
-        if self.max_revisions:
+        if self.until_minutes==-1:
+            # Only a new validated stage gets a new response window. Polling cannot extend it.
+            self.deadline=time.monotonic()+MAX_SECONDS
+            self.expiry=now()+dt.timedelta(seconds=MAX_SECONDS)
+        if self.rework:
             used=len(self.round_history())
-            if (len(self.rounds)!=self.round-1 or self.round>self.max_rounds or len(self.history)>=self.max_requests
+            capped=(not self.until_minutes and (self.round>self.max_rounds or len(self.history)>=self.max_requests))
+            if (len(self.rounds)!=self.round-1 or capped
+                    or (self.until_minutes>0 and self.no_progress_streak>=MAX_NO_PROGRESS)
                     or used>=len(self.stages) or stage!=self.stages[used]):
-                raise DotFlowStopped("Unauthorized or repeated V2 workflow stage")
+                raise DotFlowStopped("Unauthorized or repeated revision workflow stage" if self.until_minutes else "Unauthorized or repeated V2 workflow stage")
             kwargs={"workflow":self.workflow_binding(stage)}
         else:
             used=len(self.history)
             kwargs={}
-        if not self.max_revisions and (used>=len(self.stages) or stage!=self.stages[used]):
+        if not self.rework and (used>=len(self.stages) or stage!=self.stages[used]):
             raise DotFlowStopped("本次授权只允许按顺序完成固定阶段；前序方案未满足本地约束或独立复核要求。请检查回执，必要时调整参数后重新确认，不能自动新建修订任务。")
         try:
             bridge.structured(self.config,system,payload,stage=stage,project=self.project,schema=schema,prepare_only=True,**kwargs)
@@ -385,26 +486,26 @@ class Flow:
                 error=dict(stage=stage,error=str(exc)[:1200],request_path=str(request_path),
                            response_path=str(response_path),session_id=self.session_id,
                            workflow_path=str(self.manifest))
-                if self.max_revisions:error.update(self.round_event())
+                if self.rework:error.update(self.round_event())
                 emit("ERROR",error)
-                if self.max_revisions:raise DotFlowStopped("Invalid V2 response; stopped") from exc
+                if self.rework:raise DotFlowStopped("Invalid V3 response; stopped" if self.until_minutes else "Invalid V2 response; stopped") from exc
                 continue
             self.verify()
             row=dict(self.current,state="response_validated")
-            if self.max_revisions:
+            if self.rework:
                 if stage=="review":row["revise"]=result["revise"]
                 if stage=="audit":row["accept"]=result["accept"]
             self.history.append(row)
             self.update("running","已读取并校验当前回执；继续本地几何计算或独立复核（不等于电气通过）")
             event=dict(stage=stage,session_id=self.session_id,
-                       position=len(self.history) if self.max_revisions else self.stages.index(stage)+1,
+                       position=len(self.history) if self.rework else self.stages.index(stage)+1,
                        count=self.max_requests,detail=self.detail)
-            if self.max_revisions:event.update(self.round_event())
+            if self.rework:event.update(self.round_event())
             emit("ACCEPTED",event)
             return result
 
     def finish(self,state,detail):
-        if self.max_revisions and self.state in ("complete","failed","cancelled","timeout","invalid_response"):
+        if self.rework and self.state in ("complete","failed","cancelled","timeout","invalid_response"):
             return
         try:self.update(state,detail)
         except Exception:
@@ -419,15 +520,17 @@ def structured(config,system,payload,*,stage,project,schema):
         _ACTIVE=Flow(config,project,scope,config.get("dot_wait_seconds",MAX_SECONDS))
     elif _ACTIVE.project!=str(Path(project).resolve()) or _ACTIVE.scope!=scope:
         raise DotFlowStopped("本次 Dot 预览参数或工程已发生变化。")
+    if _ACTIVE.until_minutes and config.get("dot_wait_seconds")!=(MAX_SECONDS if _ACTIVE.until_minutes==-1 else _ACTIVE.until_minutes*60):
+        raise DotFlowStopped("V3 explicit total time changed")
     return _ACTIVE.wait_stage(system,payload,stage,schema)
 
 def check_active():
     if _ACTIVE is None:raise DotFlowStopped("本次 Dot 预览未执行有效的固定阶段。")
     _ACTIVE.verify()
-    if _ACTIVE.max_revisions:
+    if _ACTIVE.rework:
         if (len(_ACTIVE.rounds)!=_ACTIVE.round or _ACTIVE.rounds[-1]["status"]!="accepted"
                 or [row["stage"] for row in _ACTIVE.round_history()]!=_ACTIVE.stages):
-            raise DotFlowStopped("V2 preview is not an independently reviewed complete round")
+            raise DotFlowStopped("V3 preview is not an independently reviewed complete round" if _ACTIVE.until_minutes else "V2 preview is not an independently reviewed complete round")
         return
     if [row["stage"] for row in _ACTIVE.history]!=_ACTIVE.stages:
         raise DotFlowStopped("Dot 预览还有未核对阶段，不能展示完成结果。")

@@ -131,7 +131,7 @@ class Settings(QDialog):
             self.help.setText("启用后，每次 PCB AI 任务将向你选择的服务发送内置技能、设计要求、器件位号/型号、网络、几何及检查摘要。不会上传原工程；调用可能计费。")
             return
         if mode=="dot":
-            self.help.setText("首次预览 → 复制整个流程指令给当前 Dot → Dot 调用子智能体回填阶段 JSON → 同一窗口自动读取并继续。也可逐阶段手动复制；每次回执由本地校验，不自动连接 Dot 或上传数据。")
+            self.help.setText("每个新流程只需手动发送一次。点击「复制整个流程指令」，粘贴到当前 Dot 对话并发送。保持预览窗口打开，EasyECO 会自动读取并校验各阶段回执。也可逐阶段手动交接。")
             return
         spec=service.account_specs().get(self.provider.currentData(),{})
         supported=service.account_supported(self.provider.currentData())

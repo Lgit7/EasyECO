@@ -134,6 +134,12 @@ def sheet(path, *, wire_diagnostics=None):
             continue
         ref = fields["Designator"]
         comp = components[key]
+        # Newer pages can store a device UUID inside the component metadata.
+        descriptor=(comp.get("attrs") or {}).get("DeviceName")
+        if not fields.get("Device") and isinstance(descriptor,str) and descriptor.lstrip().startswith("{"):
+            linked=decode(descriptor).get("uuid")
+            if linked and linked in defaults and defaults[linked].get("Symbol")==fields.get("Symbol"):
+                fields["Device"]=linked
         device_defaults=defaults.get(fields.get("Device"),{})
         symbol=fields.get("Symbol") or device_defaults.get("Symbol")
         if not symbol or symbol not in symbols:

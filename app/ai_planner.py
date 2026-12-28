@@ -3,16 +3,19 @@ import hashlib,json,math,re,sys
 from pathlib import Path
 from types import SimpleNamespace
 import ai_service as api
+import layout_skill
 from local_design import replace
 
 MM=.0254
 DOCS=["pcb/SKILL.md","pcb-schematic-layout/SKILL.md","pcb-lint/SKILL.md",
-      "pcb-schematic-layout/references/acceptance.md","pcb-schematic-layout/references/layout-routing.md"]
+      "pcb-schematic-layout/references/acceptance.md","pcb-schematic-layout/references/layout-routing.md",
+      "pcb-schematic-layout/references/layout-finish.md","pcb-schematic-layout/references/cluster-guide.md",
+      "pcb-schematic-layout/references/composition.md","pcb-schematic-layout/references/preflight.md"]
 
 def instructions():
     sections=[]
     for name in DOCS:
-        text=(api.SKILLS/name).read_text("utf-8-sig")
+        text=((layout_skill.ROOT.parent if name.startswith(layout_skill.NAME+"/") else api.SKILLS)/name).read_text("utf-8-sig")
         text=re.sub(r'(?i)[A-Z]:[\\/][^\s)\x60]+','[bundled resource]',text)
         sections.append(name+"\n"+text)
     return ("You are the PCB design agent in EasyECO. Apply the following skills to the requested stage only. "
@@ -30,6 +33,45 @@ def label(v):
     require(isinstance(v,str) and 0<len(v)<=1200,"模型缺少简短的决策说明")
     return v
 
+def evaluate_candidates(plans,evaluate):
+    """Independently evaluate model plans; preserve original proposal indices."""
+    valid={}
+    failures=[]
+    seen={}
+    for idx,plan in enumerate(plans):
+        name=plan.get("name") if isinstance(plan,dict) else None
+        name=name[:1200] if isinstance(name,str) and name else "Candidate "+str(idx+1)
+        try:
+            frame,moves,groups,stats=evaluate(plan)
+            # Compare actual geometry, not textual plan groups or a single score.
+            # Centres are the evaluator's real bounding-box centres (0.0001 mm).
+            geometry=json.dumps([frame,stats["centres"]],sort_keys=True,allow_nan=False)
+            require(geometry not in seen,"Duplicate geometry of candidate "+str(seen.get(geometry,-1)))
+            seen[geometry]=idx
+            valid[idx]=(frame,moves,groups,dict(stats,index=idx))
+        except (ValueError,KeyError,TypeError,IndexError) as exc:
+            reason=str(exc)[:350] or type(exc).__name__
+            failures.append(dict(index=idx,name=name,reason=reason))
+    return valid,failures
+
+def trial_branches(pads,moves,frame,priority,widths,minimum,clearance):
+    """Screen each proposed placement against physical pad obstacles before AI review."""
+    from skill_layout_stage import probe,shift,center
+    physical=[]
+    for r,net,box,pin,layers in pads:
+        box=shift(box,*moves.get(r,(0,0)))
+        physical.append(dict(ref=r,pin=pin,box=box,xy=center(box),net=net,layers=layers))
+    pairs=[]
+    for net in dict.fromkeys(priority):
+        points=[p for p in physical if p['net']==net]
+        if len(points)<2:continue
+        a,b=max(((a,b) for i,a in enumerate(points) for b in points[i+1:]),key=lambda ab:math.dist(ab[0]['xy'],ab[1]['xy']))
+        pairs.append({'net':net,'from':[a['ref'],a['pin']],'to':[b['ref'],b['pin']]})
+    width=max([minimum]+[widths.get(p['net'],minimum) for p in pairs])
+    trials=probe(physical,frame,pairs,width,clearance,[]) if pairs else []
+    return [dict(pair=t['pair'],status=t['status'],length_mm=t.get('length_mm'),layer=t.get('layer'),width_mil=width) for t in trials]
+
+
 def choose(doc,args,parts,boxes,pads,pins,ref,bounds,requested,g,ch):
     whole=args.skill_plan=="global"
     need_place=args.mode=="place" or whole and bounds is None
@@ -37,7 +79,7 @@ def choose(doc,args,parts,boxes,pads,pins,ref,bounds,requested,g,ch):
     ids={}
     for r in scope:
         require(r in parts,"位号不存在 "+r)
-        if whole and bounds and re.match(r"^(?:CN|MH|USB|CON|SW|KEY|J)\d",r,re.I):continue
+        if whole and bounds and re.match(r"^(?:DC|CN|MH|USB|CON|SW|KEY|J)\d",r,re.I):continue
         try:cid,c=doc.target(r)
         except ValueError:continue
         if not c.get("groupId") and not any(o and o.get("locked") and o.get("parentId")==cid for _,t,i,o in doc.rows if t=="ATTR"):
@@ -73,7 +115,7 @@ def choose(doc,args,parts,boxes,pads,pins,ref,bounds,requested,g,ch):
         nets=known,width_mil=args.width,clearance_mil=args.clearance)
     spec="""Plan using the supplied skills. Return {"reason":"short engineering rationale","priority":["net"],"widths":{"net":mil},"ground":["net"],"plans":[{"name":"...","size":[W,H],"groups":[[x,y,["U","C"]]],"near":[["C","U","pin"]]}]}.
 For placement return three substantially different floorplans. size in mm, copy a supplied nonzero size. Otherwise estimate sufficient space. x,y are normalized group centres from upper left (0 to 1), never physical coordinates. Include EVERY movable reference exactly once per plan in ordered groups, fixed references never. Anchor first. Use near to associate passives with exact IC pins. Group by electrical function and actual nets. Only mechanical connectors need edges. Keep headers near connected pads. Order critical nets first in priority. Use only names from nets in priority, ground and widths. Widths may increase from width_mil, never decrease. For no movable references plans must be []. JSON only."""
-    cards=json.loads((api.SKILLS/"pcb-schematic-layout/references/design-cases/cases.json").read_text("utf8"))
+    cards=json.loads((layout_skill.ROOT/"references/design-cases/cases.json").read_text("utf8"))
     terms=" ".join([info["user"],*known,*(v for p in evidence.values() for v in p.get("attributes",{}).values()),
         *(v for units in ref["circuit"].values() for unit in units for v in unit["attributes"].values())]).lower()
     ranked=[]
@@ -93,7 +135,14 @@ For placement return three substantially different floorplans. size in mm, copy 
     config=api.load()
     require(config["enabled"],"AI 已关闭，请在 AI 设置中启用。")
     mode=config.get("mode","api")
-    bounded=bool(mode=="dot" and getattr(args,"dot_wait",False) and getattr(args,"dot_max_revisions",0))
+    revisions=getattr(args,"dot_max_revisions",0)
+    until=getattr(args,"dot_until_minutes",0)
+    require(type(until) is int and until in (-1,0,30,60,120),"Invalid continuous Dot interval")
+    if until:
+        require(not revisions and mode=="dot" and getattr(args,"dot_wait",False)
+                and getattr(args,"use_ai",False) and args.geometry_preview,
+                "Continuous Dot requires an explicitly authorized read-only AI preview")
+    bounded=bool(mode=="dot" and getattr(args,"dot_wait",False) and (revisions or until))
     if getattr(args,"visual_rework",False) and mode!="api":raise ValueError("图像复核仅支持 API 模式")
     backend={k:config.get(k,"") for k in ("provider","model")}
     backend["mode"]=mode
@@ -104,7 +153,7 @@ For placement return three substantially different floorplans. size in mm, copy 
             if not args.geometry_preview:raise ValueError("Dot 持续等待仅支持只读预览")
             config["dot_wait"]=True
             config["dot_expected_binding"]=args.dot_binding_sha
-            config["dot_wait_seconds"]=getattr(args,"dot_wait_seconds",1800)
+            config["dot_wait_seconds"]=until*60 if until>0 else getattr(args,"dot_wait_seconds",1800)
             # Scope is immutable for this preview process and used only to
             # bind the local workflow manifest, not as model authorization.
             config["dot_flow_scope"]=dict(
@@ -113,7 +162,8 @@ For placement return three substantially different floorplans. size in mm, copy 
                 board_height=args.board_height,edge_mm=args.edge_mm,
                 intent_sha256=hashlib.sha256(getattr(args,"intent_text","").encode()).hexdigest(),
                 skill_sha256=hashlib.sha256(system.encode()).hexdigest())
-            if bounded:config["dot_flow_scope"]["max_revisions"]=args.dot_max_revisions
+            if until:config["dot_flow_scope"]["until_minutes"]=until
+            elif bounded:config["dot_flow_scope"]["max_revisions"]=revisions
     # Local identity is not model data. The same source, backend, skills and
     # parameters must be verified again when the approved plan is replayed.
     identity=dict(backend=backend)
@@ -197,12 +247,19 @@ For placement return three substantially different floorplans. size in mm, copy 
             narrow=[r for r,d in exits.items() if max(d.values())<1.3],critical={n:mm(lengths[n]) for n in priority},
             centres={r:[mm((b[0]+b[2])/2-left),mm(top-(b[1]+b[3])/2)] for r,b in occupied.items()})
         stats["pin_spans"]=report(args.links,moves)
+        if whole:
+            critical=[n for n in priority if n not in data["ground"]]
+            if not critical:
+                critical=sorted(n for n in known if n not in data["ground"] and len(pins[n])==2)
+            stats["branch_trials"]=trial_branches(pads,moves,frame,critical,data["widths"],args.width,args.clearance)
         return frame,moves,groups,stats
     feedback=getattr(args,"rework_notes","")
+    args.ai_candidate_failures=[]
+    planning_schema=api.plan_schema(ids)
     for attempt in range(1 if bounded else 2):
         progress("AI · 读取内置技能并规划" if not attempt else "AI · 根据检查结果修订候选")
         try:
-            data=approved["plan"] if approved else api.structured(config,system+"\n"+spec,dict(info,correction=feedback),stage="plan",project=args.index)
+            data=approved["plan"] if approved else api.structured(config,system+"\n"+spec,dict(info,correction=feedback),stage="plan",project=args.index,schema=planning_schema)
             label(data["reason"])
             priority=data["priority"]
             require(isinstance(priority,list) and isinstance(data["widths"],dict) and isinstance(data["ground"],list),"网络规则格式错误")
@@ -216,13 +273,27 @@ For placement return three substantially different floorplans. size in mm, copy 
                     require(data["widths"].get(net,args.width)>=width,"返工缩减了网络线宽")
             plans=data["plans"]
             require(isinstance(plans,list) and len(plans)==(3 if ids else 0),"候选数不正确")
-            candidates=[evaluate(plan) for plan in plans]
-            if whole and len(ids)>1:
-                require(len({json.dumps(x[3]["centres"],sort_keys=True) for x in candidates})==3,"三套布局重复")
-            progress("AI · 独立复核通道、关键网络与候选")
-            review=approved["review"] if approved else api.structured(config,system+'\nIndependently review geometry, risks, pin assignments and routing rules. Do not infer DRC success. Choose candidate by zero-based index (0 if none). Return only {"index":0,"revise":false,"note":"concise reasoning and open risks in Chinese"}. Set revise if redesign is necessary.',dict(info,decision=data,metrics=[x[3] for x in candidates]),stage="review",project=args.index)
+            candidates,failures=evaluate_candidates(plans,evaluate)
+            args.ai_candidate_failures=failures
+            if ids and not candidates:
+                raise ValueError("All candidates failed: "+"; ".join(
+                    f"[{x['index']}] {x['name'][:60]}: {x['reason'][:200]}" for x in failures))
+            metrics=[x[3] for x in candidates.values()]
+            valid_indices=list(candidates) or [0]
+            progress("AI review of local geometry and critical nets")
+            review_prompt=(system+'\nIndependently review geometry, risks, pin assignments and routing rules. '
+                'Compare measured branch_trials before selecting. A failed top-layer trial is not proof of an unroutable net. Do not infer DRC success. metrics contains only valid evaluated candidates with their ORIGINAL zero-based index. '
+                'candidate_failures explains rejected proposals; never choose one. '
+                'Choose ONLY an original index from '+str(valid_indices)+' (0 if no movable references). '
+                'Do not use compact metrics list positions. '
+                'Return only {"index":0,"revise":false,"note":"concise reasoning and open risks in Chinese"}; '
+                'replace index with an allowed original index. Set revise if redesign is necessary.')
+            review=approved["review"] if approved else api.structured(config,review_prompt,
+                dict(info,decision=data,metrics=metrics,candidate_failures=failures,valid_indices=valid_indices),
+                stage="review",project=args.index,schema=api.review_schema(valid_indices))
             idx=review["index"]
-            require(type(idx)==int and 0<=idx<max(1,len(candidates)),"无效的候选编号")
+            require(type(idx)==int and idx in valid_indices,"Invalid or failed original candidate index")
+            require(type(review["revise"]) is bool,"Invalid review revise flag")
             # V2 retains only actual scratch geometry from a rejected round
             # so its real metrics can guide revisions and a read-only preview.
             # A negative review is NEVER treated as accepted by the controller.
@@ -233,10 +304,11 @@ For placement return three substantially different floorplans. size in mm, copy 
             if mode=="dot":
                 from dot_bridge import DotBridgeError
                 if isinstance(e,DotBridgeError):raise
-            feedback=str(e)[:350]
+            feedback=str(e)[:1000] if getattr(args,"ai_candidate_failures",[]) else str(e)[:350]
             if bounded:raise
             if approved or attempt or getattr(args,"visual_rework",False) or "HTTP" in feedback:raise ValueError("AI 方案未通过校验，未切换离线算法。"+feedback) from None
     args.ai_policy=dict(signature=signature,plan=data,review=review,backend=backend,model=approved["model"] if approved else config["model"] or ("当前 Dot" if mode=="dot" else "CLI 官方默认"))
+    if failures:args.ai_policy["candidate_failures"]=failures
     if not ids:return bounds,None
     frame,moves,groups,stats=candidates[idx]
     ref["groups"]=groups
@@ -249,8 +321,8 @@ For placement return three substantially different floorplans. size in mm, copy 
             replace(doc,n,dict(o,x=o["x"]+dx,y=o["y"]+dy))
     if doc.changes:doc.save()
     if whole and args.mode=="place":args.targets=list(ids)
-    return frame,dict(moves=moves,eligible=len(ids),fixed=fixed,compact=whole,plans=[x[3]["hpwl_mm"]/MM for x in candidates],
-        before_mil=sum(spans(pins,{},g).values()),after_mil=stats["hpwl_mm"]/MM,metrics=[x[3] for x in candidates])
+    return frame,dict(moves=moves,eligible=len(ids),fixed=fixed,compact=whole,plans=[x[3]["hpwl_mm"]/MM for x in candidates.values()],
+        before_mil=sum(spans(pins,{},g).values()),after_mil=stats["hpwl_mm"]/MM,metrics=metrics,candidate_failures=failures)
 
 def spans(pins,moves,g):
     lengths={}

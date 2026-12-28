@@ -1,4 +1,5 @@
 """EasyECO desktop. Qt is needed only by the client, never by the CLI."""
+import task_feedback as feedback
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,22 @@ class Selector(QComboBox):
         painter.drawLine(x,y+2,x+4,y-2)
         painter.end()
 
+
+class ProjectSelector(Selector):
+    def initStyleOption(self,option):
+        super().initStyleOption(option)
+        path=self.currentData()
+        if path:
+            revision=self.itemText(self.currentIndex()).split(" · ")
+            option.currentText=Path(path).name
+            if len(revision)>1 and revision[1].startswith("设计版本 "):
+                option.currentText+="   ·   "+revision[1]
+
+class BoardTools(QWidget):
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        layout=self.layout()
+        layout.setDirection(QHBoxLayout.Direction.LeftToRight if self.width()>=870 else QHBoxLayout.Direction.TopToBottom)
 
 class _BoardBase(QGraphicsView):
     ROLE = int(Qt.ItemDataRole.UserRole)
@@ -579,7 +596,9 @@ class ChangePreview(QDialog):
         policy=edits.get("ai_policy")
         if policy:
             details="AI · "+policy["model"]+"    "+details.replace("EasyECO 摆位","AI 分组与定位")
-            rows=[f"方案 {i+1}  {c['name']}  半周长 {c['hpwl_mm']:.2f} mm  出口偏窄 {len(c['narrow'])}" for i,c in enumerate(edits.get("metrics",[]))]
+            rows=[f"方案 {c.get('index',i)+1}  {c['name']}  半周长 {c['hpwl_mm']:.2f} mm  出口偏窄 {len(c['narrow'])}" for i,c in enumerate(edits.get("metrics",[]))]
+            failures=policy.get("candidate_failures") or edits.get("candidate_failures",[])
+            rows.extend(f"方案 {c['index']+1}  {c.get('name','')}  未通过本地候选评估：{c['reason']}" for c in failures)
             extra="\n".join([policy["plan"]["reason"],"方案复核  "+policy["review"]["note"],*(["布线复核  "+policy["audit"]["note"]] if "audit" in policy else []),*rows,extra])
         elif reference:details="离线试算  ·  "+details
         if "study_matches" in edits:
@@ -738,28 +757,21 @@ class ChangePreview(QDialog):
 
 
 DOT_FLOW_TIMEOUT_SECONDS=1800
-DOT_MAX_REVISIONS=2
+DOT_AUTOMATIC=-1
 DOT_GEOMETRY_TASKS={"place","route","global_place","global_route"}
 
 def dot_budget(key,values):
-    revisions=values.get("_dot_max_revisions",0)
-    if type(revisions) is not int or not 0<=revisions<=DOT_MAX_REVISIONS:
-        raise ValueError("Dot 自动返工次数必须为 0～2 次")
-    if revisions and (key not in DOT_GEOMETRY_TASKS or not values.get("_ai") or values.get("_ai_mode")!="dot"):
-        raise ValueError("自动返工只适用于明确授权的 Dot 只读布局/试布预览")
-    stages=3 if key in ("route","global_route") else 2
-    return revisions,stages*(revisions+1)
+    if (key not in DOT_GEOMETRY_TASKS or not values.get("_ai") or values.get("_ai_mode")!="dot"
+            or values.get("_dot_until_minutes")!=DOT_AUTOMATIC or values.get("_dot_max_revisions",0)):
+        raise ValueError("仅支持本次明确授权的 Dot 自动优化预览，请重新选择任务。")
+    return 0,None
 
 def dot_scope_text(key,values):
-    revisions,count=dot_budget(key,values)
-    sequence="plan → review → audit" if key in ("route","global_route") else "plan → review"
-    extra=(f"已选择最多 {revisions} 次自动返工（共 {revisions+1} 轮、最多 {count} 个任务）。"
-           "仅在独立复核或试布未通过、存在真实可修订问题且同一绑定范围内时继续；每轮按顺序新建唯一 job_id、重新规划和独立复核。"
-           "无进展、预算耗尽、工程/参数变化、回执异常、取消或到期即停止。未通过的最佳候选仅供待复核，不生成工程副本、不给予任何验收。"
-           if revisions else f"未授权自动返工（只允许 1 轮、最多 {count} 个任务），复核要求修订时停止并等待另行确认。")
-    return (f"只读预览最长30分钟。每轮阶段：{sequence}。\n"+extra+
-            "\n只绑定本次一个 workflow.json、源工程与参数摘要；绝不自动修改工程或发布、签名、上传。"
-            "仅在用户复制发送流程指令之后由 Dot 评估，已存在回执不覆盖；本地校验真实回执和摘要并自动继续。\n\n是否开始？")
+    dot_budget(key,values)
+    sequence="规划 → 复核 → 试布审查" if key in ("route","global_route") else "规划 → 复核"
+    return (f"Dot 自动优化预览 · 每轮{sequence}。不设总时长或轮数。仅处理本次工程和参数。"
+            "复核通过、重复失败、输入变化、取消或单个回执等待超过 30 分钟时停止。"
+            "需发送一次本流程指令。不会改原工程、发布或替代整板验收。是否开始？")
 
 def dot_feedback_text(value):
     if not value:return ""
@@ -781,15 +793,15 @@ class DotFlowDialog(QDialog):
         layout=QVBoxLayout(self)
         self.stage_label=QLabel("准备只读任务")
         self.stage_label.setObjectName("brand");layout.addWidget(self.stage_label)
-        self.progress=QProgressBar();self.progress.setRange(0,flow["count"])
+        self.progress=QProgressBar();self.receipt_count=0
+        self.progress.setRange(0,flow["count"] if flow["count"] is not None else 0)
         self.progress.setValue(0);self.progress.setFormat("已校验回执 %v / %m（不等于电气验收）")
         layout.addWidget(self.progress)
+        self.receipt_label=QLabel("已校验回执 0（不设任务总数，不等于电气验收）")
+        self.receipt_label.setVisible(flow["count"] is None);layout.addWidget(self.receipt_label)
         self.status_label=QLabel("正在读取工程、PCB Skill 和任务约束。")
         self.status_label.setWordWrap(True);layout.addWidget(self.status_label)
-        revisions=flow.get("max_revisions",0)
-        scope=(f"本次已授权最多 {revisions} 次返工／{revisions+1} 轮，任务总预算 {flow['count']}；"
-               "只在独立复核发现问题时按原范围修订。耗尽或无进展即停止。最佳未通过候选仅供待复核。"
-               if revisions else "本次只授权一轮，不自动新增修订任务。")
+        scope="自动优化至预览复核通过或出现阻塞。每次回执最多等待 30 分钟。"
         guide=QLabel(scope+" 复制整个流程指令发给已有 Dot，它可监测同一个绑定工作流。EasyECO 仅本地等待和复算，不自动发送、不改源工程。")
         guide.setWordWrap(True);layout.addWidget(guide)
         self.command=QPlainTextEdit();self.command.setReadOnly(True);self.command.setPlaceholderText("等待本地请求生成…")
@@ -806,7 +818,7 @@ class DotFlowDialog(QDialog):
         self.path_scroll=QScrollArea();self.path_scroll.setWidgetResizable(True);self.path_scroll.setWidget(self.paths)
         self.path_scroll.setMinimumHeight(60);self.path_scroll.setMaximumHeight(105)
         layout.addWidget(self.path_scroll)
-        self.deadline=QLabel("本次等待最长30分钟；取消/超时/工程变化将停止。")
+        self.deadline=QLabel("等待当前阶段回执，随时可以取消。")
         self.deadline.setWordWrap(True);layout.addWidget(self.deadline)
         bar=QGridLayout();layout.addLayout(bar)
         self.copy_all_btn=QPushButton("复制整个流程指令");self.copy_all_btn.setObjectName("primary")
@@ -830,15 +842,16 @@ class DotFlowDialog(QDialog):
 
     def set_pending(self,data):
         stage=data["stage"];position=data.get("position",1);count=data.get("count",self.flow["count"])
-        self.stage_label.setText(f"{position}/{count}  {DOT_STAGE_CN.get(stage,stage)}"+self.round_label(data))
+        ordinal=f"第 {position} 项" if count is None else f"{position}/{count}"
+        self.stage_label.setText(f"{ordinal}  {DOT_STAGE_CN.get(stage,stage)}"+self.round_label(data))
         if data.get("feedback"):self.set_feedback("上轮真实反馈",data["feedback"])
-        self.progress.setRange(0,count);self.progress.setValue(max(0,position-1))
+        self.update_receipts(max(0,position-1),count)
         self.command.setPlainText(data.get("command",""))
         self.workflow_command=data.get("workflow_command","")
         self.task_path=Path(data["request_path"])
         self.paths.setText("请求："+data["request_path"]+"\n回执："+data["response_path"]+
                            ("\n流程记录："+data.get("workflow_path","") if data.get("workflow_path") else ""))
-        self.deadline.setText("最长等待至 UTC "+str(data.get("expires_utc",""))+"；取消或到期停止。")
+        self.deadline.setText("当前回执等待至 UTC "+str(data.get("expires_utc",""))+"；取消或到期停止。")
         exists=Path(data.get("response_path","")).is_file()
         self.status_label.setText("检测到回执文件；正在等待稳定并执行本地合法性校验。" if exists else
                                   "等待当前 Dot 保存回执。回执校验通过后，本窗口自动进入下一阶段。")
@@ -846,10 +859,21 @@ class DotFlowDialog(QDialog):
         self.copy_btn.setEnabled(bool(self.command.toPlainText()))
         self.folder_btn.setEnabled(self.task_path.is_file());self.retry_btn.setEnabled(False)
 
+    def update_receipts(self,position,count):
+        if count is None:
+            self.receipt_count=max(self.receipt_count,position)
+            self.progress.setRange(0,0)
+            self.receipt_label.setText(f"已校验回执 {self.receipt_count}（不设任务总数，不等于电气验收）")
+            self.receipt_label.show()
+        else:
+            self.progress.setRange(0,count);self.progress.setValue(position)
+
     def round_label(self,data):
-        maximum=data.get("max_rounds",self.flow.get("max_revisions",0)+1)
+        maximum=data.get("max_rounds",None if self.flow.get("until_minutes") else self.flow.get("max_revisions",0)+1)
+        round_no=data.get("round",self.flow.get("round",1))
+        if maximum is None:return f"  ·  第 {round_no} 轮"
         if maximum<=1:return ""
-        return f"  ·  第 {data.get('round',self.flow.get('round',1))} / {maximum} 轮"
+        return f"  ·  第 {round_no} / {maximum} 轮"
 
     def set_feedback(self,title,value):
         text=dot_feedback_text(value)
@@ -864,7 +888,7 @@ class DotFlowDialog(QDialog):
         self.copy_btn.setEnabled(False);self.retry_btn.setEnabled(False);self.copy_all_btn.setEnabled(False)
 
     def set_accepted(self,data):
-        self.progress.setValue(data.get("position",0))
+        self.update_receipts(data.get("position",0),data.get("count",self.flow["count"]))
         self.status_label.setText(data.get("detail","已校验回执，继续本地计算。"))
         self.copy_btn.setEnabled(False);self.retry_btn.setEnabled(False)
         self.copy_all_btn.setEnabled(False)
@@ -898,6 +922,8 @@ class DotFlowDialog(QDialog):
         self.status_label.setText(("流程已停止： " if terminal else "回执未通过，自动等待已暂停： ")+str(data.get("error","未知异常")))
         self.retry_btn.setEnabled(not terminal)
         if terminal:
+            if self.flow.get("until_minutes"):
+                self.progress.setRange(0,1);self.progress.hide()
             self.copy_all_btn.setEnabled(False);self.copy_btn.setEnabled(False)
             self.cancel_btn.setText("关闭 / 重新确认")
             self.stage_label.setText("本次预览已停止"+self.round_label(data))
@@ -906,8 +932,10 @@ class DotFlowDialog(QDialog):
                 edits=candidate.get("edits")
                 summary={k:v for k,v in edits.items() if k in {
                     "board_mm","before_mil","after_mil","selected_round","rounds","rework_rounds",
-                    "metrics","narrow","failed","clearance_hits","via_count","right_angles","total","segments"
+                    "metrics","narrow","failed","clearance_hits","via_count","right_angles","total","segments","candidate_failures"
                 }} if isinstance(edits,dict) else {}
+                if isinstance(edits,dict) and isinstance(edits.get("ai_policy"),dict) and edits["ai_policy"].get("candidate_failures"):
+                    summary["candidate_failures"]=edits["ai_policy"]["candidate_failures"]
                 self.set_feedback("最佳待复核候选（未通过、不可生成副本）",
                                   summary or "本地保留实际试算几何；独立复核未满足。")
                 if candidate.get("published") is False and candidate.get("release_ready") is False and isinstance(candidate.get("after"),dict):
@@ -979,14 +1007,20 @@ class Window(QMainWindow):
         h.addWidget(mark)
         h.addWidget(label("EasyECO","brand"))
         h.addSpacing(6)
-        h.addWidget(label("工程","muted"))
-        self.project=Selector()
+
+        try:
+            self.revisions=json.loads(self.settings.value("recent_revisions","{}"))
+            if not isinstance(self.revisions,dict):self.revisions={}
+        except (ValueError,TypeError):
+            self.revisions={}
+        self.project=ProjectSelector()
+        self.project.currentIndexChanged.connect(lambda i:self.project.setToolTip(self.project.itemData(i,Qt.ItemDataRole.ToolTipRole) or ""))
         self.project.setMinimumWidth(112)
         self.project.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.project.addItem("选择最近工程")
         for f in self.settings.value("recent",[],type=list):
             if Path(f).is_file():
-                self.project.addItem(Path(f).stem,f)
+                self.add_recent(f)
         self.project.activated.connect(lambda i:self.load(self.project.itemData(i)))
         h.addWidget(self.project,1)
         self.openbtn=button("打开工程",self.choose,True)
@@ -1009,16 +1043,24 @@ class Window(QMainWindow):
         self.more_btn.setMenu(self.more_menu)
         h.addWidget(self.more_btn)
         self.ai_button=button("AI 设置",self.configure_ai)
+        self.ai_button.setToolTip("API Key / 本地模型、官方账号、Dot 交接")
         h.addWidget(self.ai_button)
         self.refresh_ai()
         self.left_toggle=button("工具",lambda:self.toggle_sidebar("left"))
         self.right_toggle=button("参数",lambda:self.toggle_sidebar("right"))
         self.focus_toggle=button("专注",self.toggle_focus_mode)
         for w,tip in [(self.left_toggle,"显示/收起工具栏 · Ctrl+1"),(self.right_toggle,"显示/收起任务参数 · Ctrl+2"),(self.focus_toggle,"只看工作区 · Ctrl+0")]:
-            w.setCheckable(True);w.setToolTip(tip);h.addWidget(w)
+            w.setCheckable(True);w.setToolTip(tip)
+        h.addWidget(self.right_toggle)
+        self.layout_menu=QMenu(self)
+        self.layout_btn=QPushButton("窗口")
+        self.layout_btn.setMenu(self.layout_menu)
+        h.addWidget(self.layout_btn)
         self.theme_button=button("深色",lambda:self.set_theme("dark" if self.theme_name=="light" else "light"))
         self.theme_button.setToolTip("切换工程工作台浅色/深色主题")
-        h.addWidget(self.theme_button)
+        for w in (self.left_toggle,self.focus_toggle,self.theme_button):
+            w.setParent(top);w.hide()
+        self.layout_menu.aboutToShow.connect(self.window_actions)
         layout.addWidget(top)
         body,row=box(True,"",7,0)
         layout.addWidget(body,1)
@@ -1026,9 +1068,9 @@ class Window(QMainWindow):
         self.splitter.setHandleWidth(7);row.addWidget(self.splitter,1)
         rail,rl=box(False,"rail",8,6)
         self.rail=rail;rail.setMinimumWidth(168);rail.setMaximumWidth(320)
-        rl.addWidget(label("工程工具","section"))
+        rl.setContentsMargins(10,14,10,10)
         self.search=QLineEdit()
-        self.search.setPlaceholderText("搜索工具      Ctrl+K")
+        self.search.setPlaceholderText("搜索工具   Ctrl+K")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_tools)
         rl.addWidget(self.search)
@@ -1056,10 +1098,31 @@ class Window(QMainWindow):
                 item.setData(0,Qt.ItemDataRole.UserRole,key)
                 item.setToolTip(0,hint)
                 self.items[key]=item
-            head.setExpanded(True)
+            head.setExpanded(False)
         self.tree.currentItemChanged.connect(self.select)
         self.search.returnPressed.connect(self.first_tool)
+        self.catalog=False
+        self.home,nav=box(False,"",0,5)
+        nav.addSpacing(12)
+        nav.addWidget(label("常用任务","section"))
+        self.pins={}
+        for key,title,icon in [("audit","一致性检查",4),("inspect","器件与焊盘",0),
+                               ("global_place","全局布局",2),("global_route","全局试布",3),
+                               ("skill_full","布局布线联合优化",1)]:
+            b=button("  "+title,lambda k=key:self.switch(k,{}))
+            b.setObjectName("nav");b.setIcon(tool_icon(icon));b.setCheckable(True)
+            b.setToolTip(TASKS[key][1]+" · "+TASKS[key][-1])
+            self.pins[key]=b;nav.addWidget(b)
+        nav.addSpacing(8)
+        nav.addStretch()
+        self.browse=button("全部工具",self.toggle_catalog)
+        self.browse.setObjectName("nav")
+        rl.addWidget(self.home,1)
+        self.no_hits=label("没有匹配的工具","muted")
+        rl.addWidget(self.no_hits)
         rl.addWidget(self.tree,1)
+        rl.addWidget(self.browse)
+        self.filter_tools("")
         rl.addWidget(button("任务记录",self.history))
         self.splitter.addWidget(rail)
         center,cl=box(False,"",0,5)
@@ -1067,7 +1130,7 @@ class Window(QMainWindow):
         self.splitter.addWidget(center)
         metrics,m=box(True,"metricStrip",5,10)
         self.metrics=[]
-        for caption,compact in [("原理图页","页"),("PCB 器件","器件"),("匹配引脚","匹配脚"),("网络","网络"),("过孔","过孔")]:
+        for caption,compact in [("原理图页","页"),("PCB 器件","器件"),("本地静态匹配引脚，不含原生复核","本地匹配"),("本地静态解析网络","本地网络"),("过孔","过孔")]:
             card,c=box(True,"",0,4)
             cap=label(compact,"metricCaption");cap.setToolTip(caption);c.addWidget(cap)
             num=label("—","num");num.setToolTip(caption);self.metrics.append(num)
@@ -1082,6 +1145,22 @@ class Window(QMainWindow):
         self.phase_bar.hide();cl.addWidget(self.phase_bar)
         pane,pl=box(False,"panel",5,4)
         cl.addWidget(pane,1)
+        self.welcome,wl=box(False,"panel",20,12)
+        cl.addWidget(self.welcome,1)
+        self.work_area=(metrics,pane)
+        for w in self.work_area:w.hide()
+        wl.addStretch()
+        emblem=label()
+        emblem.setPixmap(logo().scaled(64,64,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        for w in (emblem,label("打开硬件工程","welcomeTitle"),label("拖入本地工程，或从顶部选择最近工程","muted"),
+                  button("  选择工程文件  ",self.choose,True),label("Ctrl + O","muted")):
+            wl.addWidget(w,0,Qt.AlignmentFlag.AlignHCenter)
+        if self.project.count()>1:
+            recent=self.project.itemData(1)
+            resume=button("继续打开   "+Path(recent).name,lambda:self.load(recent))
+            resume.setToolTip(self.project.itemText(1))
+            wl.addWidget(resume,0,Qt.AlignmentFlag.AlignHCenter)
+        wl.addStretch()
         self.tabs=QTabWidget()
         pl.addWidget(self.tabs)
         canvas,cv=box(False,"",4,4)
@@ -1110,7 +1189,12 @@ class Window(QMainWindow):
         self.view_menu=QMenu(self.view_btn)
         self.view_menu.aboutToShow.connect(self.populate_view_menu)
         self.view_btn.setMenu(self.view_menu);b.addWidget(self.view_btn)
-        cv.addWidget(bar)
+        controls=BoardTools()
+        control_row=QHBoxLayout(controls)
+        control_row.setContentsMargins(0,0,0,0)
+        control_row.setSpacing(5)
+        control_row.addWidget(bar,2)
+        cv.addWidget(controls)
         self.zoom_label=label("100%","zoom");self.zoom_label.setMinimumWidth(42)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
         self.zoom_label.setToolTip("相对适合窗口比例，不是物理比例或测量")
@@ -1131,7 +1215,10 @@ class Window(QMainWindow):
         netbtn=button("填入网",self.use_net);netbtn.setToolTip("将当前网络填入任务参数")
         pb.addWidget(netbtn)
         pb.addWidget(self.zoom_label)
-        cv.addWidget(pickbar)
+        self.netbtn=netbtn
+        self.net.currentIndexChanged.connect(lambda:netbtn.setVisible(bool(self.net.currentData())))
+        netbtn.hide()
+        control_row.addWidget(pickbar,1)
         cv.addWidget(self.pick_hint)
         self.pick_field.currentIndexChanged.connect(self.pick_field_changed)
         self.board.on_pick=self.pick_on_board
@@ -1171,7 +1258,9 @@ class Window(QMainWindow):
         el.addWidget(button("选择嘉立创工程",self.choose,True),0,Qt.AlignmentFlag.AlignCenter)
         if self.project.count()>1:
             recent_path=self.project.itemData(1)
-            el.addWidget(button("最近打开    "+Path(recent_path).stem[:35],lambda:self.load(recent_path)),0,Qt.AlignmentFlag.AlignCenter)
+            recent_button=button("最近打开    "+Path(recent_path).name+" · "+Path(recent_path).parent.name,lambda:self.load(recent_path))
+            recent_button.setToolTip(feedback.recent(recent_path,self.revisions.get(recent_path,"")))
+            el.addWidget(recent_button,0,Qt.AlignmentFlag.AlignCenter)
         el.addStretch()
         self.stack.addWidget(empty)
         self.stack.setCurrentIndex(1)
@@ -1201,6 +1290,9 @@ class Window(QMainWindow):
         self.raw.setReadOnly(True)
         self.raw.setPlaceholderText("运行任务后，可在这里查看完整输出。")
         self.tabs.addTab(self.raw,"详情")
+        self.task_log=QPlainTextEdit()
+        self.task_log.setReadOnly(True)
+        self.tabs.addTab(self.task_log,"运行日志")
         # Tab navigation must preserve the actual zoom and pan of the same board.
         tools,tl=box(True,"",0,4)
         self.filter=QLineEdit()
@@ -1226,13 +1318,22 @@ class Window(QMainWindow):
         self.folder.setEnabled(False)
         tl.addWidget(self.folder)
         pl.addWidget(tools)
+        self.action_strip=tools
+        self.command_toggle=button("快捷指令",self.toggle_command)
+        self.command_toggle.setCheckable(True)
+        self.tabs.setCornerWidget(self.command_toggle)
+        self.change_tab(0)
         panel,pr=box(False,"panel",11,7)
         self.panel=panel;panel.setMinimumWidth(250);panel.setMaximumWidth(420)
         self.splitter.addWidget(panel)
         self.splitter.setStretchFactor(0,0);self.splitter.setStretchFactor(1,1);self.splitter.setStretchFactor(2,0)
         self.splitter.setCollapsible(0,True);self.splitter.setCollapsible(1,False);self.splitter.setCollapsible(2,True)
         self.splitter.splitterMoved.connect(self.sidebar_moved)
-        pr.addWidget(label("任务参数","section"))
+        head,hh=box(True,"",0,4)
+        hh.addWidget(label("任务参数","section"));hh.addStretch()
+        close=button("收起",lambda:self.toggle_sidebar("right"))
+        hh.addWidget(close);pr.addWidget(head)
+        self.panel.hide()
         self.badge=label("","badge")
         pr.addWidget(self.badge,0,Qt.AlignmentFlag.AlignLeft)
         self.title=label("","heading");self.title.setWordWrap(True)
@@ -1255,15 +1356,19 @@ class Window(QMainWindow):
         fl.addWidget(self.status,1)
         self.timer_label=label("","muted")
         fl.addWidget(self.timer_label)
+        self.cancel_task_btn=button("取消任务",self.cancel_task)
+        self.cancel_task_btn.setStyleSheet("background:#b42318;color:white;font-weight:bold;padding:5px 14px;")
+        self.cancel_task_btn.hide()
+        fl.addWidget(self.cancel_task_btn)
         fl.addWidget(label("预览优先    /    原工程保护","badge"))
         layout.addWidget(footer)
         self.timer=QTimer(self)
-        self.timer.timeout.connect(lambda:self.timer_label.setText(f"运行中   {int(time.monotonic()-self.started)} s"))
+        self.timer.timeout.connect(self.tick)
         self.tree.setCurrentItem(self.items["audit"])
-        for i in range(1,self.tree.topLevelItemCount()):
-            self.tree.topLevelItem(i).setExpanded(False)
+        self.items["audit"].parent().setExpanded(False)
         self.tree.setExpandsOnDoubleClick(False)
         self.tree.itemClicked.connect(self.toggle_group)
+        self.tree.itemExpanded.connect(self.collapse_others)
         self.tree.itemClicked.connect(lambda item,_:self.open_task_panel() if item.data(0,Qt.ItemDataRole.UserRole) else None)
         self.set_theme(self.theme_name,save=False)
         self._workspace_ready=True
@@ -1280,7 +1385,11 @@ class Window(QMainWindow):
         if sizes[2]>0:self._sidebar_widths[1]=sizes[2];self.settings.setValue("workbench_right",sizes[2])
         self.sync_sidebars()
 
+    def sync_pins(self):
+        for k,b in self.pins.items():b.setChecked(k==self.key and not self.panel.isHidden())
+
     def sync_sidebars(self):
+        self.sync_pins()
         sizes=self.splitter.sizes()
         self.left_toggle.setChecked(not self.rail.isHidden() and sizes[0]>0)
         self.right_toggle.setChecked(not self.panel.isHidden() and sizes[2]>0)
@@ -1288,6 +1397,11 @@ class Window(QMainWindow):
 
     def set_sidebar(self,side,visible):
         widget,i=(self.rail,0) if side=="left" else (self.panel,2)
+        if visible and self.width()<1000:
+            other="right" if side=="left" else "left"
+            self.set_sidebar(other,False)
+            if other=="right":self._auto_right=False
+            else:self._auto_left=True
         sizes=self.splitter.sizes()
         if not visible and sizes[i]>0:
             self._sidebar_widths[0 if i==0 else 1]=sizes[i]
@@ -1351,7 +1465,24 @@ class Window(QMainWindow):
     def set_theme(self,name,save=True):
         if name not in PALETTES:name="light"
         self.theme_name=name
-        self.setStyleSheet(stylesheet(name))
+        from string import Template
+        self.setStyleSheet(stylesheet(name)+Template("""
+        QWidget#rail {background:$base;border:none;}
+        QWidget#panel, QWidget#metricStrip {border:none;border-radius:9px;}
+        QWidget#top QPushButton:!checked:!hover:!disabled {background:transparent;border-color:transparent;color:$fg;}
+        QWidget#top QPushButton#primary:!checked:!hover:!disabled {background:$accent;color:$onaccent;}
+        QPushButton#nav {text-align:left;padding:10px 9px;background:transparent;border:none;border-radius:7px;font-weight:500;}
+        QPushButton#nav:hover {background:$header;}
+        QPushButton#nav:checked {background:$active;color:$activefg;font-weight:700;}
+        QPushButton#nav:focus {border:1px solid $accent;}
+        QTreeWidget {background:$base;}
+        QTreeWidget::item {padding:7px 2px;}
+        QLabel#welcomeTitle {font-size:23px;font-weight:bold;}
+        QTabWidget::pane {border:none;}
+        QMenu {background:$surface;color:$fg;border:1px solid $line;padding:5px;}
+        QMenu::item {padding:7px 22px;}
+        QMenu::item:selected {background:$active;color:$activefg;}
+        """).substitute(PALETTES[name]))
         self.theme_button.setText("浅色" if name=="dark" else "深色")
         for i in range(self.tree.topLevelItemCount()):
             self.tree.topLevelItem(i).setForeground(0,QColor(PALETTES[name]["muted"]))
@@ -1392,6 +1523,7 @@ class Window(QMainWindow):
 
     def set_stage_status(self,key=None,state=None,results=None):
         if results is not None:
+            self.baseline_notice=feedback.baseline(results)
             self._phase_results={s.get("stage"):s.get("status","pending") for s in results}
             self._phase_active=None
         elif key:
@@ -1403,7 +1535,18 @@ class Window(QMainWindow):
             if value not in STAGE_TEXT:value="pending"
             l=self.phase_labels[stage];l.setText(title+" · "+STAGE_TEXT[value])
             l.setToolTip(title+"："+STAGE_TEXT[value]+"；阶段状态不等于制造通过")
+            if stage=="preflight" and value=="passed" and getattr(self,"baseline_notice",""):
+                l.setToolTip(self.baseline_notice)
+                if not self.baseline_notice.startswith("基线无报项"):
+                    value="needs_review"
+                    l.setText("预检通过 · "+self.baseline_notice.split("，")[0])
             l.setProperty("phaseState",value);l.style().unpolish(l);l.style().polish(l)
+
+    def collapse_others(self,item):
+        if self.search.text().strip() or not self.catalog or hasattr(self,"_expanded_before_search"):return
+        for i in range(self.tree.topLevelItemCount()):
+            group=self.tree.topLevelItem(i)
+            if group is not item:group.setExpanded(False)
 
     def toggle_group(self,item,column):
         if item.parent() is None:
@@ -1427,16 +1570,41 @@ class Window(QMainWindow):
             self.ai_provider=c.get("provider","")
         except Exception:
             self.ai_enabled=False;self.ai_mode="api";self.ai_provider=""
-        self.ai_button.setText(("Dot 交接" if self.ai_mode=="dot" else "账号 AI" if self.ai_mode=="account" else "AI 已启用") if self.ai_enabled else "AI 设置")
+        self.ai_button.setText("AI 设置")
+
+    def window_actions(self):
+        self.layout_menu.clear()
+        for title,w in (("工具栏    Ctrl+1",self.left_toggle),("专注模式    Ctrl+0",self.focus_toggle),(self.theme_button.text()+"主题",self.theme_button)):
+            a=self.layout_menu.addAction(title)
+            if w.isCheckable():a.setCheckable(True);a.setChecked(w.isChecked())
+            a.triggered.connect(w.click)
+
+    def toggle_catalog(self):
+        self.catalog=not (self.catalog or self.search.text().strip())
+        self.search.clear()
+        self.filter_tools("")
+
+    def show_work_area(self):
+        self.welcome.hide()
+        for w in self.work_area:w.show()
 
     def filter_tools(self,query):
+        query=query.strip().lower()
+        groups=[self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        if query and not hasattr(self,"_expanded_before_search"):
+            self._expanded_before_search=[g.isExpanded() for g in groups]
         for key,item in self.items.items():
-            item.setHidden(query.lower() not in (item.text(0)+key+item.parent().text(0)).lower())
-        for i in range(self.tree.topLevelItemCount()):
-            g=self.tree.topLevelItem(i)
+            item.setHidden(query not in (item.text(0)+key+item.parent().text(0)+("完整 PCB Skill 流程" if key=="skill_full" else "")).lower())
+        for i,g in enumerate(groups):
             g.setHidden(all(g.child(j).isHidden() for j in range(g.childCount())))
-            if query:
-                g.setExpanded(True)
+            if query:g.setExpanded(not g.isHidden())
+            elif hasattr(self,"_expanded_before_search"):g.setExpanded(self._expanded_before_search[i])
+        if not query and hasattr(self,"_expanded_before_search"):del self._expanded_before_search
+        browsing=bool(query or self.catalog)
+        self.home.setVisible(not browsing)
+        self.tree.setVisible(browsing)
+        self.no_hits.setVisible(all(g.isHidden() for g in groups))
+        self.browse.setText("‹   返回常用" if browsing else f"全部工具    {len(self.items)}   ›")
 
     def first_tool(self):
         for i in self.items.values():
@@ -1452,8 +1620,7 @@ class Window(QMainWindow):
             result["_ai_mode"]=getattr(self,"ai_mode","api")
             result["_ai_provider"]=getattr(self,"ai_provider","")
         if self.key in DOT_GEOMETRY_TASKS and result.get("_ai") and result.get("_ai_mode")=="dot":
-            toggle=getattr(self,"dot_rework_toggle",None)
-            result["_dot_max_revisions"]=int(self.dot_rework_limit.currentData()) if toggle and toggle.isChecked() else 0
+            result.update(_dot_until_minutes=DOT_AUTOMATIC,_dot_max_revisions=0)
         return result
 
     def select(self,item,*_):
@@ -1469,6 +1636,7 @@ class Window(QMainWindow):
                 for target in ("global_place","global_route"):
                     self.saved.setdefault(target,{}).update(dims)
         self.key=key
+        self.sync_pins()
         self.open_task_panel()
         self.phase_bar.setVisible(key=="skill_full")
         if key=="skill_full":
@@ -1484,8 +1652,8 @@ class Window(QMainWindow):
         self.note.setText("输出到独立目录。原生检查可能需要数分钟，结果仍需人工复核。" if write else "结果保存在任务目录。带 * 的项目为必填项。")
         if key=="skill_full":
             self.badge.setText("完整流程 · 独立候选")
-            self.go.setText("运行完整 Skill")
-            self.note.setText("每阶段保存实际工程和证据，无法执行或复核即停止。默认 AI/明确路径直布，API 需另行授权；手工路径须绑定实际布线阶段 PCB 哈希。传统需主动选择。不自动发布。原工程始终保留。")
+            self.go.setText("开始联合优化")
+            self.note.setText("本地模式从实际功率回路与样板证据联合布局试布，按几何反馈迭代；重复或无实质进展、真实工程/证据阻塞时停止。每轮保留原工程，诊断铜区不等于载流或制造验收。")
         if key in ("guided","via_trial"):
             self.badge.setText("独立候选 · 未发布")
             self.go.setText("生成路径候选" if key=="guided" else "运行过孔实证")
@@ -1498,7 +1666,6 @@ class Window(QMainWindow):
             self.go.setText(("开始 Dot 协作预览" if backend=="dot" else "AI 规划并预览") if self.ai_enabled else "预览变更")
             self.note.setText(("生成本地 Dot 流程，首次确认后持续等待并自动读取合法回执，不需反复点击。指令仍由你主动发送，不自动上传。" if backend=="dot" else "将向已配置的服务发送 PCB 摘要及内置技能。预览不会生成工程副本。") if self.ai_enabled else "离线几何试算。点击顶部 AI 设置启用技能规划与复核。")
         form,l=box(False,"panel",1,7)
-        self.dot_rework_toggle=None;self.dot_rework_limit=None
         self.inputs={}
         for field in fields:
             k=field.rstrip("!")
@@ -1534,20 +1701,17 @@ class Window(QMainWindow):
                     l.addWidget(w)
                 l.addSpacing(3)
             self.inputs[k]=w
+            if key=="replay" and k=="decisions":
+                example=ROOT/"examples"/"agent"/"reference.json"
+                w.setPlaceholderText("选择决策 JSON 或填入公开示例")
+                sample=button("填入公开决策示例",lambda:w.setText(str(example)))
+                sample.setToolTip(str(example))
+                sample.setEnabled(example.is_file())
+                l.addWidget(sample)
+                self.note.setText("示例位于 examples/agent/reference.json。仅回放已保存的决策。")
         if key in DOT_GEOMETRY_TASKS and self.ai_enabled and getattr(self,"ai_mode","")=="dot":
-            toggle=self.dot_rework_toggle=QCheckBox("本次允许有限自动返工（不通过时重新规划与复核）")
-            toggle.setChecked(False);l.addWidget(toggle)
-            limit=self.dot_rework_limit=Selector()
-            for n in (1,2):limit.addItem(f"最多 {n} 次修订（共 {n+1} 轮）",n)
-            limit.setCurrentIndex(1);limit.setEnabled(False);l.addWidget(limit)
-            scope_label=label("默认仅一轮；勾选后仍须确认本次授权总轮数与任务预算。","muted")
-            scope_label.setWordWrap(True);l.addWidget(scope_label)
-            def update_budget(*_):
-                limit.setEnabled(toggle.isChecked())
-                n=int(limit.currentData()) if toggle.isChecked() else 0
-                stages=3 if key in ("route","global_route") else 2
-                scope_label.setText(f"本次最多 {n} 次返工，共 {n+1} 轮／{stages*(n+1)} 个任务。总时限 30 分钟；源与范围绑定不变；不自动生成副本。")
-            toggle.toggled.connect(update_budget);limit.currentIndexChanged.connect(update_budget);update_budget()
+            hint=label("自动优化 · 复核未通过时按反馈重算。重复失败、回执中断或工程变化时停止。整板联合试布与验收请用「布局布线联合优化」。","muted")
+            hint.setWordWrap(True);l.addWidget(hint)
         if not fields:
             text=label("此任务无需额外参数。","muted")
             l.addWidget(text)
@@ -1569,14 +1733,24 @@ class Window(QMainWindow):
         if key in ("route","routes") and self.data.get("routing_readiness") and not self.load_blocked and not self.data.get("blank_pcb") and not self.data.get("pcb_only"):
             e=self.data["routing_readiness"]
             msg=(f"当前原生图元：直线 {e['lines']} / 圆弧 {e['arcs']} / 铺铜定义 {e['pours']}；仍有过孔 {e['vias']} / 实铜填充 {e['copper_fills']} / 泪滴 {e['teardrops']} / 孤立铺铜缓存 {e['orphan_poured']}（不当实铜）。\n"
-                 f"旋转或底层器件 {e['rotated_or_bottom_parts']}，复杂板框：{'是' if e['complex_outline'] else '否'}。自动布线使用 Freerouting 双层，要求无已有线路和铺铜。无板框时预览新增矩形框；不会自动清除原板。")
+                 f"旋转或底层器件 {e['rotated_or_bottom_parts']}，复杂板框：{'是' if e['complex_outline'] else '否'}。请核对本次规划方式及已有走线和铺铜。无板框时预览新增矩形框；不会自动清除原板。")
             audit=self.data.get("audit",{})
             if audit.get("passed") is not True:
                 summary=audit.get("summary",{})
                 if "issues" in summary:
                     msg+=f"\n电气一致性尚未通过：{summary.get('matched_pins','?')} 脚匹配，{summary['issues']} 项需核验。"
                 else:msg+="\n原理图一致性审计仍有警告，不能判通过。"
-            self.note.setText(msg);self.note.setToolTip(msg)
+            if key=="route":
+                self.note.setText(msg);self.note.setToolTip(msg)
+        if key=="routes" and self.data.get("parts") and not (self.data.get("blank_pcb") or self.data.get("pcb_only")):
+            issues=self.screen_issues()
+            if issues:
+                self.go.setEnabled(False)
+                self.note.setText("当前板况不支持筛查\n"+"\n".join(issues[:3]))
+                self.note.setToolTip("\n".join(issues))
+                l.insertWidget(0,button("查看全部不支持对象",self.show_restrictions))
+            else:
+                self.note.setText("独立筛查双焊盘网络，仅支持未旋转顶层器件及未布线板。")
         form.setAutoFillBackground(False)
         for k,w in self.inputs.items():
             if k in self.PICK_FIELDS:
@@ -1597,9 +1771,10 @@ class Window(QMainWindow):
 
     def switch(self,key,values):
         self.search.clear()
-        self.items[key].parent().setExpanded(True)
+        if self.catalog:self.items[key].parent().setExpanded(True)
         self.tree.setCurrentItem(self.items[key])
         self.open_task_panel()
+        self.sync_pins()
         for k,v in values.items():
             if k in self.inputs:
                 if k in FLAGS:
@@ -1621,6 +1796,17 @@ class Window(QMainWindow):
         f,_=QFileDialog.getOpenFileName(self,"选择文件",str(self.output or (self.source_input.parent if self.source_input else Path.home())),spec)
         if f:
             self.inputs[k].setText(f)
+            if k=="rules" and self.key=="skill_full":
+                try:
+                    if Path(f).stat().st_size>2*1024*1024:raise ValueError("约束文件过大")
+                    config=json.loads(Path(f).read_text("utf-8-sig"))
+                    if not isinstance(config,dict):raise ValueError("约束文件应为 JSON 对象")
+                    for field,name in (("width","width_mil"),("clearance","clearance_mil"),("critical","critical_nets"),("ground","ground_nets")):
+                        v=config.get(name)
+                        if isinstance(v,list) and all(isinstance(x,str) for x in v):self.inputs[field].setText(" ".join(v))
+                        elif type(v) in (float,int):self.inputs[field].setText(str(v))
+                    self.say("已读取文件中的设计参数。请核对线宽、间距、网络和铺铜约束。")
+                except (OSError,ValueError) as exc:self.say(str(exc))
 
     def set_output(self):
         path=QFileDialog.getExistingDirectory(self,"选择当前工程的输出位置",str(self.output or (self.source_input.parent if self.source_input else Path.home())))
@@ -1656,12 +1842,54 @@ class Window(QMainWindow):
         else:
             event.ignore()
 
+    def add_recent(self,path):
+        name=feedback.recent(path,self.revisions.get(path,"")) if path else "选择最近工程"
+        self.project.addItem(name,path)
+        self.project.setItemData(self.project.count()-1,name,Qt.ItemDataRole.ToolTipRole)
+
+    def screen_issues(self):
+        return feedback.restrictions(self.data.get("parts",{}), self.data.get("screen_geometry",[]))
+
+    def show_restrictions(self):
+        self.raw.setPlainText("当前板况不支持布线筛查，未启动任务。\n"+"\n".join(self.screen_issues()))
+        self.tabs.setCurrentIndex(5)
+        self.say("不支持布线筛查 · 详情中列出全部对象")
+
+    def tick(self):
+        self.timer_label.setText(f"{self.activity} · {int(time.monotonic()-self.started)} s")
+
+    def log_event(self,message):
+        line=datetime.now().strftime("%H:%M:%S")+"  "+message
+        self.task_log.appendPlainText(line)
+        if getattr(self,"log_dir",None):
+            try:
+                with (self.log_dir/"progress.log").open("a",encoding="utf8") as log:
+                    print(line,file=log)
+            except OSError:
+                self.log_dir=None
+                self.task_log.appendPlainText("日志文件写入失败，本次仅在界面显示。")
+
+    def cancel_task(self):
+        proc=self.proc
+        if not proc or self.cancelling:return
+        self.cancelling=True
+        self.activity="正在取消"
+        self.tick()
+        self.cancel_task_btn.setEnabled(False)
+        self.log_event("用户请求取消")
+        if getattr(self,"dot_flow",None):
+            self.cancel_dot_flow()
+            return
+        if not self.worker_job.stop():
+            self.log_event("结束当前任务进程，外部工具状态需另行核实")
+            proc.kill()
+
     def say(self,message):
         self.status.setText(message.replace("\n"," ")[:90])
         self.status.setToolTip(message)
         if getattr(self,"task",None)=="skill_full" and message.startswith("完整 Skill · "):
             import re
-            match=re.search(r"完整 Skill · ([0-5])/5",message)
+            match=re.search(r"完整 Skill · ([1-6])/6",message)
             if match:
                 self.phase_bar.show()
                 # Progress label alone is not proof a prior stage passed. Read the
@@ -1673,9 +1901,10 @@ class Window(QMainWindow):
                         if ledger.get("protocol")=="easyeco-skill-flow-v1" and Path(ledger.get("source","")).resolve()==self.index.resolve():
                             self.set_stage_status(results=ledger.get("stages",[]))
                 except (OSError,ValueError,TypeError,AttributeError):pass
-                self.set_stage_status(STAGES[int(match.group(1))][0],"running")
+                self.set_stage_status(STAGES[int(match.group(1))-1][0],"running")
 
     def load_failed(self,error,text=None):
+        self.show_work_area()
         # A failed new selection must never leave the previously loaded design
         # available for execution under the user's new-project expectation.
         self.load_blocked=True
@@ -1691,7 +1920,7 @@ class Window(QMainWindow):
         for l in self.metrics:l.setText("—")
         self.project.setCurrentIndex(0);self.project.setToolTip("未打开工程")
         self.outbtn.setToolTip("加载失败，请重新打开源工程")
-        self.stack.setCurrentIndex(0);self.raw.setPlainText(text or str(error));self.tabs.setCurrentIndex(5)
+        self.stack.setCurrentIndex(0);self.raw.setPlainText(feedback.diagnostic(error,text));self.tabs.setCurrentIndex(5)
         self.go.setEnabled(False);self.note.setText("旧工程已清空，请重新打开。")
         self.say("工程读取失败："+str(error))
 
@@ -1738,6 +1967,7 @@ class Window(QMainWindow):
             t.clearContents()
         self.stack.setCurrentIndex(1)
         self.tabs.setCurrentIndex(0)
+        self.update_strip()
         self.raw.clear()
         self.board.scene().clear()
         self.rows=[]
@@ -1752,6 +1982,7 @@ class Window(QMainWindow):
         self.launch(load_args,"读取工程 / 需要时原生导入",self.loaded)
 
     def loaded(self,code,data,text):
+        self.show_work_area()
         if code:
             self.load_failed(data.get("error","未知错误"),text)
             return
@@ -1774,9 +2005,12 @@ class Window(QMainWindow):
         path=str(self.source_input)
         recent=[path]+[self.project.itemData(i) for i in range(1,self.project.count()) if self.project.itemData(i)!=path]
         self.settings.setValue("recent",recent[:10])
+        self.revisions[path]=data.get("design_revision","")
+        self.revisions={k:self.revisions.get(k,"") for k in recent[:10]}
+        self.settings.setValue("recent_revisions",json.dumps(self.revisions))
         self.project.clear()
         for p in [""]+recent[:10]:
-            self.project.addItem(Path(p).stem if p else "选择最近工程",p)
+            self.add_recent(p)
         self.project.setCurrentIndex(1)
         audit=data["audit"]
         nets=audit.get("networks",{})
@@ -1815,9 +2049,15 @@ class Window(QMainWindow):
             [r,o.get("Value"),o.get("Supplier Part"),o.get("Manufacturer Part"),o.get("Name")] for r,o in items.items()])
         fill(self.networks,["网络","引脚数","端点"],[
             [n,len(p),"   ".join(f"{v['ref']}.{v['pin']}" for v in p)] for n,p in nets.items()])
+        self.tracks.clearSpans()
+        self.tracks.setRowCount(0)
         fill(self.tracks,["网络","线段 ID","层","线宽 / mil","起点","终点"],[
             [n,i,z,w,f"{x}, {y}",f"{u}, {v}"] for x,y,u,v,w,z,n,i in data["paths"]])
-        self.raw.setPlainText(json.dumps(audit,ensure_ascii=False,indent=2))
+        if not data["paths"]:
+            self.tracks.setRowCount(1)
+            self.tracks.setSpan(0,0,1,self.tracks.columnCount())
+            self.tracks.setItem(0,0,QTableWidgetItem("当前 PCB 没有直线走线可列出。仅有圆弧、过孔或铺铜时，请在 PCB 预览查看。"))
+        self.raw.setPlainText(feedback.audit_details(audit))
         source="原生转换副本" if data.get("source_input") and data.get("source_input")!=str(self.index) else "工程"
         self.tabs.setTabText(self.tabs.indexOf(self.material),"PCB器件（非BOM）" if data.get("pcb_only") else "物料")
         if data.get("blank_pcb"):
@@ -1837,7 +2077,7 @@ class Window(QMainWindow):
             self.raw.setPlainText(detail)
             self.say(source+"已载入，审计/物料证据不完整；不能判通过，详情见右侧")
         else:
-            self.say(source+"已载入    ·    引脚匹配问题 "+str(audit.get("summary",{}).get("issues","未完成"))+"    ·    单击预览或双击表格行可带入参数")
+            self.say(source+"已载入    ·    本地解析待核项 "+str(audit.get("summary",{}).get("issues","未完成"))+"    ·    单击预览或双击表格行可带入参数")
         if self._pending_problem:
             expected,meta,proof=self._pending_problem;self._pending_problem=None
             from transaction import binding
@@ -1920,7 +2160,7 @@ class Window(QMainWindow):
     def view_area(self,obj):
         self.area_selected=(obj["category"],obj["id"])
         self.board.highlight_area(self.area_selected)
-        self.pick_hint.setText(meta_text(obj).replace("\n"," · "))
+        self.pick_hint.show();self.pick_hint.setText(meta_text(obj).replace("\n"," · "))
         self.raw.setPlainText(json.dumps(obj,ensure_ascii=False,indent=2))
         self.say("区域只读详情 · "+obj["source_type"]+" · "+str(obj["id"]))
 
@@ -1947,11 +2187,15 @@ class Window(QMainWindow):
 
     def pick_field_changed(self,*_):
         field=self.pick_field.currentData() or ""
+        self.pick_add.setVisible(field in self.MULTI_FIELDS)
+        self.pick_clear.setVisible(bool(field))
         self.pick_add.setEnabled(field in self.MULTI_FIELDS)
         self.pick_add.setChecked(field in self.MULTI_FIELDS)
         self.pick_clear.setEnabled(bool(field))
         self.board.area_mode=field=="area"
         self.area_selected=None
+        self.pick_hint.setVisible(bool(field))
+        self.pick_field.setToolTip("点击 PCB 对象查看属性，或切换点选参数")
         self.pick_hint.setText("点击区域查看原生属性；定义只选边界，缓存并非制造铜层，不填写修改参数。" if field=="area" else
                               "点击 PCB 对象查看真实属性" if not field else
                               "点击图中对象，自动填入当前参数；重叠候选会要求确认。")
@@ -1962,13 +2206,13 @@ class Window(QMainWindow):
         if field=="area" and not self.proc:
             self.area_selected=None
             self.board.highlight_area(None)
-            self.pick_hint.setText("已清空区域选择")
+            self.pick_hint.show();self.pick_hint.setText("已清空区域选择")
             return
         if field in self.inputs and not self.proc:
             self.inputs[field].clear()
             if field=="ref" and self.key=="request":
                 self.inputs["pair"].clear()
-            self.pick_hint.setText("已清空 "+LABELS[field])
+            self.pick_hint.show();self.pick_hint.setText("已清空 "+LABELS[field])
             self.highlight_picks()
 
     def pick_values(self,field):
@@ -2042,9 +2286,9 @@ class Window(QMainWindow):
                 options.setdefault(target,o)
         if not options:
             if field=="area":
-                self.pick_hint.setText("此处没有可用区域。请检查层、网络、区域开关和未绘制提示；定义需点击边界。")
+                self.pick_hint.show();self.pick_hint.setText("此处没有可用区域。请检查层、网络、区域开关和未绘制提示；定义需点击边界。")
                 return
-            self.pick_hint.setText("没有适用的可选对象。请切换点选参数、层或网络；未知网络不是 NC。" if field=="nc" else
+            self.pick_hint.show();self.pick_hint.setText("没有适用的可选对象。请切换点选参数、层或网络；未知网络不是 NC。" if field=="nc" else
                                    "没有适用的可选对象。请切换点选参数、层或网络；未绘制的几何请用列表。")
             return
         choices=list(options.values())
@@ -2060,16 +2304,16 @@ class Window(QMainWindow):
             self.view_area(obj)
             return
         if not field:
-            self.pick_hint.setText(self.describe_pick(obj))
+            self.pick_hint.show();self.pick_hint.setText(self.describe_pick(obj))
             self.board.highlight(lambda o:o==obj)
             return
         try:
             self.apply_pick(field,obj)
         except ValueError as exc:
-            self.pick_hint.setText(str(exc))
+            self.pick_hint.show();self.pick_hint.setText(str(exc))
             self.say(str(exc))
             return
-        self.pick_hint.setText("已带入 "+LABELS[field]+" · "+self.describe_pick(obj))
+        self.pick_hint.show();self.pick_hint.setText("已带入 "+LABELS[field]+" · "+self.describe_pick(obj))
         self.highlight_picks()
 
     def apply_pick(self,field,o):
@@ -2185,17 +2429,28 @@ class Window(QMainWindow):
         self.use_net()
 
     def trace_selected(self,r,c):
+        if not self.data.get("paths"):return
         n=self.tracks.item(r,0).text()
         self.switch(self.key if "ids" in self.inputs else "reroute",dict(net=n,nets=n,ids=self.tracks.item(r,1).text()))
         self.net.setCurrentIndex(self.net.findData(n))
         self.tabs.setCurrentIndex(0)
 
+    def toggle_command(self):
+        self.update_strip()
+        if self.command_toggle.isChecked():self.command.setFocus()
+
+    def update_strip(self):
+        can_type=self.tabs.currentIndex() in (0,5)
+        self.command_toggle.setVisible(can_type)
+        typing=can_type and self.command_toggle.isChecked()
+        self.quickbtn.setVisible(typing)
+        self.command.setVisible(typing)
+        self.action_strip.setVisible(typing or not can_type or self.folder.isEnabled() or self.report.isEnabled() or not self.nextbtn.isHidden())
+
     def change_tab(self,i):
         self.filter.clear()
         self.filter.setVisible(i in (1,2,3,4))
-        if hasattr(self,"command"):
-            self.command.setVisible(i in (0,5))
-            self.quickbtn.setVisible(i in (0,5))
+        if hasattr(self,"action_strip"):self.update_strip()
         if i in (1,2,3,4):
             self.filter_table("")
 
@@ -2207,7 +2462,7 @@ class Window(QMainWindow):
 
     def comparison_loaded(self,field,code,data,text):
         if code or not data.get("project_index"):
-            self.raw.setPlainText(text)
+            self.raw.setPlainText(feedback.diagnostic(data.get("error",text),text))
             self.tabs.setCurrentIndex(5)
             self.say("对比工程导入失败；源工程不变，查看详情")
             return
@@ -2219,8 +2474,9 @@ class Window(QMainWindow):
         config=dict(config,dot_source=str(self.source_input or self.index))
         source_identity=project_binding(config,self.index)
         revisions,count=dot_budget(key,values)
+        minutes=values.get("_dot_until_minutes",0)
         flow=dict(key=key,values=dict(values),run=run,index=self.index,source=self.source_input,
-                  state="running",stage=None,count=count,max_revisions=revisions,session_id=None,
+                  state="running",stage=None,count=count,max_revisions=revisions,until_minutes=minutes,session_id=None,
                   config=config,identity=source_identity,dialog=None)
         dialog=DotFlowDialog(self,flow)
         flow["dialog"]=dialog
@@ -2230,13 +2486,13 @@ class Window(QMainWindow):
         from dot_bridge import _json_bytes
         expected_binding=hashlib.sha256(_json_bytes(source_identity)).hexdigest()
         args.extend(["--dot-source",str(self.source_input or self.index),"--dot-wait",
-                     "--dot-binding-sha",expected_binding,"--dot-wait-seconds",str(DOT_FLOW_TIMEOUT_SECONDS),"--geometry-preview"])
-        if revisions:args.extend(["--dot-max-revisions",str(revisions)])
+                     "--dot-binding-sha",expected_binding,"--dot-wait-seconds",str(minutes*60 if minutes>0 else DOT_FLOW_TIMEOUT_SECONDS),"--geometry-preview"])
+        args.extend(["--dot-until-minutes",str(DOT_AUTOMATIC)])
         self.launch(args,"Dot 只读预览",lambda c,d,t:self.dot_flow_result(flow,c,d,t))
 
     def show_dot_pending(self,data):
         flow=self.dot_flow
-        if not flow or flow["state"]=="cancelled":return
+        if not flow or flow["state"] in ("cancelled","stopping","stopped"):return
         session=data.get("session_id")
         if not session or (flow["session_id"] and session!=flow["session_id"]):
             self.cancel_dot_flow()
@@ -2248,7 +2504,7 @@ class Window(QMainWindow):
 
     def dot_event(self,kind,data):
         flow=self.dot_flow
-        if not flow or flow["state"]=="cancelled":return
+        if not flow or flow["state"] in ("cancelled","stopping","stopped"):return
         if kind=="PENDING":
             self.show_dot_pending(data);return
         if data.get("session_id")!=flow.get("session_id"):return
@@ -2261,7 +2517,7 @@ class Window(QMainWindow):
             flow["dialog"].set_rework(data)
             self.say("独立复核要求修订 · 仅在本次授权范围内返工")
         elif kind=="ERROR":
-            terminal=bool(flow.get("max_revisions"))
+            terminal=bool(flow.get("max_revisions") or flow.get("until_minutes"))
             flow["state"]="stopping" if terminal else "error"
             flow["dialog"].set_error(data,terminal=terminal)
             self.say("Dot 回执异常，有界流程停止" if terminal else "Dot 回执异常，等待手动重试或取消")
@@ -2282,12 +2538,20 @@ class Window(QMainWindow):
         flow=self.dot_flow
         if not flow:return
         if self.proc:
+            self.cancelling=True
+            self.activity="正在取消"
+            self.cancel_task_btn.setEnabled(False)
             flow["state"]="cancelled"
+            active=self.proc
+            def stop_cancelled_worker():
+                if self.proc is active and self.cancelling:
+                    if not self.worker_job.stop():active.kill()
+            QTimer.singleShot(5000,stop_cancelled_worker)
             self.proc.write(b"cancel\n")
             self.proc.closeWriteChannel()
             # The active process may be finishing local geometry. Wait for its
             # graceful exit, and never present/approve a cancelled result.
-            self.say("已取消 Dot 预览；正在结束本地只读进程")
+            self.say("已请求取消 Dot 预览，正在结束本地只读进程")
             if flow.get("dialog"):
                 flow["dialog"].done_by_owner();flow["dialog"]=None
         else:
@@ -2300,9 +2564,10 @@ class Window(QMainWindow):
             self._close_dot_dialog(flow)
             self.say("已取消 Dot 预览；没有生成工程副本")
             return
-        if code or not data.get("after"):
+        accepted=not flow.get("until_minutes") or (isinstance(data.get("edits"),dict) and data["edits"].get("rework_status")=="accepted")
+        if code or not data.get("after") or not accepted or flow["state"] in ("stopping","stopped"):
             flow["state"]="stopped"
-            failed=dict(data,error=str(data.get("error",text))[:1200])
+            failed=dict(data,error=str(data.get("error",text or "未确认通过的预览；需要重新授权。")))
             flow["dialog"].set_error(failed,terminal=True)
             self.say("Dot 预览已停止；需要重新确认，不会生成副本")
             return
@@ -2333,7 +2598,15 @@ class Window(QMainWindow):
                      "layout and direct routing require an unrouted board":"已有走线或铜层几何，不能直接自动布局或布线。",
                      "only unrotated top placement supported":"当前算法要求全板器件均在顶层且无旋转。",
                      "no bounding-box wirelength improvement":"试排后没有更短的方案，建议保留原位置。"}.get(message,message)
-            QMessageBox.warning(self,"无法预览",message[:1200])
+            reason,action=feedback.explain(message)
+            self.raw.setPlainText(reason+"\n"+action+"\n\n"+text)
+            self.tabs.setCurrentIndex(5)
+            box=QMessageBox(self)
+            box.setWindowTitle("无法预览")
+            box.setText(reason)
+            box.setInformativeText(action)
+            box.setDetailedText(text)
+            box.exec()
             return
         self.say("预览已就绪，尚未生成副本")
         try:
@@ -2386,6 +2659,9 @@ class Window(QMainWindow):
         if self.proc or self.dot_flow:
             return
         key=self.key
+        if key=="routes" and self.screen_issues():
+            self.show_restrictions()
+            return
         route_api_approval=None
         try:
             if self.load_blocked:
@@ -2460,7 +2736,9 @@ class Window(QMainWindow):
                 config=ai_service.load();route_api_approval=api_config_hash(config)
                 if QMessageBox.question(self,"授权完整 Skill 路径规划",f"布局完成后向已配置的 {config.get('provider')} / {config.get('model')} 发送实际候选的板框、终端焊盘坐标/层/网络、关键网和工程约束，获取路径 JSON，不发送工程文件。可能产生费用；仍由本地几何与制造证据严格检查。是否允许？",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             if key=="skill_full":
-                mode="诊断模式：未通过的必要阶段仍记未通过，仅有安全证据才继续收集，不签发结论。" if self.values().get("diagnostic") else "严格模式：任一必要阶段未通过即停止。"
+                mode="诊断模式：未通过的必要阶段仍记未通过，仅有安全证据才继续收集，不签发结论。" if self.values().get("diagnostic") else "严格验收。仅当本地铺铜几何复核通过、仍待工程审核时，在副本继续收集诊断证据，不能签收。"
+                if self.values().get("rules"):
+                    mode+="\n额外约束文件可能包含板框、连接器和铺铜规则。请确认本次采用 "+self.values()["rules"]
                 if not self.confirm_paths("完整 Skill · 操作独立副本",
                         mode+"\n将在独立副本执行原生预检、布局、试走布线、铺铜、精修和验收。缺项即停止，仅留下中间候选；不会调用账号 AI 或上传完整源工程，不自动发布。仅显式授权的 API 路径规划可发送几何和约束数据。请暂停编辑源工程。",
                         [("源工程",self.source_input or self.index),("输出位置",run)]):
@@ -2499,6 +2777,7 @@ class Window(QMainWindow):
             self.nextbtn.hide()
             self.report.setEnabled(False)
             self.folder.setEnabled(True)
+            self.update_strip()
             self.filter.clear()
             self.raw.clear()
             fill(self.results,["任务","状态"],[[TASKS[key][1],"正在运行"]])
@@ -2508,18 +2787,30 @@ class Window(QMainWindow):
             QMessageBox.warning(self,"请检查输入",str(exc))
 
     def launch(self,args,title,callback):
+        self.show_work_area()
+        self.cancelling=False
+        self.activity="处理中"
+        self.log_dir=self.run if callback==self.finished else None
+        self.task_log.clear()
+        self.results.horizontalHeader().setStretchLastSection(False)
+        self.log_event(title+" · 启动")
+        self.cancel_task_btn.setEnabled(True)
+        self.cancel_task_btn.show()
         self.say(title+"   ·   正在处理，请勿修改工程")
         self.started=time.monotonic()
-        self.timer.start(500)
-        for w in [self.ai_button,self.openbtn,self.refresh,self.project,self.outbtn,self.tree,self.search,self.scroll,self.go]:
+        self.tick();self.timer.start(500)
+        for w in [self.ai_button,self.openbtn,self.refresh,self.project,self.outbtn,self.tree,self.search,self.home,self.browse,self.scroll,self.go]:
             w.setEnabled(False)
         proc=self.proc=QProcess(self)
+        job=self.worker_job=feedback.TaskJob()
+        proc.started.connect(lambda:job.attach(proc.processId()))
         if "--dot-wait" in args:
             def cancelled_before_start():
                 if self.dot_flow and self.dot_flow["state"]=="cancelled":
                     proc.write(b"cancel\n");proc.closeWriteChannel()
             proc.started.connect(cancelled_before_start)
         env=QProcessEnvironment.systemEnvironment()
+        env.insert("EASYECO_DESKTOP_PROGRESS","1")
         env.insert("PYTHONUTF8","1")
         env.insert("PYTHONDONTWRITEBYTECODE","1")
         if self.run and "--geometry-preview" not in args:
@@ -2541,13 +2832,22 @@ class Window(QMainWindow):
                 progress_tail[:]=rest
                 message=line.decode("utf8",errors="replace").strip()
                 if message.startswith("EASYECO_PROGRESS "):
-                    self.say(message.removeprefix("EASYECO_PROGRESS "))
+                    detail=message.removeprefix("EASYECO_PROGRESS ")
+                    self.log_event(detail)
+                    if not self.cancelling:
+                        self.activity="等待原生回执" if "等待原生检查回执" in detail else "处理中"
+                        self.tick()
+                        self.say(detail)
                 elif message.startswith("EASYECO_DOT_") and "--dot-wait" in args:
                     try:
                         kind,body=message.removeprefix("EASYECO_DOT_").split(" ",1)
                         data=json.loads(body)
                         if kind in ("PENDING","ACCEPTED","ERROR","REWORK") and isinstance(data,dict):
-                            self.dot_event(kind,data)
+                            if not self.cancelling:
+                                self.activity="等待 Dot 回执" if kind=="PENDING" else "处理中"
+                                self.log_event({"PENDING":"等待 Dot 回执","ACCEPTED":"回执已校验","REWORK":"进入返工","ERROR":"回执异常"}[kind])
+                                self.tick()
+                                self.dot_event(kind,data)
                     except (ValueError,KeyError,TypeError):
                         self.cancel_dot_flow()
         proc.readyReadStandardError.connect(stream_progress)
@@ -2555,32 +2855,44 @@ class Window(QMainWindow):
             if self.proc is not proc:
                 return
             self.timer.stop()
+            stream_progress()
             self.timer_label.setText(f"{time.monotonic()-self.started:.1f} s")
             self.proc=None
-            for w in [self.ai_button,self.openbtn,self.refresh,self.project,self.outbtn,self.tree,self.search,self.scroll,self.go]:
+            for w in [self.ai_button,self.openbtn,self.refresh,self.project,self.outbtn,self.tree,self.search,self.home,self.browse,self.scroll,self.go]:
                 w.setEnabled(True)
             out=bytes(proc.readAllStandardOutput()).decode("utf-8-sig",errors="replace")
-            stream_progress()
             err=b"".join(err_chunks).decode("utf8",errors="replace")
+            job.close()
             proc.deleteLater()
-            text=out or err or proc.errorString()
-            try:
-                data=json.loads(text)
-                text=json.dumps(data,indent=2,ensure_ascii=False)
-            except ValueError:
-                data={}
-                if "--dot-wait" in args:
-                    for line in reversed(err.splitlines()):
-                        try:
-                            item=json.loads(line)
-                            if isinstance(item,dict) and item.get("error"):
-                                data=item;text=json.dumps(item,ensure_ascii=False);break
-                        except ValueError:pass
-            if out and err and self.run and "--geometry-preview" not in args:
+            self.cancel_task_btn.hide()
+            if self.cancelling:
+                self.log_event("已取消 · 丢弃未完成结果")
+                if getattr(self,"dot_flow",None):
+                    self._close_dot_dialog(self.dot_flow)
+                if callback==self.finished:
+                    self.action=None
+                    self.nextbtn.hide()
+                    fill(self.results,["任务","状态"],[[title,"已取消，输出不完整，请勿采用"]])
+                    try:
+                        (self.run/"task.json").write_text(json.dumps(dict(task=self.task,title=title,state="cancelled",index=str(self.index or ""),output_directory=str(self.run)),ensure_ascii=False),encoding="utf8")
+                    except OSError:pass
+                elif callback==self.loaded and hasattr(self,"load_failed"):
+                    self.load_failed("已取消读取")
+                elif callback==self.loaded:
+                    self.index=None
+                if getattr(self,"task",None)=="skill_full" and callback==self.finished and hasattr(self,"phase_bar"):
+                    self.phase_bar.hide()
+                self.say(title+" · 已取消")
+                return
+            data,text=feedback.decode_result(code,out,err,proc.errorString())
+            self.log_event(f"进程退出 · 退出码 {code}")
+            if data.get("error") and callback!=self.finished:
+                self.log_event(feedback.explain(data["error"])[0])
+            if err and self.log_dir:
                 try:
-                    (self.run/"stderr.log").write_text(err,encoding="utf8")
+                    (self.log_dir/"stderr.log").write_text(err,encoding="utf8")
                 except OSError:
-                    pass
+                    self.log_event("无法保存诊断文件")
             try:
                 callback(code,data,text)
                 if not self.proc and self.data.get("blank_pcb"):
@@ -2589,7 +2901,7 @@ class Window(QMainWindow):
                     self.go.setEnabled(self.key in PCB_ONLY_TASKS)
             except Exception as exc:
                 self.say("处理结果失败   "+str(exc))
-                self.raw.setPlainText(str(exc)+"\n"+text)
+                self.raw.setPlainText(feedback.diagnostic(str(exc),text))
                 self.tabs.setCurrentIndex(5)
         proc.finished.connect(done)
         proc.errorOccurred.connect(lambda e:done(2) if e==QProcess.ProcessError.FailedToStart else None)
@@ -2614,10 +2926,19 @@ class Window(QMainWindow):
             state={"ready_for_user_review":"阶段通过 · 待用户复核（未发布）","needs_review":"阶段待复核 · 未完成","blocked":"阶段阻塞 · 未完成"}.get(data.get("state"),"未完成")
         if code==0 and key=="apply" and self.params.get("preview"):
             state="仅离线预览"
+        candidate_field="candidate_lengths_mil" if key=="routes" else "options"
+        empty=(key in NEXT and code in (0,1) and not data.get("error")
+               and data.get(candidate_field)==({} if key=="routes" else []))
+        if data.get("status")=="unsupported":state="当前板况不支持"
+        elif empty:state="筛查完成 · 无候选"
+        elif data.get("error"):state="未完成 · 请核对原因"
+        if data.get("error"):self.log_event(feedback.explain(data["error"])[0])
+        self.log_event(title+" · "+state)
         self.say(title+"   ·   "+state+"   ·   "+self.run.name)
         (self.run/"task.json").write_text(json.dumps(dict(task=key,title=title,state=state,
             index=str(self.index or ""),source_input=str(self.source_input or ""),output_directory=str(self.run),parameters=self.params,exit_code=code),ensure_ascii=False,indent=2),encoding="utf8")
         self.report.setEnabled(True)
+        self.update_strip()
         self.rows=[]
         self.nextbtn.hide()
         self.action=None
@@ -2629,30 +2950,36 @@ class Window(QMainWindow):
             self._phase_source=str(self.index)
             self.set_stage_status(results=data.get("stages",[]))
             rows=[["流程状态",state],["完成阶段",str(data.get("stage_pass_count",0))+"/"+str(data.get("stage_required_count",6))]]
+            if self.baseline_notice:
+                rows.insert(1,["原生基线",self.baseline_notice])
+                self.log_event(self.baseline_notice)
+            if data.get("error"):
+                reason,action=feedback.explain(data["error"])
+                rows.extend([["原因",reason],["处理建议",action]])
             role_rows={}
             for stage in data.get("stages",[]):
                 stage_status=STAGE_TEXT.get(stage.get("status"),"未验证")
                 reasons=stage.get("issues",[])
                 rows.append([stage.get("title",stage.get("stage","")),stage_status+(f" · {len(reasons)} 项待核对" if reasons else "")])
-                for reason in reasons[:15]:
+                for reason in reasons:
                     rows.append(["需处理",issue_text(reason)])
                 rows.extend(skill_measurements(stage))
-                feedback=stage.get("evidence",{}).get("layout_feedback",{})
-                if feedback.get("retry_required") is True:
+                layout_feedback=stage.get("evidence",{}).get("layout_feedback",{})
+                if layout_feedback.get("retry_required") is True:
                     rows.append(["布局回退","回到布局核对实际失败位置；不要原位无依据重复布线。"])
-                    for hit in feedback.get("gap_hits",[])[:30]:
+                    for hit in layout_feedback.get("gap_hits",[])[:30]:
                         meta={"ref":hit.get("ref"),"net":hit.get("net"),"kind":"gap"}
                         role_rows[len(rows)]=meta
                         layer={"TopLayer":"顶层","BottomLayer":"底层"}.get(hit.get("layer"),hit.get("layer",""))
                         rows.append(["焊盘间隙 "+str(hit.get("ref","")),f"网络 {hit.get('net','')} · {layer} · 器件坐标（mm）{coord(hit.get('component_xy_mm'))} · 间隙范围 {coord(hit.get('gap_bbox_mm'))}；双击定位摆位候选"])
-                    for item in feedback.get("unconnected_nets",[])[:20]:
+                    for item in layout_feedback.get("unconnected_nets",[])[:20]:
                         meta={"net":item.get("net"),"kind":"unconnected"}
                         endpoints=item.get("pad_endpoints",[])
                         if endpoints:meta["ref"]=endpoints[0].get("ref")
                         role_rows[len(rows)]=meta
                         names=[f"{x.get('ref','')}.{x.get('pin','')}" for x in endpoints]
                         rows.append(["待连网络 "+str(item.get("net","")), "端点 "+("、".join(names[:14]) or "未提供")+(f" 等（共{len(names)}）" if len(names)>14 else "")+"；完整坐标见详情，双击定位首个端点"])
-                    for action in feedback.get("actions",[])[:10]:
+                    for action in layout_feedback.get("actions",[])[:10]:
                         rows.append(["建议动作",issue_text(action)])
             for issue in data.get("issues",[]):
                 text=issue_text(issue)
@@ -2705,18 +3032,38 @@ class Window(QMainWindow):
                 if electric.get("dc_delta_mohm") is not None:
                     rows.append(["直流电阻增量",f"{electric['dc_delta_mohm']:.4f} mΩ（估算）"])
             if data.get("error"):
-                rows.append(["原因",data["error"]])
+                reason,action=feedback.explain(data["error"])
+                rows.extend([["原因",reason],["处理建议",action]])
+            elif data.get("status")=="unsupported":
+                rows.extend(["不支持",x] for x in data.get("issues",[]))
+            elif key=="bom-diff" and not data and code==0 and text.strip()=="{}":
+                rows.append(["物料核对","两个版本的物料清单相同。走线和布局需另行比较。"])
+            elif key=="replay" and isinstance(data.get("results"),list):
+                rows.append(["范围","仅回放公开样例，不发起模型推理。"])
+                for case in data["results"]:
+                    rows.append([case.get("case","样例"),("符合预期" if case.get("passed") else "需复核")+"\n"+feedback.readable(case.get("evidence"))])
+            elif empty:
+                rows.append(["无候选",feedback.empty_reason(key,data,self.data)])
+                for item in data.get("blocked",[]):
+                    if isinstance(item,dict):
+                        rows.append(["受阻对象",feedback.readable(item)])
             elif data:
                 for name,value in data.items():
-                    if name in ("networks","schematic","items","parts","design_files","options","paths","summary"):
-                        continue
-                    rows.append([name,json.dumps(value,ensure_ascii=False)[:500]])
+                    if name in ("networks","schematic","items","parts","design_files","options","paths"):
+                        rows.append([name,f"{len(value)} 项，见详情"] if isinstance(value,(list,dict)) else [name,value])
+                    elif name=="issues" and isinstance(value,list):
+                        rows.extend(["检查报项",feedback.readable(x)] for x in value)
+                    elif isinstance(value,(dict,list)) and len(value)>25:
+                        rows.append([name,f"{len(value)} 项，见详情"])
+                    else:
+                        rows.append([name,feedback.readable(value)])
             else:
-                rows.append(["输出",text[:300]])
+                rows.append(["输出",text])
+
             fill(self.results,["项目","结果  ·  完整内容见详情"],rows)
             if key in ("guided","via_trial") and data.get("candidate_binding") and code in (0,1):
                 self.action="review_copy"
-            elif code==0:
+            elif code==0 and not data.get("error") and data.get("status")!="unsupported":
                 if key in ("intent","request") and (self.run/"review/proposal.json").exists():
                     self.action="qualify"
                 elif key=="plan":
@@ -2732,8 +3079,11 @@ class Window(QMainWindow):
             self.nextbtn.show()
         self.tabs.setCurrentIndex(4)
         if key=="skill_full":QTimer.singleShot(0,self.results.resizeRowsToContents)
-        if code not in (0,1) or data.get("error"):
-            self.tabs.setCurrentIndex(5)
+        if self.results.columnCount()==2:
+            self.raw.setPlainText("\n".join(f"{a}  {b}" for a,b in rows)+"\n\n完整输出\n"+text)
+            self.results.setWordWrap(True)
+            self.results.horizontalHeader().setStretchLastSection(True)
+            self.results.resizeRowsToContents()
 
     def use_result(self,r,c=0):
         if getattr(self,"task",None)=="skill_full" and not self.proc:

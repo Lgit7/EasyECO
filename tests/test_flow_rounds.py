@@ -1,7 +1,7 @@
 """Independent real Flow round-state regression, no native or external AI."""
 import argparse, hashlib, json, time, traceback, sys, uuid
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument("--app",default=str(Path(__file__).resolve().parents[1]/"app" if (Path(__file__).resolve().parents[1]/"app").is_dir() else Path(__file__).resolve().parents[1]));opts=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument("--app",required=True);opts=p.parse_args()
 APP=Path(opts.app).resolve(strict=True);ROOT=Path(__file__).resolve().parent/".artifacts"/("rounds-"+uuid.uuid4().hex[:12]);ROOT.mkdir(parents=True)
 sys.path.insert(0,str(APP))
 import dot_bridge as b, dot_flow_runtime as f

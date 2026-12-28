@@ -176,6 +176,24 @@ STAGE_SCHEMAS={
         ground=_array(_STRING),plans=_array(_PLAN,maxItems=3))),
     "review":_object(dict(index=dict(type="integer",minimum=0,maximum=2),revise=dict(type="boolean"),note=_STRING)),
     "audit":_object(dict(note=_STRING,accept=dict(type="boolean")))}
+def plan_schema(movable):
+    # The receipt schema and local evaluator must agree before a job is sent.
+    from copy import deepcopy
+    schema=deepcopy(STAGE_SCHEMAS["plan"])
+    count=3 if movable else 0
+    schema["properties"]["plans"].update(minItems=count,maxItems=count)
+    return schema
+
+def review_schema(indices):
+    from copy import deepcopy
+    schema=deepcopy(STAGE_SCHEMAS["review"])
+    allowed=sorted(indices)
+    if not allowed:allowed=[0] # routing-only / no movable references
+    if any(type(i) is not int or not 0<=i<=2 for i in allowed) or len(set(allowed))!=len(allowed):
+        raise ValueError("Invalid original candidate indices")
+    schema["properties"]["index"].update(minimum=min(allowed),maximum=max(allowed),enum=allowed)
+    return schema
+
 def _validate_stage(data,schema):
     # Restricted schema subset used by local contracts, never fetched from a provider.
     import math
@@ -184,6 +202,8 @@ def _validate_stage(data,schema):
         "string":lambda:isinstance(data,str),"number":lambda:type(data) in (int,float) and math.isfinite(data),
         "integer":lambda:type(data) is int,"boolean":lambda:type(data) is bool}
     if t and (t not in valid or not valid[t]()):raise ValueError("账号 Agent 返回数据类型不符合任务约定")
+    if "enum" in schema and not any(type(data) is type(x) and data==x for x in schema["enum"]):
+        raise ValueError("Model response does not select an allowed candidate")
     for k,value in (("minLength",len(data) if isinstance(data,str) else None),
                     ("minItems",len(data) if isinstance(data,list) else None),("minimum",data if t in ("number","integer") else None)):
         if k in schema and value<schema[k]:raise ValueError("账号 Agent 返回数据范围错误")
@@ -207,6 +227,11 @@ def _validate_stage(data,schema):
 
 def structured(c,system,payload,*,stage=None,project=None,schema=None,images=None):
     mode=c.get("mode","api")
+    if schema is None and stage=="plan" and "movable" in payload:
+        schema=plan_schema(payload["movable"])
+    if schema is None and stage=="review" and "valid_indices" in payload:
+        schema=review_schema(payload["valid_indices"])
+    specific_schema=schema is not None
     schema=schema or STAGE_SCHEMAS.get(stage)
     if mode=="dot":
         from dot_bridge import structured as handoff
@@ -239,5 +264,6 @@ def structured(c,system,payload,*,stage=None,project=None,schema=None,images=Non
     try:
         data=json.loads(text)
         if not isinstance(data,dict):raise ValueError
-        return data
     except ValueError:raise ValueError("模型没有返回有效 JSON 对象。") from None
+    if specific_schema:_validate_stage(data,schema)
+    return data

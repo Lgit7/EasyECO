@@ -86,6 +86,13 @@ def policy_load(path, index, *, route_api_config_sha256=None):
     if "route_layers" in policy:
         v=policy["route_layers"]
         must(isinstance(v,list) and v and all(type(x) is int and 1<=x<=32 for x in v) and len(v)==len(set(v)),"布线层选择无效")
+    if "local_reference_visual_receipt" in policy or "local_reference_visual_receipt_sha256" in policy:
+        raw=policy.get("local_reference_visual_receipt")
+        expected=policy.get("local_reference_visual_receipt_sha256")
+        must(isinstance(raw,str) and isinstance(expected,str) and len(expected)==64,"私有视觉证据必须同时给本机路径与摘要")
+        local=Path(raw).resolve(strict=True)
+        plain(local,False)
+        must(local.stat().st_size<=2*1024*1024 and file_sha(local)==expected.lower(),"视觉样板回执已经变化或不支持")
     if 'teardrop_allowed_nets' in policy:
         nets=policy['teardrop_allowed_nets']
         must(type(nets)==list and nets and set(nets)<=known & {'+5V','VEE'},'泪滴仅支持工程中的 +5V 和 VEE')
@@ -157,7 +164,13 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
         rows=[x for x in evidence.get("candidates",[]) if x.get("candidate")==selected]
         must(len(rows)==1 and Path(selected).resolve()==candidate and rows[0].get("pcb_sha256")==file_sha(board),"布局候选证据与实际工程不一致")
         r=rows[0]
-        must(not r.get("issues") and bool(r.get("trial_paths")) and all(x.get("status")=="geometry_trial" for x in r["trial_paths"]),"布局关键网试走或几何未通过")
+        probe=bool(r.get("trial_paths")) and all(x.get("status")=="geometry_trial" for x in r["trial_paths"])
+        local=r.get("local_plan") or {}
+        screen=r.get("route_screen") or {}
+        attempts=screen.get("attempts") or []
+        cost=screen.get("score")
+        complete=bool(local.get("route_paths")) and local.get("route_paths_pcb_sha256")==file_sha(board) and bool(attempts) and type(cost) in (int,float) and math.isfinite(cost) and attempts[-1].get("errors")==[]
+        must(not r.get("issues") and (probe or complete),"布局关键网试走或真实全板规划证据未通过")
     elif key=="route":
         selected=evidence.get("selected")
         rows=[x for x in evidence.get("attempts",[]) if x.get("name")==selected]
@@ -177,7 +190,13 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
         must(op.get("saved") is True and op.get("rebuilt",0)>0,"未原生重铺保存")
     elif key=="finish":
         silk=evidence.get("silk_candidate")
-        if silk:
+        combined=evidence.get("finish_candidate")
+        if combined:
+            must(prior is not None and evidence.get("index_binding")==prior and combined.get("input_pcb_sha256")==evidence.get("pcb_sha256")
+                 and Path(combined.get("candidate_index","")).resolve()==candidate and combined.get("candidate_pcb_sha256")==file_sha(board)
+                 and combined.get("candidate_binding")==files,"精修联合候选或制造证据版本不一致")
+            must(isinstance(combined.get("native_capture"),dict) and combined["native_capture"],"联合精修缺少原生实证")
+        elif silk:
             must(prior is not None and evidence.get("index_binding")==prior and silk.get("input_pcb_sha256")==evidence.get("pcb_sha256")
                  and Path(silk.get("candidate_index","")).resolve()==candidate and silk.get("candidate_pcb_sha256")==file_sha(board)
                  and silk.get("changed_designators",0)>0,"实际丝印候选版本或输入证据不一致")
@@ -189,7 +208,8 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
         must(receipt.get("design_files")==files and receipt.get("pcb_sha256")==file_sha(board),"制造独立证据版本错误")
         must(receipt.get("flylines")==0 and evidence.get("native_report",{}).get("summary",{}).get("clean") is True,"原生全板验证未通过")
 
-def protected_scope(key,before_board,after_board,before_index,after_index):
+def protected_scope(key,before_board,after_board,before_index,after_index,evidence=None):
+    evidence=evidence or {}
     # Only the layout stage may change component geometry or board outline.
     if key!="layout":
         must(read(before_index)["parts"]==read(after_index)["parts"],"非布局阶段修改了器件摆位或属性")
@@ -201,7 +221,41 @@ def protected_scope(key,before_board,after_board,before_index,after_index):
                 kept.append(canonical([t,o]))
         return sorted(kept)
     if key!="layout":
-        must(shapes(before_board)==shapes(after_board),"阶段修改板框、规则、层或禁止区域")
+        added=evidence.get("keepout_created",[]) if key=="copper" else []
+        if added:
+            must(isinstance(added,list) and all(isinstance(x,dict) and isinstance(x.get("id"),str) for x in added),"新增禁止区域缺同版证据")
+            def regions(board):
+                return {i:o for t,i,o in records(board,"PCB") if t=="REGION" and o}
+            prior_regions=regions(before_board);current_regions=regions(after_board)
+            ids={x["id"] for x in added}
+            must(len(ids)==len(added) and not (ids&set(prior_regions)) and set(current_regions)==set(prior_regions)|ids,"禁止区域新增ID与证据不一致")
+            must(all(current_regions[i]==o for i,o in prior_regions.items()),"擅改原有禁止区域")
+            must(all(digest(current_regions[x["id"]])==x.get("native_sha256") for x in added),"新增禁止区域原生记录哈希不符")
+            # All other protected native geometry stays identical.
+            def no_added(board):
+                return sorted(canonical([t,o]) for t,i,o in records(board,"PCB") if o and (t in ("RULE_SELECTOR","RULE","LAYER","REGION") or (t=="POLY" and o.get("polyType")=="BOARD_OUTLINE")) and not (t=="REGION" and i in ids))
+            must(no_added(before_board)==no_added(after_board),"新增禁区之外的工程规则变化")
+        else:
+            must(shapes(before_board)==shapes(after_board),"阶段修改板框、规则、层或禁止区域")
+    if key=="finish":
+        old={i:o for t,i,o in records(before_board,"PCB") if t=="TEARDROP" and o}
+        new={i:o for t,i,o in records(after_board,"PCB") if t=="TEARDROP" and o}
+        created=evidence.get("teardrop_created",[])
+        must(all(new.get(i)==o for i,o in old.items()),"精修改写既有泪滴")
+        must(set(new)-set(old)=={x["id"] for x in created},"新增泪滴缺真实同版本证据")
+        must(all(new[x["id"]]==x.get("body") and type(x.get("actual_added_mm2")) in (float,int) and x["actual_added_mm2"]>0 for x in created),"新增泪滴真实铜形证据不匹配")
+        def copper_fixed(board):
+            return {i:canonical([t,o]) for t,i,o in records(board,"PCB") if t in ("POUR","FILL","REGION") and o}
+        must(copper_fixed(before_board)==copper_fixed(after_board),"精修改写已有实体电源/地铜或禁止区域")
+        caches=lambda board:{i:o for t,i,o in records(board,"PCB") if t=="POURED" and o}
+        prior_cache=caches(before_board);current_cache=caches(after_board)
+        must(set(prior_cache)==set(current_cache),"精修增删铺铜缓存")
+        delta={i for i in prior_cache if prior_cache[i]!=current_cache[i]}
+        repour=evidence.get("teardrop_repour",[])
+        must(isinstance(repour,list),"泪滴重铺同版证据格式无效")
+        must(delta=={row["id"] for row in repour},"精修重铺缓存差异未逐个绑定")
+        must(all(digest(prior_cache[row["id"]])==row["before_sha256"] and digest(current_cache[row["id"]])==row["after_sha256"] for row in repour),"泪滴重铺缓存实际哈希不符")
+        if repour:must(bool(created),"仅有经过真实增铜验证的泪滴候选才允许重铺")
     if key=="release":
         must(binding(before_index)==binding(after_index),"独立验收必须只读同一最终候选")
     # Route must not modify original component graphics. Copper/finish stage
@@ -230,6 +284,206 @@ def artifact_manifest(stage_dir):
             result[path.relative_to(stage_dir).as_posix()]=file_sha(path)
     return result
 
+
+FEEDBACK_KINDS={"retryable_geometry","engineering_blocker","evidence_blocker"}
+def derive_power_draft(topology,policy,parts):
+    """Geometry-only local candidate policy; never an electrical sizing claim."""
+    if policy.get("route_engine")!="local" or "power_copper_plan" in policy or topology.get("status")!="graph_candidates":
+        return {}
+    known={n for part in parts.values() for n in part.get("pins",{}).values() if n}
+    stages=topology.get("stages",[])
+    excluded={v for row in stages for v in (row.get("switch_net"),row.get("bootstrap_net"),row.get("feedback_net"),row.get("ground_net")) if v}
+    rails={}
+    for row in stages:
+        for key in ("input_net","output_net"):
+            n=row.get(key)
+            if n not in known or n in excluded:continue
+            owners=[x for x in parts.values() if n in x.get("pins",{}).values()]
+            if not owners or any(x.get("layerId")!=1 for x in owners):continue
+            if n in policy.get("net_layers",{}) and policy["net_layers"][n]!=[1]:continue
+            if key=="input_net":
+                refs=[row.get("controller"),*row.get("input_caps",[]),*row.get("input_protection",[])]
+            elif row.get("kind")=="buck_graph":
+                refs=[row.get("inductor"),*row.get("output_caps",[])]
+            else:
+                refs=[row.get("controller"),*row.get("output_caps",[])]
+            anchors=rails.setdefault(n,set())
+            anchors.update((r,str(pin)) for r in refs if r in parts for pin,net in parts[r].get("pins",{}).items() if net==n)
+    rails={n:a for n,a in rails.items() if len(a)>=2}
+    if not rails:return {}
+    widths=dict(policy.get("widths",{}));net_layers=dict(policy.get("net_layers",{}))
+    plans=[]
+    for n,anchors in sorted(rails.items()):
+        # Minimum routable wide corridor as a diagnostic prior only. Real load,
+        # copper thickness, thermals, exact device documentation remain blockers.
+        base=float(widths.get(n,policy["width_mil"]))
+        w=max(.8,base*.0254*2)
+        neck=min(w,max(.30,base*.0254))
+        widths.setdefault(n,max(float(policy["width_mil"]),16.0))
+        net_layers[n]=[1]
+        plans.append(dict(net=n,layer=1,width_mm=w,min_neck_mm=neck,anchors=[list(x) for x in sorted(anchors)],
+            rationale="实际已确认输入/输出拓扑的同层功率铜区诊断草案；非载流或温升设计值"))
+    result=dict(power_copper_plan=plans,widths=widths,net_layers=net_layers)
+    if "copper_plan" not in policy and policy.get("ground_nets")==["GND"]:
+        result["copper_plan"]=dict(net="GND",layers=[1,2],edge_clearance_mm=.5,excluded_regions_mm=[],
+                                   rationale="本地联合几何诊断草案；敏感区、工艺与回流须另验")
+    return result
+
+def measured_stage_feedback(key,result,evidence,policy,parts):
+    """Turn actual candidate geometry measurements into actionable findings.
+    Never replace an engineering decision or cite visual image review here.
+    """
+    raw=result.get("feedback")
+    out=list(raw or [])
+    if raw is None and result.get("issues"):
+        out.extend(dict(kind="evidence_blocker",source_stage=key,message=str(msg),refs=[],nets=[],metrics={}) for msg in result["issues"])
+    if key=="layout":
+        selected=next((c for c in evidence.get("candidates",[]) if c.get("candidate")==evidence.get("selected")),None)
+        if selected and evidence.get("visual_reference",{}).get("visual_reference_examined") is True:
+            constraints=evidence.get("visual_alignment_constraints",{}).get("alignment_groups",[])
+            known={tuple(sorted(c["refs"])):c for c in constraints}
+            for c in selected.get("visual_alignment",{}).get("groups",[]):
+                refs=tuple(sorted(c.get("refs",[])))
+                if refs not in known or c.get("status")!="measured_pad_alignment":continue
+                spread=c.get("alignment_spread_mm")
+                mismatch=c.get("direction_mismatch")
+                if type(spread) not in (int,float) or not math.isfinite(spread) or type(mismatch) not in (int,float) or not math.isfinite(mismatch):continue
+                # Practical same-footprint parallel passive placement preference;
+                # not an electrical limit, and proof still requires the actual image.
+                if spread<=1.0 and mismatch<1e-6:continue
+                out.append(dict(kind="retryable_geometry",source_stage=key,refs=list(refs),nets=[known[refs]["net"]],
+                    message="样板同封装同网并联电容实际排版不齐；优先成组移动并让供/回端朝向一致，在实际关键回路/间距门禁内重试",
+                    metrics=dict(alignment_spread_mm=spread,direction_mismatch=mismatch,axis=c.get("axis"),visual_spacing_preference_mm=1.0)))
+            visual_rows=[x for x in out if x.get("source_stage")==key and x.get("metrics",{}).get("visual_spacing_preference_mm")==1.0]
+            if visual_rows:
+                result["status"]="needs_review" if result.get("status")=="passed" else result.get("status")
+                message="实际同类电容成组对齐/供回朝向未满足本次样板几何偏好"
+                if message not in result["issues"]:result["issues"].append(message)
+    elif key=="copper":
+        cam=evidence.get("cam",{}).get("after",{})
+        proj=cam.get("reference_projection",{})
+        feedback_nets={v.get("feedback_net") for v in policy.get("power_topology",{}).get("stages",[]) if v.get("feedback_net")}
+        for n in sorted(feedback_nets&set(proj)):
+            x=proj[n];missing=x.get("uncovered_mm")
+            if type(missing) not in (int,float) or not math.isfinite(missing) or missing<=.005:continue
+            refs=sorted(r for r,p in parts.items() if n in p.get("pins",{}).values())
+            out.append(dict(kind="retryable_geometry",source_stage=key,refs=refs,nets=[n],
+                message="同版制造铜显示反馈走线的对侧地投影缺口；重试缩短并移离开关节点/合法禁止区，不能通过撤销电感禁区填补",
+                metrics=dict(length_mm=x.get("length_mm"),uncovered_mm=missing,opposite_ground_projection_mm=x.get("opposite_ground_projection_mm"),scope="projection diagnostic, not return current proof")))
+    if out:result["feedback"]=out
+
+def normalize_feedback(key,result,evidence,known_refs,known_nets):
+    """Feedback is advisory input to another isolated candidate, never a pass."""
+    raw=result.get("feedback")
+    issues=result.get("issues",[])
+    if raw is None:
+        raw=[]
+        for message in issues:
+            s=str(message)
+            # Only known, concrete geometry findings may trigger another search.
+            # Missing engineering inputs, unsupported evidence, and errors stop.
+            retry=(key=="layout" and any(x in s for x in ("critical path trial incomplete","assembly gap ","edge/body ","connector clearance ","未找到通过全板几何复核"))) or (key=="route" and ("本地规划未布通" in s)) or ("关键网络未完全覆盖对侧地铜" in s) or ("actual Gerber silk/mask intersections" in s)
+            engineering=any(x in s for x in ("温升","载流","电流","机壳","器件手册","原理图存在错误","schematic warning"))
+            raw.append(dict(kind="retryable_geometry" if retry else "engineering_blocker" if engineering else "evidence_blocker",
+                            source_stage=key,message=s,refs=[],nets=[],metrics={}))
+    must(isinstance(raw,list) and len(raw)<=4096,"阶段反馈格式无效")
+    out=[]
+    for row in raw:
+        must(isinstance(row,dict) and row.get("kind") in FEEDBACK_KINDS and row.get("source_stage",key)==key,"阶段反馈来源或分类无效")
+        refs=row.get("refs",[]); nets=row.get("nets",[]); message=row.get("message",""); metrics=row.get("metrics",{})
+        must(isinstance(refs,list) and all(isinstance(r,str) and r in known_refs for r in refs),"阶段反馈包含未知器件")
+        must(isinstance(nets,list) and all(isinstance(n,str) and n in known_nets for n in nets),"阶段反馈包含未知网络")
+        must(isinstance(message,str) and 0<len(message)<=10000 and isinstance(metrics,dict),"阶段反馈无具体原因或度量")
+        value=dict(kind=row["kind"],source_stage=key,message=message,refs=sorted(set(refs)),nets=sorted(set(nets)),metrics=metrics)
+        canonical(value)
+        out.append(value)
+    if result.get("status")!="passed" and not out:
+        out.append(dict(kind="evidence_blocker",source_stage=key,message="阶段未获验收且没有可执行返工证据",refs=[],nets=[],metrics={}))
+    return list({canonical(x):x for x in out}.values())
+
+def geometry_signature(index):
+    """Ignore regenerated record IDs and sub-micron numerical jitter, not geometry."""
+    if not index:return None
+    _,_,board,_=inspect_project(Path(index))
+    def clean(v):
+        if type(v) is float:return round(v,4)
+        if isinstance(v,list):return [clean(x) for x in v]
+        if isinstance(v,dict):return {k:clean(x) for k,x in v.items() if k not in ("zIndex","partitionId","groupID","groupId","specialColor","locked")}
+        return v
+    rows=[]
+    for t,i,o in records(board,"PCB"):
+        if not o:continue
+        if t in ("LINE","VIA","ARC","POUR","FILL","REGION","POLY","TEARDROP","STRING") or (t=="ATTR" and o.get("key")=="Designator"):
+            if t=="TEARDROP":
+                # Target/track native IDs are regenerated by identical path
+                # compilation; physical polygon/layer/net still distinguish it.
+                o={k:v for k,v in o.items() if k!="refs"}
+            rows.append(canonical([t,clean(o)]))
+    parts=read(Path(index))["parts"]
+    pose={r:{k:clean(v.get(k)) for k in ("x","y","angle","layerId")} for r,v in parts.items()}
+    return digest([pose,sorted(rows)])
+
+def layout_plan_signature(evidence,candidate):
+    """Physical layout + actual bound trial route; random native IDs irrelevant."""
+    if not candidate:return None
+    row=next((r for r in evidence.get("candidates",[]) if r.get("candidate")==evidence.get("selected")),None)
+    if not row or Path(row["candidate"]).resolve()!=Path(candidate).resolve():return None
+    _,_,board,_=inspect_project(Path(candidate))
+    plan=row.get("local_plan") or {};screen=row.get("route_screen") or {};attempts=screen.get("attempts") or []
+    paths=plan.get("route_paths")
+    if not isinstance(paths,list) or not paths or not attempts or attempts[-1].get("errors")!=[] or plan.get("route_paths_pcb_sha256")!=file_sha(board):return None
+    def rounded(x):
+        if type(x) is float:return round(x,4)
+        if isinstance(x,list):return [rounded(v) for v in x]
+        if isinstance(x,dict):return {k:rounded(v) for k,v in x.items()}
+        return x
+    return digest([geometry_signature(candidate),sorted(canonical(rounded(x)) for x in paths)])
+
+def complete_native_round(stages):
+    """Previously recorded native diagnostics, not necessarily an accepted round."""
+    rows={r["stage"]:r for r in stages}
+    if set(rows)!={"preflight",*[k for k,_,_ in STAGES]}:return False
+    ce=rows["copper"].get("evidence",{});fe=rows["finish"].get("evidence",{});re=rows["release"].get("evidence",{})
+    # Do not treat transport failures/partial writes as completion. Actual
+    # manufacturing capture and candidate bindings required independently.
+    if not ce.get("post_gerber",{}).get("sha256") or not ce.get("cam",{}).get("after") or ce.get("candidate_binding")!=rows["copper"].get("output_binding"):return False
+    fc=fe.get("finish_candidate",{});rc=re.get("native_capture",{})
+    if not fc.get("native_capture") or fc.get("candidate_binding")!=rows["finish"].get("output_binding"):return False
+    if not rc.get("gerber_sha256") or rc.get("design_files")!=rows["release"].get("output_binding"):return False
+    return True
+
+def iteration_rank(stages):
+    """Rank only real candidate evidence; a strict accepted round always wins."""
+    passed=sum(s["status"]=="passed" for s in stages)
+    depth=sum(bool(s.get("candidate")) for s in stages)
+    retry=sum(x.get("kind")=="retryable_geometry" for s in stages for x in s.get("feedback",[]))
+    measures=[]
+    for s in stages:
+        e=s.get("evidence",{})
+        if s["stage"]=="layout":
+            for c in e.get("candidates",[]):
+                if c.get("candidate")==e.get("selected"):
+                    score=c.get("route_screen",{}).get("score")
+                    if type(score) in (int,float) and math.isfinite(score):measures.append(score)
+                    else:
+                        h=c.get("hpwl_mm")
+                        if type(h) in (int,float) and math.isfinite(h):measures.append(h)
+                    alignment=c.get("visual_alignment",{}).get("score")
+                    if type(alignment) in (int,float) and math.isfinite(alignment):measures.append(10*alignment)
+        if s["stage"]=="route":
+            for c in e.get("attempts",[]):
+                if c.get("name")==e.get("selected"):
+                    score=c.get("total_length_mm")
+                    if type(score) in (int,float) and math.isfinite(score):measures.append(score)
+    return (-passed,-depth,retry,round(sum(measures),3) if measures else 1e12)
+
+
+def material_improvement(rank, previous):
+    # Categorical gates first; numerical differences must be material, not jitter.
+    if rank[:3]!=previous[:3]:
+        return rank[:3]<previous[:3]
+    return previous[3]-rank[3]>=max(.1,abs(previous[3])*.005)
+
 def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None):
     index, source_files, _, _=inspect_project(index)
     original=Path(original_source or index).resolve(strict=True)
@@ -241,30 +495,40 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     policy,policy_sha=policy_load(policy_path,index,route_api_config_sha256=route_api_config_sha256)
     original_binding=source_identity(index,original)
     source_parts=read(index)["parts"]
+    known_refs=set(source_parts)
+    known_nets={n for o in source_parts.values() for n in o["pins"].values() if n}
     source_bom=inventory(index)
     policy_original=dict(policy)
     (run_dir/"stages").mkdir()
     data=dict(protocol="easyeco-skill-flow-v1",session_id=uuid.uuid4().hex,created_utc=now(),
               state="running",diagnostic=bool(diagnostic),published=False,release_ready=False,source=str(index),original_source=str(original),
               source_binding=original_binding,source_files=source_files,policy_sha256=policy_sha,
-              policy=policy_original,stages=[],issues=[],candidate=None,
+              policy={k:v for k,v in policy_original.items() if k!="local_reference_visual_receipt"},stages=[],rounds=[],issues=[],candidate=None,
+              policy_redacted_fields=["local_reference_visual_receipt"] if "local_reference_visual_receipt" in policy_original else [],
               manifest=str(manifest_path))
     dump(manifest_path,data)
     from skill_study_evidence import capture as study_capture, unchanged as study_unchanged, stage_reference
+    import layout_skill
+    skill_version=None
     study_snapshot=None
     def unchanged():
+        if skill_version is not None:must(layout_skill.snapshot()==skill_version,"布局技能在执行中变化，需按新版本重新核验")
         if study_snapshot is not None:study_unchanged(study_snapshot)
         must(binding(index)==source_files and source_identity(index,original)==original_binding,"原工程已变化，停止；旧候选不可验收")
         must(file_sha(Path(policy_path))==policy_sha,"设计约束已变化，停止")
+        if policy_original.get("local_reference_visual_receipt"):
+            receipt=Path(policy_original["local_reference_visual_receipt"]).resolve(strict=True)
+            plain(receipt,False)
+            must(file_sha(receipt)==policy_original["local_reference_visual_receipt_sha256"].lower(),"本地图面参考回执已变化，停止")
     stage_registry=[]
     def recheck_stages():
         for directory, expected in stage_registry:
             must(file_sha(directory/"stage-result.json")==expected["report_sha256"],"前序阶段报告已变化")
             must(artifact_manifest(directory)==expected["artifacts"],"前序阶段证据或候选已变化")
-    def save_stage(key,title,status,issues,evidence,stage_dir,files=None,project=None,in_files=None):
+    def save_stage(key,title,status,issues,evidence,stage_dir,files=None,project=None,in_files=None,feedback=None):
         if study_snapshot is not None and not (status=='blocked' and not evidence):
             evidence=dict(evidence,study_reference_stage=stage_reference(study_snapshot,key,evidence,in_files,files))
-        stage=dict(stage=key,title=title,status=status,issues=issues,evidence=evidence,
+        stage=dict(stage=key,title=title,status=status,issues=issues,evidence=evidence,feedback=feedback or [],
                    input_binding=in_files,output_binding=files,candidate=str(project) if project else None,
                    ended_utc=now(),artifacts=artifact_manifest(stage_dir))
         dump(stage_dir/"stage-result.json",stage)
@@ -277,10 +541,14 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     try:
         pre=run_dir/"stages"/"00-preflight"
         pre.mkdir()
+        skill_version=layout_skill.snapshot()
+        data['layout_skill']=skill_version
+        progress("读取布局技能、设计案例及原理图功能簇")
+        data['skill_preflight']=layout_skill.prepare(index,pre,source_parts)
         study_snapshot=study_capture()
         data['study_snapshot']=study_snapshot
         dump(manifest_path,data)
-        progress("完整 Skill · 0/5 原生双网表与源工程预检")
+        progress("完整 Skill · 1/6 原生双网表与源工程预检")
         baseline=native_run(index,pcb_scope=True,netlist_authority=True,original_source=original)
         source_saved=saved_identity(index)[0]
         dump(pre/"native-baseline.json",baseline)
@@ -290,129 +558,270 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         must(set(check["pcb"])<= {"No Connection"},"原生未布线基线存在非开路违规")
         unchanged()
         save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check},pre,source_files,None,source_files)
-        current=index
-        current_binding=source_files
-        for count,(key,title,module) in enumerate(STAGES,1):
+        preflight=data["stages"][0]
+        initial_diagnostic=diagnostic
+        completed_layout_plans={}
+        def run_round(iteration_index,iteration_feedback,stage_root):
+            policy=json.loads(canonical(policy_original))
+            diagnostic=bool(initial_diagnostic)
+            data.update(state="running",diagnostic=diagnostic,stages=[preflight],candidate=None,issues=[],stopped_at=None,diagnostic_continuations=[],derived_power_policy=None,duplicate_layout=None)
+            current=index
+            current_binding=source_files
+            for count,(key,title,module) in enumerate(STAGES,1):
+                unchanged()
+                recheck_stages()
+                must(binding(current)==current_binding,"上阶段候选被修改")
+                stage_dir=stage_root/f"{count:02d}-{key}"
+                stage_dir.mkdir()
+                clone=stage_dir/"input"
+                copy_project(current.parent,clone)
+                staged=clone/current.name
+                must(binding(staged)==current_binding,"阶段复制不一致")
+                progress(f"联合优化第 {iteration_index} 轮 · {count+1}/{len(STAGES)+1} {title}")
+                layout_policy=dict(policy,ground=policy.get("ground",policy["ground_nets"]))
+                context=dict(stage_dir=stage_dir,policy=json.loads(canonical(layout_policy if key=="layout" else policy)),
+                             rules={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology"}},
+                             iteration_index=iteration_index,iteration_feedback=json.loads(canonical(iteration_feedback)),layout_skill=skill_version,
+                             visual_reference_receipt=policy_original.get("local_reference_visual_receipt") if key=="layout" else None,
+                             visual_reference_receipt_sha256=policy_original.get("local_reference_visual_receipt_sha256") if key=="layout" else None,
+                             layout_benchmark=policy.get("layout_benchmark"),prefer_verified_benchmark=policy.get("prefer_verified_benchmark") is True,
+                             study_snapshot=json.loads(canonical(study_snapshot)),
+                             previous=json.loads(canonical(data["stages"])),previous_evidence=json.loads(canonical(data["stages"])),
+                             source_binding=source_files,index_binding=current_binding,
+                             original_source_binding=original_binding,authorization=dict(AUTH,external_ai=bool(key=="route" and route_api_config_sha256)),diagnostic=bool(diagnostic),
+                             route_api_config_sha256=route_api_config_sha256 if key=="route" else None,
+                             source_index=index,baseline_index=index,session_id=data["session_id"],
+                             native_baseline=json.loads(canonical(baseline)),
+                             routing_policy={k:v for k,v in policy.items() if k in {
+                                 "route_engine","route_paths","route_paths_pcb_sha256","critical_nets","critical_pairs","priority","widths","width_mil","clearance_mil","route_layers",
+                                 "ground","ground_nets","zones","reserved_corridors","mechanical_keepouts","net_layers","route_probe",
+                                 "edge_mil","max_short_segments","max_detour_ratio","max_critical_length_mm","max_critical_vias","defer_ground"}})
+                result=None
+                try:
+                    derived={}
+                    if key=="layout" and policy.get("route_engine")=="local" and "power_copper_plan" not in policy:
+                        from skill_layout_stage import model
+                        from power_topology import infer
+                        real_model=model(staged,context)
+                        topology=real_model.get("power_topology") or infer(real_model)
+                        derived=derive_power_draft(topology,policy,source_parts)
+                        if derived:
+                            policy.update(derived)
+                            context["policy"].update(derived)
+                            context["rules"].update({k:v for k,v in derived.items() if k in ("power_copper_plan","keepout_plan")})
+                            context["routing_policy"].update({k:v for k,v in derived.items() if k in ("widths","net_layers")})
+                            context["diagnostic"]=True
+                            diagnostic=True
+                            data["diagnostic"]=True
+                            data["derived_power_policy"]=derived
+                            progress("检测到实际开关/稳压电源拓扑，派生宽铜几何诊断草案，额定工况/磁场证据未通过")
+                    # Effectively constrained routing uses the exact chosen placement; never an obsolete rectangle.
+                    if key=="route" and policy.get("keepout_plan"):
+                        from power_copper import derive_route_keepouts
+                        keep=derive_route_keepouts(staged,policy)
+                        original_keep=context["routing_policy"].get("mechanical_keepouts",[])
+                        context["routing_policy"]["mechanical_keepouts"]=list({canonical(x):x for x in [*original_keep,*keep]}.values())
+                    # Callable comes only from bundled executable code, never user JSON.
+                    env_keys=("TEMP","TMP","TMPDIR")
+                    old_env={k:os.environ.get(k) for k in env_keys}
+                    old_temp=tempfile.tempdir
+                    scratch=stage_dir/"_scratch";scratch.mkdir()
+                    try:
+                        for k in env_keys:os.environ[k]=str(scratch)
+                        tempfile.tempdir=str(scratch)
+                        result=importlib.import_module(module).run(staged,context)
+                    finally:
+                        tempfile.tempdir=old_temp
+                        for k,v in old_env.items():
+                            if v is None:os.environ.pop(k,None)
+                            else:os.environ[k]=v
+                    must(isinstance(result,dict),"阶段缺少结构化执行结果")
+                    status=result.get("status")
+                    issues=result.get("issues")
+                    evidence=result.get("evidence")
+                    must(status in ("passed","blocked","needs_review") and isinstance(issues,list) and isinstance(evidence,dict),"阶段返回无效")
+                    must(status!="passed" or (bool(evidence) and not issues),"缺少本阶段实证或仍有未解决问题")
+                    if derived:
+                        evidence["derived_power_policy"]={"scope":"geometry_only_no_electrical_rating",**derived}
+                    measured_stage_feedback(key,result,evidence,policy,source_parts)
+                    status=result["status"];issues=result["issues"]
+                    path=result.get("candidate_index") or result.get("candidate") or staged
+                    candidate=inside(path,stage_dir)
+                    prior_board=inspect_project(current)[2]
+                    files,board=preserved(index,candidate,source_files,source_parts,source_bom)
+                    must(saved_identity(candidate)[0]==source_saved,"阶段变更原生UID、实际封装或全部引脚网络")
+                    protected_scope(key,prior_board,board,current,candidate,evidence)
+                    if key in ("layout","route") and candidate!=staged:
+                        evidence["skill_reports"]=layout_skill.placement(stage_dir,prior_board,board,policy["ground_nets"][0])
+                    unchanged()
+                    must(binding(current)==current_binding,"阶段改写前序候选")
+                    if status=="passed" or ((diagnostic or policy.get("route_engine")=="local") and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
+                        evidence_gate(key,evidence,candidate,board,files,current_binding)
+                    if status=="passed":
+                        if key=="route":
+                            must(any(t=="LINE" and o and o.get("netName") for t,i,o in records(board,"PCB")),"全局布线没有实际LINE")
+                        elif key=="copper":
+                            all_records=list(records(board,"PCB"))
+                            pours={i for t,i,o in all_records if t=="POUR" and o and o.get("netName")}
+                            active=set()
+                            for t,i,o in all_records:
+                                if t=="POURED" and o and isinstance(o.get("pourFill"),list) and o["pourFill"]:
+                                    k=decode(i)
+                                    if isinstance(k,list) and len(k)==2 and k[0]=="POURED" and k[1] in pours:
+                                        active.add(k[1])
+                            must(pours and active==pours,"铺铜定义与渲染缓存需逐ID关联，孤立旧缓存不能通过")
+                        elif key=="release":
+                            # Independent final strict native gate; no cached authority receipt.
+                            final=native_run(candidate,pcb_scope=True,netlist_authority=True)
+                            proof=require_pair(index,candidate,baseline,final,original_source=original)
+                            checks=require_candidate_drc(final)
+                            must(validate(board)["passed"],"最终原生格式验证失败")
+                            unchanged()
+                            must(binding(candidate)==files,"最终候选在制造验收后改变")
+                            dump(stage_dir/"native-final.json",final)
+                            evidence=dict(evidence,native_final=str(stage_dir/"native-final.json"),native_checks=checks)
+                        if key=="release":
+                            # Digital manufacturing evidence is not first-article / user signoff.
+                            must(not issues,"独立制造验收存在未解决问题")
+                    feedback=normalize_feedback(key,result,evidence,known_refs,known_nets)
+                    if derived:
+                        feedback.append(dict(kind="engineering_blocker",source_stage=key,
+                          message="自动功率铜区仅几何诊断；缺额定负载、铜厚/温升、真实电感与敏感区设计依据，需验证后才能签收",
+                          refs=[],nets=sorted(x["net"] for x in derived["power_copper_plan"]),metrics={}))
+                    updates=result.get("policy_updates") or {}
+                    must(isinstance(updates,dict),"阶段规则更新格式无效")
+                    if key=="layout" and (status=="passed" or result.get("diagnostic_safe") is True):
+                        updates=layout_route_updates(updates,evidence,board)
+                    for k,v in updates.items():
+                        must(key=="layout" and k in {"critical_nets","critical_pairs","priority","ground","mechanical_keepouts","route_probe","power_topology"},"未经授权的派生规则更新")
+                        if k in policy_original and policy_original[k]!=v:
+                            if k in ("critical_nets","priority","critical_pairs","mechanical_keepouts") and isinstance(v,list) and isinstance(policy_original[k],list):
+                                v=list({canonical(x):x for x in [*policy_original[k],*v]}.values())
+                            else:
+                                raise ValueError("阶段覆盖用户设计约束: "+k)
+                        must(k not in ("approved","authorization","publish","external_ai","stage_dir","review_receipt","candidate"),"阶段试图覆盖执行权限")
+                        policy[k]=v
+                    recheck_stages()
+                    save_stage(key,title,status,issues,evidence,stage_dir,files,candidate,current_binding,feedback)
+                    if key=="layout" and policy.get("route_engine")=="local" and status in ("passed","needs_review"):
+                        signature=layout_plan_signature(evidence,candidate)
+                        if signature and signature in completed_layout_plans:
+                            prior=completed_layout_plans[signature]
+                            reason="same physical layout and bound route plan as previous completed native diagnostic; do not duplicate native writes"
+                            data.update(state="needs_review",diagnostic=True,stopped_at="layout",
+                                        duplicate_layout=dict(geometry_sha256=signature,previous_round=prior,reason=reason),
+                                        issues=list(dict.fromkeys([*issues,reason])))
+                            progress("重复实际布局及路径，保留已完成同形制造诊断，停止重复原生写入")
+                            dump(manifest_path,data)
+                            break
+                    if status!="passed":
+                        data.update(state=status,issues=issues or ["阶段未获有效验收"],stopped_at=key)
+                        if (diagnostic or (policy.get("route_engine")=="local" and bool(feedback))) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release":
+                            # Safe, isolated downstream evidence collection is never a release or a pass.
+                            diagnostic=True
+                            data["diagnostic"]=True
+                            # Unresolved findings remain in the ledger; downstream is
+                            # evidence gathering in an independent candidate only.
+                            data["diagnostic_continuations"]=data.get("diagnostic_continuations",[])+[key]
+                            progress(f"诊断模式 · {title} 未通过，仅继续收集后续证据")
+                            dump(manifest_path,data)
+                        else:
+                            break
+                    current,current_binding=candidate,files
+                except Exception as error:
+                    audit_error=dict(validation_error=f"{type(error).__name__}: {error}")
+                    if isinstance(result,dict):
+                        try:
+                            canonical(result)
+                            audit_error["unaccepted_stage_result"]=result
+                        except (ValueError,TypeError,OverflowError):
+                            audit_error["unaccepted_result_repr"]=repr(result)[:20000]
+                    save_stage(key,title,"blocked",[f"{type(error).__name__}: {error}"],audit_error,stage_dir,in_files=current_binding,feedback=[dict(kind="evidence_blocker",source_stage=key,message=str(error),refs=[],nets=[],metrics={})])
+                    data.update(state="blocked",issues=[str(error)],stopped_at=key)
+                    break
+            else:
+                recheck_stages()
+                must([s["stage"] for s in data["stages"]]==["preflight",*[k for k,_,_ in STAGES]],"阶段顺序不完整")
+                must(diagnostic or all(s["status"]=="passed" for s in data["stages"]),"阶段未按完整顺序通过")
+                blockers=[r for e in data["stages"] for r in e.get("feedback",[]) if r["kind"] in FEEDBACK_KINDS]
+                if diagnostic or blockers:
+                    data.update(state="needs_review",release_ready=False,issues=[issue for item in data["stages"] for issue in item["issues"]]+[r["message"] for r in blockers]+["质量证据或诊断条件尚未满足，不签发完整流程通过结论。"])
+                else:
+                    data.update(state="ready_for_user_review",release_ready=False,issues=["已通过已实现的阶段门禁；不自动发布，不代表实体板或最终用户批准。"])
+
+        # Retain every round and select best independently bound candidate.  The
+        # source/policy never change; subsequent rounds restart from the clean
+        # source and use only validated findings from the prior round.
+        best=None
+        iteration_index=1
+        iteration_feedback=[]
+        seen=set()
+        stall=0
+        while True:
+            if iteration_index==1:
+                stage_root=run_dir/"stages"
+            else:
+                stage_root=run_dir/"rounds"/f"round-{iteration_index:04d}"/"stages"
+                stage_root.mkdir(parents=True)
+            run_round(iteration_index,iteration_feedback,stage_root)
             unchanged()
             recheck_stages()
-            must(binding(current)==current_binding,"上阶段候选被修改")
-            stage_dir=run_dir/"stages"/f"{count:02d}-{key}"
-            stage_dir.mkdir()
-            clone=stage_dir/"input"
-            copy_project(current.parent,clone)
-            staged=clone/current.name
-            must(binding(staged)==current_binding,"阶段复制不一致")
-            progress(f"完整 Skill · {count}/{len(STAGES)} {title}")
-            layout_policy=dict(policy,ground=policy.get("ground",policy["ground_nets"]))
-            context=dict(stage_dir=stage_dir,policy=json.loads(canonical(layout_policy if key=="layout" else policy)),
-                         rules={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding"}},
-                         layout_benchmark=policy.get("layout_benchmark"),prefer_verified_benchmark=policy.get("prefer_verified_benchmark") is True,
-                         study_snapshot=json.loads(canonical(study_snapshot)),
-                         previous=json.loads(canonical(data["stages"])),previous_evidence=json.loads(canonical(data["stages"])),
-                         source_binding=source_files,index_binding=current_binding,
-                         original_source_binding=original_binding,authorization=dict(AUTH,external_ai=bool(key=="route" and route_api_config_sha256)),diagnostic=bool(diagnostic),
-                         route_api_config_sha256=route_api_config_sha256 if key=="route" else None,
-                         source_index=index,baseline_index=index,session_id=data["session_id"],
-                         native_baseline=json.loads(canonical(baseline)),
-                         routing_policy={k:v for k,v in policy.items() if k in {
-                             "route_engine","route_paths","route_paths_pcb_sha256","critical_nets","critical_pairs","priority","widths","width_mil","clearance_mil","route_layers",
-                             "ground","ground_nets","zones","reserved_corridors","mechanical_keepouts","net_layers","route_probe",
-                             "edge_mil","max_short_segments","max_detour_ratio","max_critical_length_mm","max_critical_vias","defer_ground"}})
-            try:
-                # Callable comes only from bundled executable code, never user JSON.
-                env_keys=("TEMP","TMP","TMPDIR")
-                old_env={k:os.environ.get(k) for k in env_keys}
-                old_temp=tempfile.tempdir
-                scratch=stage_dir/"_scratch";scratch.mkdir()
-                try:
-                    for k in env_keys:os.environ[k]=str(scratch)
-                    tempfile.tempdir=str(scratch)
-                    result=importlib.import_module(module).run(staged,context)
-                finally:
-                    tempfile.tempdir=old_temp
-                    for k,v in old_env.items():
-                        if v is None:os.environ.pop(k,None)
-                        else:os.environ[k]=v
-                must(isinstance(result,dict),"阶段缺少结构化执行结果")
-                status=result.get("status")
-                issues=result.get("issues")
-                evidence=result.get("evidence")
-                must(status in ("passed","blocked","needs_review") and isinstance(issues,list) and isinstance(evidence,dict),"阶段返回无效")
-                must(status!="passed" or (bool(evidence) and not issues),"缺少本阶段实证或仍有未解决问题")
-                path=result.get("candidate_index") or result.get("candidate") or staged
-                candidate=inside(path,stage_dir)
-                prior_board=inspect_project(current)[2]
-                files,board=preserved(index,candidate,source_files,source_parts,source_bom)
-                must(saved_identity(candidate)[0]==source_saved,"阶段变更原生UID、实际封装或全部引脚网络")
-                protected_scope(key,prior_board,board,current,candidate)
-                unchanged()
-                must(binding(current)==current_binding,"阶段改写前序候选")
-                if status=="passed" or (diagnostic and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
-                    evidence_gate(key,evidence,candidate,board,files,current_binding)
-                if status=="passed":
-                    if key=="route":
-                        must(any(t=="LINE" and o and o.get("netName") for t,i,o in records(board,"PCB")),"全局布线没有实际LINE")
-                    elif key=="copper":
-                        all_records=list(records(board,"PCB"))
-                        pours={i for t,i,o in all_records if t=="POUR" and o and o.get("netName")}
-                        active=set()
-                        for t,i,o in all_records:
-                            if t=="POURED" and o and isinstance(o.get("pourFill"),list) and o["pourFill"]:
-                                k=decode(i)
-                                if isinstance(k,list) and len(k)==2 and k[0]=="POURED" and k[1] in pours:
-                                    active.add(k[1])
-                        must(pours and active==pours,"铺铜定义与渲染缓存需逐ID关联，孤立旧缓存不能通过")
-                    elif key=="release":
-                        # Independent final strict native gate; no cached authority receipt.
-                        final=native_run(candidate,pcb_scope=True,netlist_authority=True)
-                        proof=require_pair(index,candidate,baseline,final,original_source=original)
-                        checks=require_candidate_drc(final)
-                        must(validate(board)["passed"],"最终原生格式验证失败")
-                        unchanged()
-                        must(binding(candidate)==files,"最终候选在制造验收后改变")
-                        dump(stage_dir/"native-final.json",final)
-                        evidence=dict(evidence,native_final=str(stage_dir/"native-final.json"),native_checks=checks)
-                    if key=="release":
-                        # Digital manufacturing evidence is not first-article / user signoff.
-                        must(not issues,"独立制造验收存在未解决问题")
-                updates=result.get("policy_updates") or {}
-                must(isinstance(updates,dict),"阶段规则更新格式无效")
-                if key=="layout" and (status=="passed" or result.get("diagnostic_safe") is True):
-                    updates=layout_route_updates(updates,evidence,board)
-                for k,v in updates.items():
-                    must(key=="layout" and k in {"critical_nets","critical_pairs","priority","ground","mechanical_keepouts","route_probe"},"未经授权的派生规则更新")
-                    if k in policy_original and policy_original[k]!=v:
-                        if k in ("critical_nets","priority","critical_pairs","mechanical_keepouts") and isinstance(v,list) and isinstance(policy_original[k],list):
-                            v=list({canonical(x):x for x in [*policy_original[k],*v]}.values())
-                        else:
-                            raise ValueError("阶段覆盖用户设计约束: "+k)
-                    must(k not in ("approved","authorization","publish","external_ai","stage_dir","review_receipt","candidate"),"阶段试图覆盖执行权限")
-                    policy[k]=v
-                recheck_stages()
-                save_stage(key,title,status,issues,evidence,stage_dir,files,candidate,current_binding)
-                if status!="passed":
-                    data.update(state=status,issues=issues or ["阶段未获有效验收"],stopped_at=key)
-                    if diagnostic and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release":
-                        # Unresolved findings remain in the ledger; downstream is
-                        # evidence gathering in an independent candidate only.
-                        data["diagnostic_continuations"]=data.get("diagnostic_continuations",[])+[key]
-                        progress(f"诊断模式 · {title} 未通过，仅继续收集后续证据")
-                        dump(manifest_path,data)
-                    else:
-                        break
-                current,current_binding=candidate,files
-            except Exception as error:
-                save_stage(key,title,"blocked",[f"{type(error).__name__}: {error}"],{},stage_dir,in_files=current_binding)
-                data.update(state="blocked",issues=[str(error)],stopped_at=key)
-                break
-        else:
-            recheck_stages()
-            must([s["stage"] for s in data["stages"]]==["preflight",*[k for k,_,_ in STAGES]],"阶段顺序不完整")
-            must(diagnostic or all(s["status"]=="passed" for s in data["stages"]),"阶段未按完整顺序通过")
-            if diagnostic:
-                data.update(state="needs_review",release_ready=False,issues=["诊断模式不签发完整流程通过结论，须重新严格执行。"])
+            stages=data["stages"]
+            feedback=[item for s in stages for item in s.get("feedback",[])]
+            signature=geometry_signature(data["candidate"]) if data["candidate"] else None
+            ranking=iteration_rank(stages)
+            previous_signature=None
+            if complete_native_round(stages):
+                layout=next(s for s in stages if s["stage"]=="layout")
+                previous_signature=layout_plan_signature(layout.get("evidence",{}),layout.get("candidate"))
+                if previous_signature:completed_layout_plans.setdefault(previous_signature,iteration_index)
+            repeated=signature is not None and signature in seen
+            if signature:seen.add(signature)
+            snapshot=dict(round=iteration_index,rank=ranking,geometry_sha256=signature,
+                          state=data["state"],candidate=data["candidate"],diagnostic=data["diagnostic"],
+                          issues=list(dict.fromkeys([i for e in stages for i in e.get("issues",[])]+list(data["issues"]))),stopped_at=data.get("stopped_at"),feedback=feedback,
+                          diagnostic_continuations=list(data.get("diagnostic_continuations",[])),derived_power_policy=data.get("derived_power_policy"),
+                          stages=[dict(stage=s["stage"],status=s["status"],report_sha256=s["report_sha256"],candidate=s.get("candidate")) for s in stages],
+                          stage_root=str(stage_root),completed_layout_plan_sha256=previous_signature,
+                          duplicate_layout=data.get("duplicate_layout"))
+            if best is None or material_improvement(ranking,best["rank"]) or data["state"]=="ready_for_user_review":
+                best=dict(snapshot,stage_data=list(stages));stall=0
+            else:stall+=1
+            retry=[r for r in feedback if r["kind"]=="retryable_geometry"]
+            if data["state"]=="ready_for_user_review":
+                reason="all implemented stage gates passed"
+            elif data.get("duplicate_layout"):
+                reason=data["duplicate_layout"]["reason"]
+            elif policy_original.get("route_engine")!="local":
+                reason="explicit route/API/traditional policy cannot authorize a changed bound layout"
+            elif any(r["kind"]=="engineering_blocker" for r in feedback) and not initial_diagnostic:
+                reason="engineering prerequisite blocks normal optimization"
+            elif not retry:
+                reason="no executable geometry correction; engineering or evidence blocker remains"
+            elif repeated:
+                reason="same physical candidate repeated; no progress"
+            elif stall>=3:
+                reason="three distinct attempts without material gate/geometry score improvement"
             else:
-                data.update(state="ready_for_user_review",release_ready=False,issues=["已通过已实现的阶段门禁；不自动发布，不代表实体板或最终用户批准。"])
+                reason=None
+            snapshot["stop_reason"]=reason
+            snapshot["no_progress_streak"]=stall
+            data["rounds"].append(snapshot)
+            data["best_round"]=best["round"]
+            data["candidate"]=best["candidate"]
+            data["iteration_stop_reason"]=reason
+            dump(manifest_path,data)
+            if reason:break
+            # Only actionable geometry feeds the next solver. Engineering
+            # and evidence blockers stay in the immutable round ledger.
+            iteration_feedback=retry
+            iteration_index+=1
+        if best is not None:
+            data.update(stages=best["stage_data"],candidate=best["candidate"],best_round=best["round"],
+                        state=best["state"],diagnostic=best["diagnostic"],issues=best["issues"],
+                        stopped_at=best.get("stopped_at"),diagnostic_continuations=best["diagnostic_continuations"],derived_power_policy=best.get("derived_power_policy"))
+            if data["state"]!="ready_for_user_review":
+                data["issues"]=list(dict.fromkeys(data["issues"]+["联合优化停止: "+reason]))
         unchanged()
         recheck_stages()
     except Exception as error:
@@ -421,7 +830,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 save_stage("preflight","源工程预检","blocked",[str(error)],{},run_dir/"stages"/"00-preflight",in_files=source_files)
             except Exception:
                 pass
-        data.update(state="blocked",issues=[f"{type(error).__name__}: {error}"],stopped_at="preflight" if not data["stages"] else data["stages"][-1]["stage"])
+        data.update(state="blocked",candidate=None,issues=[f"{type(error).__name__}: {error}"],stopped_at="preflight" if not data["stages"] else data["stages"][-1]["stage"])
     data["finished_utc"]=now()
     data["stage_pass_count"]=sum(s["status"]=="passed" for s in data["stages"])
     data["stage_required_count"]=len(STAGES)+1

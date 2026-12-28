@@ -4,9 +4,8 @@ No EDA/model: responses are explicit fixtures using real request/template protoc
 from pathlib import Path
 from types import SimpleNamespace as NS
 import argparse,json,hashlib,uuid,sys,tempfile,traceback
-p=argparse.ArgumentParser();p.add_argument("--app",default=str(Path(__file__).resolve().parents[1]/"app" if (Path(__file__).resolve().parents[1]/"app").is_dir() else Path(__file__).resolve().parents[1]));opts=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument("--app",required=True);opts=p.parse_args()
 APP=Path(opts.app).resolve(strict=True);ROOT=Path(__file__).resolve().parent/".artifacts"/("wrapper-"+uuid.uuid4().hex[:12]);ROOT.mkdir(parents=True)
-tempfile.tempdir=str(ROOT)
 sys.path.insert(0,str(APP))
 import study_feedback as sf,dot_flow_runtime as f,dot_bridge as b
 from transaction import binding

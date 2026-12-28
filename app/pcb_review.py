@@ -127,12 +127,12 @@ def review(index, before=None, protect=(), ground=("GND",), *, drc=False,pcb_sco
         raise ValueError("--protect requires --before")
     index, files, board, pages = inspect_project(index)
     root = Path(__file__).resolve().parent.parent/"skills"
-    scripts = root/"pcb-schematic-layout"/"scripts"
+    from layout_skill import SCRIPTS as scripts
     refs = scripts.parent/"references"
-    sources = [root/s/"SKILL.md" for s in ("pcb", "pcb-lint", "pcb-schematic-layout")]
+    sources = [root/s/"SKILL.md" for s in ("pcb", "pcb-lint")]+[scripts.parent/"SKILL.md"]
     sources += [refs/"acceptance.md", refs/"review-guidance.md"]
     sources += [scripts/(s+".py") for s in (*TOOLS, "composition", "cluster_review", "teardrop_cam")]
-    hashes = {p.relative_to(root).as_posix():sha(p) for p in sources}
+    hashes = {p.relative_to(root if p.is_relative_to(root) else scripts.parent.parent).as_posix():sha(p) for p in sources}
     blockers, gaps = [], []
     result = dict(design_files=files, skills=hashes, blockers=blockers, incomplete=gaps,
                   pages={}, release_ready=False, unverified=["ERC", "DRC", "CAM", "visual", "assembly"])
@@ -234,7 +234,7 @@ def review(index, before=None, protect=(), ground=("GND",), *, drc=False,pcb_sco
         "review", ("incomplete" if gaps else "blocked" if blockers else "review") if drc else "unverified"]))
     if binding(index) != files or (before and binding(old) != old_files):
         raise ValueError("project changed during review")
-    if any(sha(p) != hashes[p.relative_to(root).as_posix()] for p in sources):
+    if any(sha(p) != hashes[p.relative_to(root if p.is_relative_to(root) else scripts.parent.parent).as_posix()] for p in sources):
         raise ValueError("skill changed during review")
     result["status"] = "blocked" if blockers else "incomplete" if gaps else "review"
     return result

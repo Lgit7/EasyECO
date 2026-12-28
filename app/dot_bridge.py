@@ -307,7 +307,7 @@ def _timestamp():
 def _command(request_path, response_path, stage):
     return (
         f"请使用当前 Dot 调用子智能体处理 EasyECO 的{STAGES[stage]}任务。"
-        f"读取 connected computer 电脑上的任务文件：{request_path}。"
+        f"读取 已连接电脑上的任务文件：{request_path}。"
         "按其 PCB Skill、数据及 result_schema 评估，只返回结构化方案，不修改原工程、"
         "不调用无关服务，也不要生成批准/签名/验收通过的假证据。"
         "把完整 response_template 的元数据原样保留，用真实 result 替换其中的空对象，"

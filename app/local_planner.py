@@ -13,12 +13,26 @@ def branches(m,p):
     result=[]
     for n in m['nets']:
         pads=[a for a in m['refs'] if a['net']==n]
-        group=[pads.pop(0)]
-        while pads:
-            dist,i,k=min((math.dist(a['center'],b['center']),i,k) for i,a in enumerate(group) for k,b in enumerate(pads))
-            a,b=group[i],pads.pop(k)
-            group.append(b)
-            result.append((a,b,dist))
+        # Preserve physically meaningful critical endpoint edges before the
+        # remaining generic minimum-spanning tree. Avoid cycles but do not
+        # silently replace the critical return loop with arbitrary first/last pins.
+        nodes={tuple(key(a)):a for a in pads}
+        parent={k:k for k in nodes}
+        def find(x):
+            while x!=parent[x]:x=parent[x]
+            return x
+        def join(x,y):
+            a,b=find(x),find(y)
+            if a==b:return False
+            parent[b]=a;return True
+        for q in p.get('critical_pairs',[]):
+            if q['net']!=n:continue
+            x,y=tuple(q['from']),tuple(q['to'])
+            if x in nodes and y in nodes and join(x,y):
+                a,b=nodes[x],nodes[y];result.append((a,b,math.dist(a['center'],b['center'])))
+        edges=sorted((math.dist(a['center'],b['center']),x,y) for i,(x,a) in enumerate(nodes.items()) for y,b in list(nodes.items())[i+1:])
+        for length,x,y in edges:
+            if join(x,y):result.append((nodes[x],nodes[y],length))
     if not 0<len(result)<=512:raise ValueError('local planner supports 1..512 branches')
     return result
 
@@ -46,7 +60,10 @@ def grid(m,p,edges,attempt):
         x,y=a['center'];u,v=b['center'];n=a['net']
         if not all(left<=xx<=right and bottom<=yy<=top for xx,yy in ((x,y),(u,v))):
             raise ValueError('pad center outside rectangular board')
-        rows.append([1,nums[n],x-ox,oy-y,u-ox,oy-v,mask(a),mask(b),p['widths'].get(n,p['width_mil'])*MM/2])
+        allowed=sum(1<<(i-1) for i in p['net_layers'].get(n,[1,2]))
+        am,bm=mask(a)&allowed,mask(b)&allowed
+        if not am or not bm:raise ValueError('net layer policy cannot contact endpoint '+str((n,key(a),key(b))))
+        rows.append([1,nums[n],x-ox,oy-y,u-ox,oy-v,am,bm,p['widths'].get(n,p['width_mil'])*MM/2,allowed])
     data=''.join(' '.join(map(str,row))+'\n' for row in rows)
     result=subprocess.run([str(Path(__file__).with_name('LocalGrid.exe'))],input=data,
         text=True,capture_output=True,check=True,timeout=100,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -157,14 +174,20 @@ def solve(m,policy,attempts=5):
     q=normalize_policy(dict(policy,route_engine='specified',route_paths=[],critical_pairs=targets_without_tags(targets),
         critical_nets=m['nets']),m)
     edges=branches(m,q)
+    priority_edges={(a['net'],tuple(sorted((tuple(a['from']),tuple(a['to']))))):i for i,a in enumerate(targets)}
     def rank(edge):
         a,b,length=edge
-        return (length>3,a['net'] not in priority,length,m['counts'][a['net']])
+        idx=priority_edges.get((a['net'],tuple(sorted((tuple(key(a)),tuple(key(b)))))))
+        # Power/critical exact edges first, then nets with selected roles, before
+        # unrelated short links. Sorting by net length alone starved hot loops.
+        return (idx is None,idx if idx is not None else 100000,a['net'] not in priority,length,m['counts'][a['net']])
     edges.sort(key=rank)
     log=[]
     for attempt in range(attempts):
         row={'round':attempt+1}
         log.append(row)
+        from task_feedback import progress
+        progress(f"路径搜索 {attempt+1}/{attempts} · {len(edges)} 条连接")
         paths,failed=grid(m,q,edges,attempt)
         if failed:
             row['unrouted']=[(a['net'],key(a),key(b)) for a,b,_ in failed]
@@ -277,9 +300,12 @@ def compare(candidates,policy,pairs,context,stage,feedback):
     import sys
     ranked=[]
     def trial(c,number):
-        if c['issues'] or not c['trial_paths'] or any(t['status']!='geometry_trial' for t in c['trial_paths']):
+        if c['issues'] or not c['trial_paths']:
             c['route_screen']={'error':'placement or branch trial incomplete'}
             return
+        # The preliminary same-layer branch trial can fail through congestion.
+        # Full two-layer exact route compilation may resolve this and must be
+        # attempted, not preemptively filtered out.
         try:
             index=Path(c['candidate'])
             print('EASYECO_PROGRESS 本地整板试布 · 方案 '+str(number),file=sys.stderr,flush=True)
@@ -291,25 +317,81 @@ def compare(candidates,policy,pairs,context,stage,feedback):
             keep=layout_route_updates(dict(mechanical_keepouts=[v['corridor'] for v in c['mechanical'].values()]),
                 dict(candidates=[c],selected=c['candidate']),m['pcb'])['mechanical_keepouts']
             q['mechanical_keepouts']=q.get('mechanical_keepouts',[])+keep
+            if policy.get('keepout_plan'):
+                from power_copper import derive_route_keepouts
+                q['mechanical_keepouts']+=derive_route_keepouts(index,policy)
             q['critical_pairs']=pairs
+            q['critical_nets']=list(dict.fromkeys(q.get('critical_nets',[])+[p['net'] for p in pairs]))
             result=solve(m,q,4)
             rows=result.pop('paths')
             if binding(index)!=m['files']:raise ValueError('layout changed during planning')
             c['route_screen']=result
             if rows:
                 save(stage/f'plan-{number}.json',dict(pcb_sha256=c['pcb_sha256'],paths=rows))
-                ranked.append((result['score']+.1*c['study_cost'],number,c,rows))
+                # Measure the actual selected route for every required power pair.
+                chains=result['attempts'][-1].get('critical_chains',[])
+                bypair={(x['net'],tuple(sorted((tuple(x['from']),tuple(x['to']))))):x['route_length_mm'] for x in chains}
+                required=[];weighted=0.;worst=0.
+                for x in c.get('power_quality',{}).get('rows',[]):
+                    k=(x['net'],tuple(sorted((tuple(x['from']),tuple(x['to'])))))
+                    val=bypair.get(k)
+                    if x['mandatory']:
+                        status='missing_actual_chain' if val is None else 'span' if x['direct_mm']>x['budget_mm'] else 'detour' if val>x['budget_mm']*1.5 else 'ok'
+                        required.append(dict(role=x['role'],net=x['net'],**{'from':x['from'],'to':x['to']},status=status,length_mm=val,budget_mm=x['budget_mm']))
+                    if val is not None:
+                        weighted+=x['weight']*val
+                        if x['mandatory']:worst=max(worst,val/max(.01,x['budget_mm']))
+                result['power_actual']={'chains':required,'mandatory_failures':sum(a['status']!='ok' for a in required),'weighted_pair_mm':weighted,'worst_ratio':worst}
+                ranked.append((objective(c),number,c,rows))
         except (OSError,SubprocessError,ValueError,KeyError) as exc:
             c['route_screen']={'error':str(exc)}
+    def objective(c):
+        screen=c.get('route_screen',{})
+        if screen.get('score') is not None:
+            power=screen.get('power_actual',{})
+            alignment=c.get('visual_alignment',{})
+            rows=alignment.get('groups',[])
+            defects=sum(g.get('cost') is None or g.get('alignment_spread_mm',0)>1.0 or g.get('direction_mismatch',0)>1e-9 for g in rows)
+            # Only real valid routes are ranked. Hard power failures precede
+            # the measured number of poorly aligned banks. This makes the
+            # feedback actionable rather than burying it in total line length.
+            return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),round(screen['score']+.1*c['study_cost'],2))
+        failed=sum(p['status']!='geometry_trial' for p in c['trial_paths'])
+        attempts=screen.get('attempts',[])
+        return (1,len(c['issues']),len(c.get('power_quality',{}).get('mandatory_failures',[])),failed,min((len(a.get('unrouted',[]))+len(a.get('errors',[])) for a in attempts),default=100000),round(c['study_cost'],2))
     for i,c in enumerate(candidates,1):trial(c,i)
-    reference=min(ranked)[2] if ranked else min(candidates,key=lambda c:(len(c['issues']),c['study_cost']))
-    try:
-        improved=feedback(reference)
-        if improved:
+    # Finite strictly descending search. Never replace a verified route with an estimate.
+    history=[]
+    while True:
+        reference=min(candidates,key=objective)
+        prior=objective(reference)
+        row=dict(source=reference['pcb_sha256'],objective=prior,attempted=[])
+        history.append(row)
+        if prior[0]==0 and reference.get('power_quality',{}).get('rows') and reference.get('route_screen',{}).get('power_actual',{}).get('mandatory_failures',1)==0 and prior[2]==0:
+            row['decision']='all actual mandatory power geometry chains meet local envelope screen; stop local search, remaining copper/reference/thermal/native gates required'
+            save(stage/'joint-search.json',history)
+            break
+        improved_any=False
+        # Evaluate at most six genuinely distinct local alternatives at one
+        # neighborhood (group alternatives emitted first), not a nominal
+        # unlimited loop. A later pipeline retry can shift seed/constraint focus.
+        for i,improved in enumerate(feedback(reference)):
+            if i>=6:
+                row['untried_reason']='remaining neighborhood beyond local trial budget; not a proven global optimum'
+                break
             candidates.append(improved)
             trial(improved,len(candidates))
-    except (ValueError,RuntimeError) as exc:
-        reference['feedback_error']=str(exc)
+            value=objective(improved)
+            row['attempted'].append(dict(pcb=improved['pcb_sha256'],objective=value,moved=improved['moved']))
+            if value<prior:
+                row['decision']='improved actual power/route objective'
+                improved_any=True
+                break
+        if not improved_any:
+            row['decision']='no meaningful improvement in evaluated group/endpoint neighborhood; retain candidate, not global optimum' if ranked else 'no feasible route in evaluated neighborhood'
+            save(stage/'joint-search.json',history)
+            break
+        save(stage/'joint-search.json',history)
     if not ranked:return None
     _,i,winner,rows=min(ranked)
     winner['local_plan']=dict(route_paths_pcb_sha256=winner['pcb_sha256'],route_paths=rows)

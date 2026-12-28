@@ -23,7 +23,11 @@ def run_cli(script, work, *args):
     command = [sys.executable,"-B",script,*args]
     result = subprocess.run(command, cwd=work, capture_output=True, timeout=60)
     data = result.stderr if result.returncode == 2 else result.stdout
-    return result.returncode, decode(data.decode("utf-8"))
+    try:
+        return result.returncode, decode(data.decode("utf-8"))
+    except ValueError as exc:
+        detail=(result.stderr or result.stdout).decode("utf8",errors="replace")
+        raise ValueError(f"回放子任务 {args[0]} 未返回有效 JSON，退出码 {result.returncode}。\n{detail}") from exc
 
 
 def exercise(case, intent, script, work):
@@ -57,12 +61,12 @@ def exercise(case, intent, script, work):
     if code or data["changes"] != {"1":["GND","TX"],"2":["TX","GND"]}:
         return False, "wrong swap or preflight failure"
     plan = review/"proposal.json"
-    code, result = run_cli(script,work,"apply",INDEX,plan,work/"candidate","--preview")
-    if code or not result["preview"]:
-        return False, "preview failed"
-    code, check = run_cli(script,work,"verify",INDEX,result["project"],plan)
-    return (code == 0 and check["passed"] and not check["bom_changes"]
-            and check["schematic_observed"] == {"1":"TX","2":"GND"}), check["schematic_observed"]
+    # A recorded intent grants no approval. Exercise proposal generation
+    # and read-only preflight without applying or fabricating credentials.
+    code, result = run_cli(script,work,"preflight",INDEX,plan)
+    return code == 0 and result.get("passed") is True, dict(
+        scope="仅核对提案与离线预检，未批准或执行换脚", changes=data["changes"],
+        preflight=result.get("passed"), issues=result.get("issues",[]))
 
 
 def replay(decisions, script):
@@ -72,7 +76,9 @@ def replay(decisions, script):
     if not isinstance(answers,dict) or set(answers) != {t["id"] for t in tasks}:
         raise ValueError("provide one decision for every task")
     rows = []
-    for task in tasks:
+    from task_feedback import progress
+    for step,task in enumerate(tasks,1):
+        progress(f"回放决策 {step}/{len(tasks)} · {task['id']}")
         case = task["id"]
         with TemporaryDirectory() as folder:
             passed, evidence = exercise(case,answers[case],script,Path(folder))

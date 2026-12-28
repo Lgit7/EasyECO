@@ -228,7 +228,7 @@ def actual_gap_check(m,tracks):
     return result
 
 def native_preflight(pcb):
-    root=APP.parent/'skills'/'pcb-schematic-layout'/'scripts'
+    from layout_skill import SCRIPTS as root
     sys.path.insert(0,str(root))
     import board_preflight
     return board_preflight.run(pcb,None,None)

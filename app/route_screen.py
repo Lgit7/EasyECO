@@ -15,7 +15,15 @@ from transaction import binding
 
 def screen(index, width, clearance):
     index, files, board, _ = inspect_project(index)
-    groups = bounds(Document(board, "PCB"), read(board)["parts"])
+    from edit import geometry
+    from task_feedback import restrictions, progress
+    doc = Document(board, "PCB")
+    parts = read(board)["parts"]
+    issues = restrictions(parts, sorted({t for _,t,i,o in doc.rows if o and geometry(t,o)}))
+    if issues:
+        return dict(status="unsupported", issues=issues, native_checked=False)
+    groups = bounds(doc, parts)
+    total = sum(bool(n and n!="NC" and len(p)==2) for n,p in groups.items())
     candidates, blocked = {}, []
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp) / board.name
@@ -24,6 +32,9 @@ def screen(index, width, clearance):
         for net, pads in sorted(groups.items()):
             if not net or net == "NC" or len(pads) != 2:
                 continue
+            step = len(candidates)+len(blocked)+1
+            if step==1 or step%10==0 or step==total:
+                progress(f"双焊盘网络筛查 {step}/{total} · {net}")
             shutil.copyfile(board, scratch)
             try:
                 result = edit_board(scratch, "route", [net], width, clearance)

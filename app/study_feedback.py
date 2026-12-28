@@ -12,7 +12,7 @@ def rank(result):
             sum(x["review"] for x in result["study_review"]),result["via_count"],result["length_mm"])
 
 def run(pcb,args,attempt):
-    if getattr(args,"dot_wait",False) and getattr(args,"dot_max_revisions",0):
+    if getattr(args,"dot_wait",False) and (getattr(args,"dot_max_revisions",0) or getattr(args,"dot_until_minutes",0)):
         return dot_rework(pcb,args,attempt)
     visual=getattr(args,"visual_rework",False)
     if visual and not (args.mode=="route" and args.skill_plan=="global" and args.geometry_preview and getattr(args,"use_ai",False)):
@@ -80,7 +80,8 @@ def _picked(result):
     policy=result.get("ai_policy",{})
     idx=policy.get("review",{}).get("index",0)
     metrics=result.get("metrics",[])
-    return metrics[idx] if type(idx) is int and 0<=idx<len(metrics) else {}
+    if type(idx) is not int:return {}
+    return next((row for i,row in enumerate(metrics) if row.get("index",i)==idx),{})
 
 
 def _pin_cost(result):
@@ -97,13 +98,36 @@ def _quality(result,mode,critical_names=()):
         critical=[selected.get("critical",{}).get(n,float("inf")) for n in critical_names]
         if any(not __import__("math").isfinite(v) for v in critical):
             raise ValueError("Missing prior critical-net geometry")
-        return (len(selected.get("narrow",[])),round(sum(critical),3),
+        trials=selected.get("branch_trials",[])
+        return (sum(t['status']!='geometry_trial' for t in trials),len(selected.get("narrow",[])),
+                round(sum(t.get('length_mm') or 0 for t in trials),3),round(sum(critical),3),
                 round(max(critical,default=0),3),pin_sum,pin_max,
                 round(float(selected.get("hpwl_mm",result.get("after_mil",0)*.0254)),3))
     return (int(result.get("clearance_hits",0)),len(result.get("failed",[])),
             bool(result.get("audit_failures")),int(result.get("right_angles",0)),
             len(selected.get("narrow",[])),pin_sum,pin_max,
             round(float(result.get("length_mm",0)),3),int(result.get("via_count",0)))
+
+
+def _material_improvement(candidate,best,mode):
+    """Ignore via-only reductions and sub-tolerance numeric jitter in V3."""
+    if best is None:return True
+    discrete=2 if mode=="place" else 5
+    for i,(new,old) in enumerate(zip(candidate,best)):
+        if new==old:continue
+        if new>old:return False
+        if i<discrete:return True
+        # Physical distances must improve by >=0.1 mm or 0.5%, whichever
+        # is larger, at the first differing objective. Compare to the
+        # retained best, so small cumulative changes can eventually count.
+        return old-new>=max(.1,abs(old)*.005)-1e-9
+    return False
+
+
+def _candidate_failures(value):
+    return [dict(index=row.get("index"),name=str(row.get("name",""))[:120],
+                 reason=str(row.get("reason",""))[:400])
+            for row in (value or [])[:3] if isinstance(row,dict)]
 
 
 def _compact_feedback(result,mode,key,reason):
@@ -120,9 +144,12 @@ def _compact_feedback(result,mode,key,reason):
                    review=policy.get("review",{}).get("note","")[:1200],
                    audit=policy.get("audit",{}).get("note","")[:1200],
                    warnings=result.get("limitations","")[:1500],
+                   branch_trials=picked.get("branch_trials",[])[:32],
                    narrow=picked.get("narrow",[])[:64],
                    critical=sorted(picked.get("critical",{}).items(),key=lambda row:-row[1])[:16],
                    pin_pairs=sorted(result.get("pin_pairs",[]),key=lambda row:-row["mm"])[:12])
+    failures=_candidate_failures(policy.get("candidate_failures",result.get("candidate_failures",[])))
+    if failures:feedback["candidate_failures"]=failures
     if mode=="route":
         feedback.update(failed=result.get("failed",[])[:64],
                         clearance_hits=result.get("clearance_hits"),
@@ -144,8 +171,12 @@ def dot_rework(pcb,args,attempt):
     import json
     import dot_flow_runtime as flow
     from dot_bridge import DotBridgeError
-    revisions=args.dot_max_revisions
-    if (type(revisions) is not int or revisions not in (1,2) or not args.geometry_preview
+    revisions=getattr(args,"dot_max_revisions",0)
+    until=getattr(args,"dot_until_minutes",0)
+    continuous=bool(until)
+    if (type(revisions) is not int or type(until) is not int
+            or (continuous and (until not in (-1,30,60,120) or revisions))
+            or (not continuous and revisions not in (1,2)) or not args.geometry_preview
             or not getattr(args,"use_ai",False) or not getattr(args,"skill_plan",None)
             or args.mode not in ("place","route") or getattr(args,"approved_ai",None)
             or getattr(args,"visual_rework",False)):
@@ -157,11 +188,22 @@ def dot_rework(pcb,args,attempt):
     feedback={}
     previous_plan=None
     seen=set()
+    no_progress_streak=0
     last_reason="No candidate"
     source_bytes=pcb.read_bytes()
     with TemporaryDirectory() as folder:
         trial=Path(folder)/pcb.name
-        for round_no in range(1,revisions+2):
+        import itertools
+        for round_no in (itertools.count(1) if continuous else range(1,revisions+2)):
+            # At round boundaries, enforce current session/deadline before
+            # doing any more local scratch work. V1/V2 remains unchanged.
+            if continuous and flow._ACTIVE is not None:
+                try:flow._ACTIVE.verify()
+                except DotBridgeError as exc:
+                    state=getattr(exc,"terminal_state",None)
+                    if best is None or state not in ("cancelled","timeout"):raise
+                    last_reason=str(exc);flow.finish(state,last_reason);break
+            prior_best=best
             trial.write_bytes(source_bytes)
             opts=copy(args)
             opts.targets=list(args.targets)
@@ -174,12 +216,19 @@ def dot_rework(pcb,args,attempt):
                     feedback=feedback,previous_plan=previous_plan),ensure_ascii=False)
                 opts.previous_plan=previous_plan
                 opts.focus=feedback.get("focus",[])
-            print(f"EASYECO_PROGRESS Dot bounded round {round_no}/{revisions+1}",file=sys.stderr,flush=True)
+            if continuous:
+                print(f"EASYECO_PROGRESS Dot 反馈优化 · 第 {round_no} 轮",file=sys.stderr,flush=True)
+            else:
+                print(f"EASYECO_PROGRESS Dot bounded round {round_no}/{revisions+1}",file=sys.stderr,flush=True)
             try:
                 result=attempt(trial,opts)
-            except DotBridgeError:
-                # Cancellation, expiry, invalid or tampered bindings are
-                # terminal, never trigger another job or a fallback backend.
+            except DotBridgeError as exc:
+                # V3 may retain the previously recorded best on cancellation
+                # or timeout only. Integrity/invalid-response failures are
+                # terminal errors without a potentially stale preview.
+                state=getattr(exc,"terminal_state",None)
+                if continuous and best is not None and state in ("cancelled","timeout"):
+                    last_reason=str(exc);flow.finish(state,last_reason);break
                 raise
             except ValueError as exc:
                 last_reason=str(exc)[:1000]
@@ -201,17 +250,33 @@ def dot_rework(pcb,args,attempt):
                 feedback=dict(reason=last_reason,local_error=True,board_mm=lock_board,
                               review=actual.get("review",{}).get("note","")[:1200],
                               note="Local candidate evaluation failed; no geometry/audit is claimed")
+                failures=_candidate_failures(getattr(opts,"ai_candidate_failures",[]) or actual.get("candidate_failures",[]))
+                if failures:feedback["candidate_failures"]=failures
                 # If no actual work stage was accepted, stop; a preflight
                 # failure cannot authorize a new Dot plan.
                 # Identical local failure on successive rounds constitutes
                 # no evidence of progress. Do not spend the remaining jobs.
                 no_progress=bool(rounds and rounds[-1]["feedback"].get("local_error")
                                  and rounds[-1]["feedback"].get("reason")==last_reason)
-                can_retry=started and not no_progress and round_no<=revisions
+                if continuous:
+                    no_progress_streak+=1
+                    feedback.update(material_progress=False,no_progress_streak=no_progress_streak)
+                    can_retry=started and (not no_progress if until==-1 else no_progress_streak<flow.MAX_NO_PROGRESS)
+                    if until==-1 and no_progress:
+                        last_reason="连续返回相同的本地执行错误，无法生成新几何："+last_reason
+                    elif until!=-1 and no_progress_streak>=flow.MAX_NO_PROGRESS:
+                        last_reason=f"Continuous preview stopped after {no_progress_streak} consecutive rounds without material progress: {last_reason}"
+                else:
+                    can_retry=started and not no_progress and round_no<=revisions
                 summary=best[4] if best else None
                 if not started and best is None:raise
-                row=flow.record_round(accepted=False,feedback=feedback,
-                                      best_candidate=summary,continue_rework=can_retry)
+                try:
+                    row=flow.record_round(accepted=False,feedback=feedback,
+                                          best_candidate=summary,continue_rework=can_retry)
+                except DotBridgeError as exc:
+                    state=getattr(exc,"terminal_state",None)
+                    if not continuous or best is None or state not in ("cancelled","timeout"):raise
+                    last_reason=str(exc);flow.finish(state,last_reason);break
                 rounds.append(row)
                 if can_retry:continue
                 break
@@ -233,6 +298,8 @@ def dot_rework(pcb,args,attempt):
             progress_key=key[:-1] if args.mode=="route" else key
             best_key=(best[0][:-1] if args.mode=="route" else best[0]) if best else None
             worsened=best_key is not None and progress_key>=best_key
+            material_progress=(not board_changed and not repeated and bool(geom)
+                               and _material_improvement(progress_key,best_key,args.mode))
             # Revision can never waive a negative independent response or any
             # physical route issue. For layout, existing preview warnings
             # still block the usual approval path.
@@ -242,18 +309,40 @@ def dot_rework(pcb,args,attempt):
                         or result.get("right_angles") or result.get("audit_failures")))
             local_bad=bool(result.get("limitations"))
             accepted=bool(review.get("revise") is False and not route_bad and not local_bad
-                          and geom and not repeated and not worsened and not board_changed)
+                          and geom and not repeated and not worsened and not board_changed
+                          and (not continuous or material_progress))
             reason=("Round independently reviewed and local preview checks satisfied" if accepted else
                     "Board size changed from frozen frame; do not promote" if board_changed else
-                    "No objective improvement or repeated geometry" if repeated or worsened else
+                    "No objective improvement or repeated geometry" if repeated or worsened or (continuous and not material_progress) else
                     "Independent review, routing audit or local preview constraints rejected this round")
             feedback,summary=_compact_feedback(result,args.mode,key,reason)
-            if not board_changed and not repeated and (best is None or progress_key<best_key):
+            failures=_candidate_failures(policy.get("candidate_failures",result.get("candidate_failures",[])))
+            if failures:result["candidate_failures"]=failures
+            if not board_changed and not repeated and ((continuous and material_progress)
+                    or (not continuous and (best is None or progress_key<best_key))):
                 best=(key,result,opts,trial.read_bytes(),summary,round_no)
             previous_plan=policy.get("plan")
-            can_retry=not accepted and not repeated and not worsened and not board_changed and round_no<=revisions
-            row=flow.record_round(accepted=accepted,feedback=feedback,best_candidate=best[4] if best else None,
-                                  continue_rework=can_retry)
+            if continuous:
+                no_progress_streak=0 if material_progress else no_progress_streak+1
+                feedback.update(material_progress=material_progress,no_progress_streak=no_progress_streak)
+                can_retry=not accepted and (not repeated and not board_changed if until==-1 else no_progress_streak<flow.MAX_NO_PROGRESS)
+                if until==-1 and (repeated or board_changed):
+                    reason="重复提交相同几何或改变冻结板框，无法继续本次优化"
+                    feedback["reason"]=reason
+                elif until!=-1 and no_progress_streak>=flow.MAX_NO_PROGRESS:
+                    reason=f"Continuous preview stopped after {no_progress_streak} consecutive rounds without material progress: {reason}"
+                    feedback["reason"]=reason
+            else:
+                can_retry=not accepted and not repeated and not worsened and not board_changed and round_no<=revisions
+            try:
+                row=flow.record_round(accepted=accepted,feedback=feedback,best_candidate=best[4] if best else None,
+                                      continue_rework=can_retry)
+            except DotBridgeError as exc:
+                state=getattr(exc,"terminal_state",None)
+                if not continuous or prior_best is None or state not in ("cancelled","timeout"):raise
+                # Do not retain geometry computed after the last successful
+                # local round recording when cancellation/expiry intervenes.
+                best=prior_best;last_reason=str(exc);flow.finish(state,last_reason);break
             rounds.append(row)
             last_reason=reason
             if accepted:
@@ -276,6 +365,7 @@ def dot_rework(pcb,args,attempt):
         # Return the best actual snapshot for inspection, never policy usable
         # to replay the rejected result as an approved engineering copy.
         result.pop("ai_policy",None)
-        result["limitations"]=(result.get("limitations","")+"; bounded Dot rework rejected; read-only best candidate").strip("; ")
+        label="continuous" if continuous else "bounded"
+        result["limitations"]=(result.get("limitations","")+f"; {label} Dot rework rejected; read-only best candidate").strip("; ")
     pcb.write_bytes(data)
     return result

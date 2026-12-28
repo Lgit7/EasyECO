@@ -120,6 +120,8 @@ def main():
     design.add_argument("--dot-wait-seconds",type=int,default=1800,help="bounded local preview wait")
     design.add_argument("--dot-max-revisions",type=int,choices=[0,1,2],default=0,
                         help="explicit Dot preview revision authorization; 0 preserves V1 workflow")
+    design.add_argument("--dot-until-minutes",type=int,choices=[-1,0,30,60,120],default=0,
+                        help="explicit continuous Dot preview total minutes; 0 preserves V1/V2; mutually exclusive with fixed revisions")
     design.add_argument("--dot-binding-sha",help="locally captured source identity SHA256 for the approved preview")
     design.add_argument("--skill-plan",choices=["local","global"])
     design.add_argument("--geometry-preview",action="store_true")
@@ -195,16 +197,23 @@ def main():
             return int(not result["available"])
         if args.action == "design":
             from design_flow import execute
-            if args.dot_max_revisions and not (args.dot_wait and args.geometry_preview and args.use_ai
+            if args.dot_until_minutes and args.dot_max_revisions:
+                raise ValueError("V2 and V3 authorizations are mutually exclusive")
+            if (args.dot_max_revisions or args.dot_until_minutes) and not (args.dot_wait and args.geometry_preview and args.use_ai
                     and args.mode in ("place","route") and args.skill_plan and not args.reviewed_plan):
                 raise ValueError("Dot revisions require explicitly authorized AI layout/route read-only preview")
             if getattr(args,"dot_wait",False):
                 import re
-                if not args.geometry_preview or not args.use_ai or not 1<=args.dot_wait_seconds<=1800 or not re.fullmatch(r"[0-9a-f]{64}",args.dot_binding_sha or ""):
+                valid_time=(args.dot_wait_seconds==1800 if args.dot_until_minutes==-1 else args.dot_wait_seconds==args.dot_until_minutes*60 if args.dot_until_minutes
+                            else 1<=args.dot_wait_seconds<=1800)
+                if not args.geometry_preview or not args.use_ai or not valid_time or not re.fullmatch(r"[0-9a-f]{64}",args.dot_binding_sha or ""):
                     raise ValueError("Dot 持续等待只支持用户确认过的只读预览，最长30分钟")
                 import ai_service
                 if ai_service.load().get("mode")!="dot":
                     raise ValueError("Dot 持续等待不能用于其它 AI 模式")
+                if args.dot_until_minutes:
+                    from dot_flow_runtime import begin_continuous
+                    begin_continuous(args.dot_until_minutes)
             result = execute(args)
             if args.geometry_preview:
                 if getattr(args,"dot_wait",False):
@@ -288,7 +297,8 @@ def main():
         if getattr(args,"dot_wait",False):
             from dot_flow_runtime import finish
             detail=str(exc)
-            state="cancelled" if "已取消" in detail else "timeout" if "超时" in detail else "failed"
+            terminal_state=getattr(exc,"terminal_state",None) if getattr(args,"dot_until_minutes",0) else None
+            state=terminal_state or ("cancelled" if "已取消" in detail else "timeout" if "超时" in detail else "failed")
             finish(state,detail[:1200])
         try:
             from dot_bridge import DotPending

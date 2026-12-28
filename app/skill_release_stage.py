@@ -91,7 +91,11 @@ def native_export(index,files,board,pages,stage):
     native_netlist=dict(source=raw.pop('source'),layout=raw.pop('layout'))
     write_new(root/'native-netlists.json',native_netlist)
     saved,fallback=saved_netlist(board,index)
-    try:exports=compare_exports(native_netlist['source'],native_netlist['layout'],saved)
+    try:
+        from native_authority import reconcile
+        exports=reconcile(index,**native_netlist)
+        for ref,atoms in exports["embedded_vias"].items():
+            saved[ref]["pins"]={k:v for k,v in saved[ref]["pins"].items() if k not in atoms}
     except Exception as exc:exports=dict(error=str(exc),coverage_differences=coverage_differences(native_netlist['layout'],saved))
     exports['embedded_device_fallback']=fallback
     try:
@@ -102,7 +106,7 @@ def native_export(index,files,board,pages,stage):
     pad_errors=[]
     if not isinstance(padmap,list) or not padmap:pad_errors.append('missing authoritative component pad map')
     else:
-        known=read(index)['parts'];mapped={q['ref']:q for q in padmap}
+        known=saved;mapped={q['ref']:q for q in padmap}
         if len(mapped)!=len(padmap) or set(mapped)!=set(known):pad_errors.append('native pin map identity mismatch')
         for ref in set(mapped)&set(known):
             part=known[ref];pins={str(q['pin']):q.get('net') or '' for q in mapped[ref]['pads']}
@@ -210,6 +214,51 @@ def cam_face_preview(cam,root,dest):
         return out
     finally:sys.path.remove(str(root/'scripts'))
 
+def verified_pad_geometry(board,padmap,*,allow_slots=False):
+    """Bind native API pad identity, location and layer to source plating.
+    Do not join via a layer-12 pad unless proved to be a concentric round PTH.
+    Slots have a separate strict CAM adapter, offset/special/NPTH are blockers.
+    """
+    import math
+    parts=read(board)['parts'];visual,_=collect_visual(board,parts)
+    if visual['omitted'] or visual['missing_footprints']:raise ValueError('unknown exact physical pad geometry')
+    physical={}
+    for p in visual['pads']:
+        key=(p.get('ref'),str(p.get('pin')))
+        physical.setdefault(key,[]).append(p)
+    result={}
+    for c in padmap:
+        for p in c['pads']:
+            key=(c['ref'],str(p['pin']));ps=physical.get(key,[])
+            if len(ps)!=1 or key in result:raise ValueError('ambiguous saved/native pad identity '+str(key))
+            q=ps[0];inst=q['instance'];x=q['x'];y=q['y']
+            if inst['layer']==2:y=-y
+            a=math.radians(inst['angle']);px=inst['x']+x*math.cos(a)-y*math.sin(a);py=inst['y']+x*math.sin(a)+y*math.cos(a)
+            if math.hypot(px-p['x'],py-p['y'])*.0254>.003:raise ValueError('saved/native pad centre/mirror mismatch '+str(key))
+            if (p.get('net') or '')!=(q.get('net') or ''):raise ValueError('saved/native physical pad net mismatch '+str(key))
+            h=q.get('hole')
+            if h:
+                if q.get('plated') is not True:raise ValueError('unplated pad cannot join layers '+str(key))
+                if h.get('dx') or h.get('dy'):raise ValueError('offset plated hole requires exact adapter '+str(key))
+                if p['layer']!=12 or q['layer']!=12 or min(h['width'],h['height'])<=0:raise ValueError('layer or hole geometry mismatch '+str(key))
+                if h.get('type')=='ROUND' and abs(h['width']-h['height'])<=.001:
+                    result[key]=dict(plated=True,hole_mm=h['width']*.0254,kind='round',center_mm=(px*.0254,py*.0254))
+                elif allow_slots and h.get('type')=='SLOT' and inst['layer']==1 and abs(h['width']-h['height'])>.001:
+                    small,big=sorted((h['width'],h['height']))
+                    theta=math.radians(inst['angle']+q['angle']+h['relative_angle']+(90 if h['height']>h['width'] else 0))
+                    off=(big-small)*.0254/2.;xy=(px*.0254,py*.0254)
+                    ends=tuple((xy[0]+sign*off*math.cos(theta),xy[1]+sign*off*math.sin(theta)) for sign in (-1,1))
+                    result[key]=dict(plated=True,kind='slot',hole_mm=small*.0254,center_mm=xy,ends_mm=ends)
+                else:raise ValueError('G85 slot or unsupported shaped hole requires separate exact CAM proof '+str(key))
+            else:
+                if p['layer'] not in (1,2) or q['layer'] not in (1,2):raise ValueError('unproved multilayer pad cannot join layers '+str(key))
+                # Source pad may use layer-1 footprint on a mirrored instance.
+                if p['layer']!=inst['layer']:raise ValueError('native/saved SMD side mismatch '+str(key))
+                result[key]=dict(plated=False,hole_mm=None,kind='smd',center_mm=(px*.0254,py*.0254))
+    if set(result)!=set(physical):raise ValueError('saved/native physical pad inventory differs')
+    return result
+
+
 def cam_connectivity(board,cam,padmap,root):
     """Independent algorithmic CAM copper/drill graph for supported through-hole stack.
 
@@ -228,6 +277,7 @@ def cam_connectivity(board,cam,padmap,root):
         from teardrop_cam import parse
         from teardrop_review import rows,members
         live=rows(board)
+        pad_geometry=verified_pad_geometry(board,padmap)
         def geom(data):
             result=Polygon()
             for pos,group in groupby(parse(data),key=lambda x:x[0]):
@@ -273,28 +323,39 @@ def cam_connectivity(board,cam,padmap,root):
         for t,k,b in records(board,'PCB'):
             if t=='VIA':
                 if b.get('viaType','NORMAL')!='NORMAL' or b.get('unusedInnerLayers') or b.get('startLayer') or b.get('endLayer'):raise ValueError('blind/buried via unsupported')
-                expected_pth.append((b['centerX']*.0254,b['centerY']*.0254,k,'via'))
+                if b.get('holeDiameter',0)<=0 or b.get('viaDiameter',0)<=b['holeDiameter']:raise ValueError('invalid native via hole/annulus')
+                expected_pth.append((b['centerX']*.0254,b['centerY']*.0254,k,'via',b['holeDiameter']*.0254))
                 anchors.append((k,b.get('netName') or '',b['centerX']*.0254,b['centerY']*.0254,list(copper)))
         for c in padmap:
             for p in c['pads']:
                 name=c['ref']+'.'+str(p['pin']);net=p.get('net') or '';x=p['x']*.0254;y=p['y']*.0254;l=p['layer'];ls=list(copper) if l==12 else [l]
-                if l==12:expected_pth.append((x,y,name,'pad'))
+                q=pad_geometry[c['ref'],str(p['pin'])]
+                if l==12:expected_pth.append((x,y,name,'pad',q['hole_mm']))
                 if not set(ls)<=set(copper):issues['unknown_pad_layer'].append(name);continue
                 anchors.append((name,net,x,y,ls));mapped[name]=net
         # Real drill coordinate matching; duplicate files are deduplicated only
         # when diameter and position match exactly. Distinct ambiguous hits fail.
-        for x,y,name,kind in expected_pth:
-            h=[q for q in pth if math.hypot(q[0]-x,q[1]-y)<=.003]
-            if len(h)!=1:issues['missing_or_ambiguous_pth'].append([name,x,y,len(h)])
+        for x,y,name,kind,diameter in expected_pth:
+            h=[q for q in pth if math.hypot(q[0]-x,q[1]-y)<=.003 and abs(q[2]-diameter)<=.003]
+            if len(h)!=1:issues['missing_or_ambiguous_pth'].append([name,x,y,diameter,len(h)])
         for x,y,d in pth:
-            matched=[q for q in expected_pth if math.hypot(q[0]-x,q[1]-y)<=.003]
-            if len(matched)!=1:issues['unexpected_pth'].append([x,y,d,len(matched)])
-            p=Point(x,y);ls=[]
+            matched=[q for q in expected_pth if math.hypot(q[0]-x,q[1]-y)<=.003 and abs(q[4]-d)<=.003]
+            if len(matched)!=1:
+                issues['unexpected_pth'].append([x,y,d,len(matched)])
+                continue
+            if any(math.hypot(x-a,y-b)<(d+c)/2 for a,b,c in npth):
+                issues['plated_nonplated_drill_overlap'].append([x,y,d]);continue
+            pt=Point(x,y);ls=[];complete=True;r=d/2+.015
             for l in copper:
-                q=hits(l,p)
-                if len(q)!=1:issues['pth_copper_missing_or_ambiguous'].append([x,y,l,len(q)])
+                q=hits(l,pt)
+                if len(q)!=1:
+                    issues['pth_copper_missing_or_ambiguous'].append([x,y,l,len(q)]);complete=False
+                elif not all(copper[l][q[0][1]].covers(Point(x+r*math.cos(i*math.pi/8),y+r*math.sin(i*math.pi/8))) for i in range(16)):
+                    issues['pth_annulus_unproved'].append([x,y,d,l]);complete=False
                 else:ls.extend(q)
-            for a in ls[1:]:join(ls[0],a)
+            # A missing/mismatched barrel is not a conductive graph edge.
+            if complete and len(ls)==len(copper):
+                for a in ls[1:]:join(ls[0],a)
         roots=defaultdict(list);by_net=defaultdict(set)
         for name,net,x,y,ls in anchors:
             near=[]
@@ -314,8 +375,117 @@ def cam_connectivity(board,cam,padmap,root):
         for x,y,d in npth:
             for l,arr in copper.items():
                 if any(arr[i].intersects(Point(x,y).buffer(d/2-.001)) for i in trees[l].query(Point(x,y).buffer(d/2))):issues['npth_copper_overlap'].append([l,x,y,d])
-        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),scope='CAM geometry graph through-hole metric profile; no impedance, dielectric, solderability or independent signature')
+        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
     finally:sys.path.remove(str(root/'scripts'))
+
+def match_all_drills(expected_round,expected_slots,actual_round,actual_slots,tolerance=.004):
+    # A single manufactured hole cannot prove two source objects. No extra,
+    # ambiguous, misplated, missing or wrong-diameter barrel is silently used.
+    import math
+    remaining=list(actual_round);round_map={}
+    for name,x,y,d in expected_round:
+        matches=[j for j,(a,b,c) in enumerate(remaining) if math.hypot(a-x,b-y)<tolerance and abs(c-d)<tolerance]
+        if name in round_map or len(matches)!=1:raise ValueError('unmatched/ambiguous plated round drill '+name)
+        round_map[name]=remaining.pop(matches[0])
+    if remaining:raise ValueError('unmapped actual plated round drill')
+    remaining_slots=list(actual_slots);slot_map={}
+    for name,(a,b),d in expected_slots:
+        matches=[j for j,(u,v,w) in enumerate(remaining_slots) if abs(w-d)<tolerance and min(max(math.dist(a,u),math.dist(b,v)),max(math.dist(a,v),math.dist(b,u)))<tolerance]
+        if name in slot_map or len(matches)!=1:raise ValueError('unmatched/ambiguous G85 plated slot '+name)
+        slot_map[name]=remaining_slots.pop(matches[0])
+    if remaining_slots:raise ValueError('unmapped actual plated slot')
+    return round_map,slot_map
+
+def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
+    """Fresh slot-aware physical graph proof, never fallback-by-assertion.
+    Independently bind the exact native capture/pad map and source hole
+    definitions to every actual Excellon drill and full saved copper graph.
+    Rotated slots are only supported on the documented top-side through-hole
+    subset; unknown/unplated/offset geometry and unsupported drill files block.
+    """
+    from collections import defaultdict
+    import math
+    from pcb_review import inspect_project
+    from native_authority import embedded_vias
+    from native import records
+    from skill_copper_stage import cam_capture,region_model,drill_points
+    from shapely.geometry import Point,LineString
+    idx,files,pcb,_=inspect_project(index)
+    cam=Path(cam);board=Path(board);padmap_file=Path(padmap_file)
+    if pcb.resolve()!=board.resolve() or receipt.get('design_files')!=files or receipt.get('pcb_sha256')!=sha(board) or receipt.get('gerber_sha256')!=sha(cam) or receipt.get('pad_map_sha256')!=sha(padmap_file):
+        raise ValueError('stale slot-aware native/CAM/physical pad-map binding')
+    padmap=json.loads(padmap_file.read_text('utf8'))
+    if receipt.get('component_count')!=len(padmap) or receipt.get('pad_count')!=sum(len(c['pads']) for c in padmap):raise ValueError('native receipt pad/component coverage mismatch')
+    geom=verified_pad_geometry(board,padmap,allow_slots=True)
+    expected_slots=[(r+'_'+p,v['ends_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='slot']
+    if not expected_slots:raise ValueError('slot graph adapter requires actual source plated slot')
+    expected_round=[(r+'_'+p,*v['center_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='round']
+    saved,_=saved_netlist(board,idx);exported={}
+    for c in padmap:
+        ref=c['ref'];pins={str(p['pin']):p.get('net') or '' for p in c['pads']}
+        if ref in exported or ref not in saved or len(pins)!=len(c['pads']):raise ValueError('ambiguous native physical component identity')
+        if any(saved[ref]['pins'].get(k)!=n for k,n in pins.items()):raise ValueError('native physical component pin net mismatch '+ref)
+        exported[ref]={'pins':pins}
+    if set(saved)!=set(exported):raise ValueError('saved/native component inventory mismatch')
+    embedded=embedded_vias(idx,saved,exported)
+    source_vias=[]
+    for t,i,v in records(board,'PCB'):
+        if t!='VIA':continue
+        if v.get('viaType','NORMAL')!='NORMAL' or v.get('unusedInnerLayers') or v.get('startLayer') or v.get('endLayer') or not 0<v.get('holeDiameter',0)<v.get('viaDiameter',0):
+            raise ValueError('unsupported native plated via '+i)
+        source_vias.append(('via:'+i,v['centerX']*.0254,v['centerY']*.0254,v['holeDiameter']*.0254))
+    for ref,atoms in embedded.items():
+        part=saved[ref]
+        if part['layerId']!=1:raise ValueError('mirrored embedded via requires separate exact proof '+ref)
+        a=math.radians(part['angle'])
+        for name,atom in atoms.items():
+            v=atom['via'];dx,dy=v['centerX'],v['centerY']
+            if v.get('unusedInnerLayers') or v.get('startLayer') or v.get('endLayer'):raise ValueError('unsupported embedded plated via '+name)
+            source_vias.append(('embedded:'+ref+'.'+name,(part['x']+dx*math.cos(a)-dy*math.sin(a))*.0254,(part['y']+dx*math.sin(a)+dy*math.cos(a))*.0254,v['holeDiameter']*.0254))
+    expected_round+=source_vias
+    with zipfile.ZipFile(cam) as z:
+        names=[n for n in z.namelist() if n.lower().endswith('.drl')]
+        allowed={'Drill_PTH_Through.DRL','Drill_PTH_Through_Via.DRL'}
+        if len(set(names))!=len(names) or not {'Drill_PTH_Through.DRL'}<=set(names) or not set(names)<=allowed:
+            raise ValueError('unknown NPTH/other drill profile needs a separate complete slot-aware adapter')
+        sl=[];rh=drill_points(z.read('Drill_PTH_Through.DRL'),sl)
+        rounds,slots=match_all_drills(expected_round,expected_slots,rh,sl)
+        if 'Drill_PTH_Through_Via.DRL' in names:
+            vslots=[];vr=drill_points(z.read('Drill_PTH_Through_Via.DRL'),vslots)
+            if vslots:raise ValueError('supplemental via file contains an unexpected slot')
+            vrmap,_=match_all_drills(source_vias,[],vr,[])
+            if vrmap!={name:rounds[name] for name,*_ in source_vias}:raise ValueError('supplemental plated via drill inventory differs from main file')
+    model,outline=region_model(board)
+    graph,copper,_,_=cam_capture(idx,cam,policy,outline)
+    # The independent physical proof must span the complete same source and
+    # actual copper. No topology success if a count or full graph is missing.
+    if set(copper)!={1,2} or graph.get('probe_pins')!=len(geom) or graph.get('components')!=len(saved) or graph.get('plated_holes')!=len(rounds) or graph.get('via_count')!=len(source_vias) or graph.get('embedded_vias')!=sum(map(len,embedded.values())):
+        raise ValueError('slot-aware CAM full pad/hole/via coverage mismatch')
+    slotgraph=graph.get('plated_slots',{})
+    def cs(m):return {k:(tuple(sorted(tuple(x) for x in val[:2])),val[2]) for k,val in m.items()}
+    if cs(slotgraph)!=cs(slots):raise ValueError('slot-aware CAM graph did not bind every exact plated slot')
+    for name,(x,y,d) in rounds.items():
+        if not all(g.covers(Point(x,y).buffer(d/2+.015,quad_segs=16)) for g in copper.values()):
+            raise ValueError('actual plated round annulus not covered on both sides '+name)
+    for name,(a,b,d) in slots.items():
+        if not all(g.covers(LineString([a,b]).buffer(d/2+.015,quad_segs=16)) for g in copper.values()):
+            raise ValueError('actual plated slot annulus not covered on both sides '+name)
+    # Data errors are blockers, real graph issues stay explicit findings.
+    findings={}
+    if 'shorts' not in graph or 'splits' not in graph or set(graph.get('orphan_area_mm2',{}))!={'1','2'}:
+        raise ValueError('incomplete actual slot-aware graph result')
+    if graph['shorts']:findings['cross_net_or_unnamed_shared_root']=graph['shorts']
+    if graph['splits']:findings['split_nets']=graph['splits']
+    floating={l:v for l,v in graph['orphan_area_mm2'].items() if type(v) not in (int,float) or not math.isfinite(v) or v<0 or v>1e-8}
+    if floating:findings['unanchored_copper_area_mm2']=floating
+    if graph.get('ground_pads',0)>0 and graph.get('ground_root_count')!=1:findings['ground_roots']=graph.get('ground_root_count')
+    if binding(idx)!=files or sha(cam)!=receipt['gerber_sha256'] or sha(board)!=receipt['pcb_sha256'] or sha(padmap_file)!=receipt['pad_map_sha256']:
+        raise ValueError('slot-aware evidence changed during proof')
+    return dict(graph,pcb_sha256=sha(board),gerber_sha256=sha(cam),pad_map_sha256=sha(padmap_file),
+                component_pad_anchors=len(geom),native_pth_expected=len(rounds)+len(slots),actual_plated_drills=len(rounds)+len(slots),actual_npth_drills=0,
+                source_round_drills=rounds,source_slot_drills=slots,issues=findings,
+                scope='fresh independent slot-aware topology proof; source plating/geometry, exact native pad map, actual full Excellon and both-side annulus graph; no electrical return, thermal, visual or manufacturing approval')
+
 
 def run(index:Path,context:dict)->dict:
     issues=[];evidence={}
@@ -349,7 +519,22 @@ def run(index:Path,context:dict)->dict:
         try:
             evidence['cam_connectivity']=cam_connectivity(board,cam,json.loads((evidence_dir/'native-component-pad-map.json').read_text('utf8')),root)
             if evidence['cam_connectivity']['issues']:issues.append('actual CAM copper/drill graph findings')
-        except Exception as exc:issues.append('CAM copper/drill graph unsupported: '+str(exc))
+        except Exception as exc:
+            if 'G85' not in str(exc):
+                issues.append('CAM copper/drill graph unsupported: '+str(exc))
+            else:
+                # Fresh release capture, not a reused copper-stage score. Only
+                # a fully bound source/native/Excellon/annulus graph can clear
+                # this one specific unsupported-slot topology check.
+                evidence['round_cam_scope_blocker']=str(exc)
+                try:
+                    graph=slot_cam_connectivity(index,board,cam,evidence_dir/'native-component-pad-map.json',receipt,context.get('policy',{}))
+                    evidence['slot_cam_check']=graph
+                    evidence['cam_connectivity']=graph
+                    if graph['issues']:issues.append('actual slot-aware CAM copper/drill graph findings')
+                except Exception as error:
+                    issues.append('CAM copper/drill graph unsupported: '+str(exc))
+                    issues.append('slot CAM verification unavailable: '+str(error))
         # Must not accept a user-provided boolean/JSON as a reviewer identity.
         # Same-revision independent CAM graph (pads, plated/NPTH drill, shorts/opens,
         # islands, return paths), all four teardrop contact dispositions, actual
@@ -359,5 +544,14 @@ def run(index:Path,context:dict)->dict:
                    'independent blind reviewer decision required; automated export is not approval']
         if binding(index)!=files or sha(cam)!=receipt['gerber_sha256']:raise ValueError('evidence changed during review')
         hard=bool(not report['summary']['clean'] or report['flylines']!=0 or report['pad_map_errors'])
-        return dict(status='blocked' if hard else 'needs_review',issues=issues,evidence=evidence,index=str(index))
+        feedback=[]
+        def fb(kind,message,metrics=None):feedback.append(dict(kind=kind,source_stage='release',message=message,refs=[],nets=[],metrics=metrics or {}))
+        if report.get('results',{}).get('sch'):fb('engineering_blocker','Native schematic findings remain; source engineering review required.')
+        if report['flylines'] not in (0,None) or report.get('summary',{}).get('pcb'):fb('retryable_geometry','Native PCB connectivity/DRC findings in the exact reopened candidate.',{'flylines':report['flylines'],'pcb':report.get('summary',{}).get('pcb',{})})
+        if report.get('pad_map_errors') or 'cam_connectivity' not in evidence:fb('evidence_blocker','Independent exact pad, plating, drill or CAM graph proof incomplete.')
+        if evidence.get('cam_connectivity',{}).get('issues'):fb('retryable_geometry','Actual same-revision CAM graph findings.',{'categories':list(evidence['cam_connectivity']['issues'])})
+        rem={k:v['overlap_mm2'] for k,v in evidence.get('both_side_legend',{}).items() if v['overlap_mm2']>1e-8}
+        if rem:fb('retryable_geometry','Actual Gerber silk/mask intersections remain.',rem)
+        fb('evidence_blocker','Independent visual/assembly, four contact classes and blind manufacturing reviewer remain necessary.')
+        return dict(status='blocked' if hard else 'needs_review',issues=issues,evidence=evidence,index=str(index),feedback=feedback)
     except Exception as e:return dict(status='blocked',issues=issues+[str(e)],evidence=evidence)

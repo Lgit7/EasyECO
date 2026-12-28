@@ -12,7 +12,7 @@ def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
 def skill_dir(context):
-    root=Path(Path(__file__).resolve().parent.parent/'skills/pcb-schematic-layout').resolve(strict=True)
+    from layout_skill import ROOT as root
     if not (root/'SKILL.md').is_file(): raise ValueError('PCB Skill unavailable')
     return root
 
@@ -237,6 +237,27 @@ def optimize_silk(index,board,files,stage,root,cam=None):
     out=dict(candidate_index=str(dest),input_pcb_sha256=sha(board),candidate_pcb_sha256=sha(target),changed_designators=len(changes),baseline_envelope_intersections=before,remaining_envelope_intersections=sum(x.get('overlap_bbox_mil2',1)>0 for x in audit),under6mil_or_unresolved=sum(x.get('gap_mil',0)<6 for x in audit),audit=audit,scope='provisional native ATTR geometry only; real CAM re-export and reviewer required')
     return out
 
+def contact_feedback(rows,parts,counts):
+    # Only exact known component designator/pin pairs can identify an owner.
+    # A via/native track ID, ambiguous dotted name or unrecognized target is
+    # still preserved in contact telemetry; never send it as a component ref.
+    known=defaultdict(set)
+    nets=set()
+    for ref,part in parts.items():
+        for pin,net in part.get('pins',{}).items():
+            known[ref+'.'+str(pin)].add(ref)
+            if net:nets.add(net)
+    owners=set();used_nets=set();contacts=[]
+    for row in rows:
+        target=row.get('target');kind=row.get('kind');net=row.get('net')
+        if kind in ('SMD','PTH') and isinstance(target,str):
+            owner=known.get(target,set())
+            if len(owner)==1:owners.update(owner)
+        if isinstance(net,str) and net in nets:used_nets.add(net)
+        contacts.append({k:row.get(k) for k in ('kind','target','track','net','reason')})
+    return sorted(owners),sorted(used_nets),dict(counts=counts,unresolved_contacts=contacts)
+
+
 def run(index:Path,context:dict)->dict:
     issues=[];evidence={}
     try:
@@ -256,33 +277,143 @@ def run(index:Path,context:dict)->dict:
         native=evidence['teardrop_review'].get('result',{})
         from skill_study_evidence import teardrop_coverage
         evidence['teardrop_coverage']=teardrop_coverage(board,inv,native)
-        if evidence['teardrop_coverage']['active_or_complex_copper_records']:
-            issues.append('active/complex copper: isolated via teardrop trial is unsupported; do not call on this completed copper candidate')
-        elif evidence['teardrop_coverage']['isolated_via_trial_possible_to_screen']:
-            issues.append('bounded +5V/VEE via trial may be screened only on a separately copied pre-pour board; not a full four-class disposition')
         if native.get('issues'):issues.append('existing native teardrop references or geometry require repair')
-        if inv['candidates'] and not native.get('total'):issues.append('real candidate contacts exist but native TEARDROP count is zero; no documented native generation API')
-        # No guessed polygons, no count-based acceptance. Four-class actual contact ledger mandatory.
-        issues += ['teardrop per-contact decisions/API-coordinate alignment and same-revision before/after CAM proof required',
-                   'actual manufacturing silk/spacing/assembly view and independent ownership assessment required']
-        evidence['manual_actions']=['The independent via trial is a narrow pre-pour experiment only: no active copper, no blanket application after the copper stage. Existing two-layer +5V/VEE, DRC and CAM gates must still pass. Use a manual full four-class ledger for the actual post-pour candidate.','Open an independently copied candidate in native EasyEDA; review every contact/width transition against pad/via geometry before adding genuine teardrops','Rebuild affected copper and save/reopen, export matching native before/after CAM and positional map, then run teardrop_release_gate.py on the complete independently frozen manifest','Review actual both-side font strokes, board-edge crop, mask/drill and assembly clearances plus pad ownership; use local layout/assembly evidence and independent reviewer, never approve by screenshot alone']
+        # Actual physical copper and independent visual judgments, not a count
+        # or a self-signed acceptance. Try the safe additive subset on a copy.
+        issues += ['independent per-contact and actual both-side assembly/ownership review required',
+                   'independent blind release reviewer required']
+        evidence['manual_actions']=['Unresolved contact rows remain explicitly unresolved; do not promote a planned shape or a zero-count ledger to manufacturing acceptance.',
+            'Review actual both-side silky glyphs, board-edge, drill, assembly and real power return paths; never approve by screenshot, count or native DRC alone.']
         if binding(index)!=files:raise ValueError('input changed during finish review')
-        candidate=None
-        if context.get('authorization',{}).get('operate_copies') is True and context.get('stage_dir'):
+        candidate=None;feedback=[]
+        def fb(kind,message,refs=(),nets=(),metrics=None):
+            feedback.append(dict(kind=kind,source_stage='finish',message=message,refs=list(refs),nets=list(nets),metrics=metrics or {}))
+        auth=context.get('authorization',{})
+        if auth.get('operate_copies') is True and auth.get('native') is True and auth.get('native_offline') is True and auth.get('publish') is False and context.get('stage_dir'):
             try:
+                from skill_finish_exec import capture_binding,plan,verify_delta,rebuild_teardrop_copper
+                from skill_release_stage import native_export,both_side_legend
+                from skill_teardrop_stage import write_candidate
+                import uuid
+                stage=Path(context['stage_dir']).resolve(strict=True);policy=context.get('policy',{})
                 prior=context.get('previous',[])
-                cam=None
-                if prior and prior[-1].get('stage')=='copper':
-                    if prior[-1]['output_binding']!=files:raise ValueError('stale copper mask evidence')
-                    cam=Path(context['stage_dir']).parent/'03-copper'/'after-copper.zip'
-                    if not cam.is_file():raise ValueError('missing same-run mask export')
-                candidate=optimize_silk(index,board,files,Path(context['stage_dir']).resolve(strict=True),root,cam)
-                if cam:candidate['mask_sha256']=sha(cam)
-                evidence['silk_candidate']=candidate
-            except Exception as exc:issues.append('bounded silk optimization blocked: '+str(exc))
+                prev=prior[-1] if prior else None
+                cam=None;proof=None
+                if prev and prev.get('stage')=='copper':
+                    pe=prev.get('evidence',{});pc=pe.get('post_gerber',{})
+                    if prev.get('output_binding')!=files or pe.get('candidate_binding')!=files:
+                        raise ValueError('stale preceding copper candidate')
+                    if pc.get('path') and pc.get('sha256'):
+                        cam=Path(pc['path']).resolve(strict=True)
+                        proof=dict(design_files=files,pcb_sha256=sha(board),gerber_sha256=pc['sha256'])
+                        capture_binding(index,cam,proof)
+                if cam is None:
+                    cam,br,proof,brdir=native_export(index,files,board,pages,stage)
+                    capture_binding(index,cam,proof)
+                evidence['finish_input_capture']=proof
+                evidence['before_legend']=both_side_legend(cam,root)
+                planned,ledger=plan(index,cam,policy,inv,proof)
+                evidence['contact_dispositions']=ledger
+                silk=optimize_silk(index,board,files,stage,root,cam)
+                silk['mask_sha256']=sha(cam)
+                evidence['silk_candidate']=silk
+                silk_index=Path(silk['candidate_index'])
+                evidence['teardrop_attempts']=[]
+                class NativeTearFailure(ValueError):
+                    def __init__(self,message,ids=()):
+                        super().__init__(message);self.ids=set(ids)
+                def verify(working,items,repour=()):
+                    w,wb,wboard,wpages=inspect_project(working)
+                    ac,report,receipt,artifact=native_export(w,wb,wboard,wpages,stage)
+                    actual=report.get('results',{}).get('pcb',{})
+                    attempt=dict(candidate=str(w),artifact_dir=str(artifact),planned=len(items),native_drc=actual,flylines=report.get('flylines'),capture=receipt,cache_changes=repour)
+                    evidence['teardrop_attempts'].append(attempt)
+                    if actual.get('state')!='passed' or actual.get('failedItems')!=0 or actual.get('totalCount')!=0 or actual.get('violations')!=[]:
+                        # Only real violations identifying planned new tears can
+                        # shrink the next attempt. Missing IDs, other errors, or
+                        # zero progress are not a retry license.
+                        ids={x['id'] for x in items};bad=set()
+                        violations=actual.get('violations') or []
+                        if actual.get('failedItems')==0 and actual.get('totalCount')==len(violations) and violations:
+                            for v in violations:
+                                hit=ids.intersection((v.get('obj1'),v.get('obj2')))
+                                if not hit:bad.clear();break
+                                bad.update(hit)
+                        raise NativeTearFailure('fresh native PCB DRC not clean',bad)
+                    if report.get('flylines')!=0 or report.get('pad_map_errors') or not report.get('summary',{}).get('unchanged_readback'):
+                        raise ValueError('fresh native netlist/geometry readback not clean')
+                    comparison=verify_delta(index,w,cam,ac,items,policy,proof,receipt,silk_index=silk_index,repour=repour)
+                    after=both_side_legend(ac,root)
+                    if any(after[k]['overlap_mm2']>evidence['before_legend'][k]['overlap_mm2']+1e-7 for k in after):
+                        raise ValueError('silk candidate worsens actual Gerber mask intersections')
+                    tears=script(root,'teardrop_review',wboard,ac)
+                    if tears.get('exit')!=0 or tears.get('result',{}).get('cam_checked',0)<len(items):
+                        raise ValueError('native TEARDROP actual manufacturing coverage not demonstrated')
+                    attempt['verified_physical_subset']=True
+                    return w,wb,wboard,receipt,artifact,comparison,after,tears
+                selected=None;remaining=list(planned)
+                if planned:
+                    # First actually rebuild the affected copper on the new
+                    # teardrop candidate. All cache changes must come from
+                    # native rebuild; the final exact revision is freshly
+                    # opened and compared to the original manufacturing graph.
+                    try:
+                        full=write_candidate(silk_index,stage/('teardrop-candidate-'+uuid.uuid4().hex),remaining)
+                        rebuilt,changes=rebuild_teardrop_copper(full,stage/('teardrop-rebuilt-'+uuid.uuid4().hex),stage)
+                        selected=verify(rebuilt,remaining,changes)
+                    except Exception as err:evidence['teardrop_repour_rejected']=str(err)
+                if selected is None:
+                    # If native repour cannot be scoped/proved, try a pure
+                    # additive candidate. Remove precisely the new objects
+                    # named in real DRC violations, retaining the best proven
+                    # subset; do not apply failed output or fabricate coverage.
+                    while remaining:
+                        try:
+                            work=write_candidate(silk_index,stage/('teardrop-subset-'+uuid.uuid4().hex),remaining)
+                            selected=verify(work,remaining)
+                            break
+                        except NativeTearFailure as err:
+                            if not err.ids:break
+                            next_items=[it for it in remaining if it['id'] not in err.ids]
+                            if len(next_items)==len(remaining):break
+                            for row in ledger['contact_ledger']:
+                                if row.get('id') in err.ids:row.update(decision='unresolved',reason='native DRC identified this added object; repour required or revise local routing')
+                            remaining=next_items
+                        except Exception as err:evidence['teardrop_trial_rejected']=str(err);break
+                    if selected is None:selected=verify(silk_index,[])
+                w,wb,wboard,receipt,artifact,comparison,after,tears=selected
+                verified=set(item['id'] for item in comparison['teardrop_created'])
+                for row in ledger['contact_ledger']:
+                    if row.get('id') in verified:row.update(decision='verified_actual_added_copper',reason='fresh native DRC and CAM actual additive shape verified; independent release review pending')
+                    elif row['decision']=='planned_not_verified':row.update(decision='unresolved',reason='provisional candidate not independently verified by native/CAM')
+                ledger['counts']=dict(Counter(x['decision'] for x in ledger['contact_ledger']))
+                evidence['teardrop_created']=comparison['teardrop_created']
+                evidence['teardrop_repour']=comparison['teardrop_repour']
+                evidence['actual_finish_comparison']=comparison
+                evidence['post_finish_legend']=after
+                evidence['post_finish_teardrop_review']=tears
+                candidate=dict(candidate_index=str(w),candidate_pcb_sha256=sha(wboard),input_pcb_sha256=sha(board),candidate_binding=wb,native_capture=receipt,artifact_dir=str(artifact))
+                evidence['finish_candidate']=candidate
+                if ledger['counts'].get('unresolved',0):
+                    issues.append('unresolved teardrop contacts: '+str(ledger['counts']['unresolved']))
+                    rows=[x for x in ledger['contact_ledger'] if x['decision']=='unresolved']
+                    refs,nets,metrics=contact_feedback(rows,read(index)['parts'],ledger['counts'])
+                    fb('evidence_blocker','Some pad/neck contacts need an independent exact per-contact disposition; no extrapolated teardrop completion.',refs,nets,metrics)
+                remaining={k:v['overlap_mm2'] for k,v in after.items() if v['overlap_mm2']>1e-8}
+                if remaining:
+                    issues.append('actual remaining silkscreen/mask overlap: '+str(remaining))
+                    refs=sorted({x['ref'] for x in silk['audit'] if (x.get('overlap_bbox_mil2',0)>0 or x.get('unresolved')) and x.get('ref') in read(index)['parts']})
+                    fb('retryable_geometry' if refs else 'engineering_blocker','Actual silk/mask intersections remain after designator-only pass; check fixed package silk if no label overlap.',refs,(),remaining)
+                if any(x['decision']=='no_useful_copper' for x in ledger['contact_ledger']):
+                    issues.append('fully covered/no useful gain contacts retained as explicit non-added evidence; review independently')
+            except Exception as exc:
+                issues.append('physical finish repair blocked: '+str(exc))
+                fb('evidence_blocker','Physical finish candidate not adopted: '+str(exc))
+        else:
+            issues.append('native offline finish execution not authorized; no write or generated completion')
+            fb('evidence_blocker','Need authorized private native copy/readback for physical finish.')
         pre=evidence['board_preflight'].get('result',{})
-        # Read-only diagnostic export may proceed only when available geometry
-        # screening has no hard finding and candidate geometry was parseable.
         safe=bool(pre and not pre.get('other_net_in_gap') and not pre.get('skipped') and not inv['omitted'] and not native.get('issues'))
-        return dict(status='needs_review',issues=issues,evidence=evidence,index=str(index),diagnostic_safe=safe,**({'candidate_index':candidate['candidate_index']} if candidate else {}))
+        if binding(index)!=files:raise ValueError('input changed during finish execution')
+        return dict(status='needs_review',issues=issues,evidence=evidence,index=str(index),diagnostic_safe=safe,feedback=feedback,**({'candidate_index':candidate['candidate_index']} if candidate else {}))
     except Exception as e: return dict(status='blocked',issues=issues+[str(e)],evidence=evidence)

@@ -4,6 +4,7 @@ Not an EDA DRC, EM, physical-assembly or release certification.
 from pathlib import Path
 from collections import defaultdict
 import hashlib, json, math, re, shutil, itertools
+import power_topology as PT
 from types import SimpleNamespace
 
 MM=.0254
@@ -19,7 +20,7 @@ def rot(x,y,a):
 def netvalid(n): return bool(n) and n.upper() not in ('NC','N/C') and not n.startswith('NoNet')
 def rect(q,w=0): b=q.boundingRect();return b.left()-w,-b.bottom()-w,b.right()+w,-b.top()+w
 def bboxdelta(b,f): return min(b[0]-f[0],b[1]-f[1],f[2]-b[2],f[3]-b[3])
-def isport(r): return bool(re.match(r'^(CN|J|H|USB|CON|P|MH|SW|KEY)\d',r,re.I))
+def isport(r): return bool(re.match(r'^(CN|DC|J|H|USB|CON|P|MH|SW|KEY)\d',r,re.I))
 def ispassive(r): return bool(re.match(r'^(R|C|L|FB)\d',r,re.I))
 def get_board(index):
     from pcb_review import inspect_project
@@ -63,6 +64,7 @@ def model(index,context):
     for r,link in links.items():
         if r not in parts or link.get('peer') not in parts or link.get('peer')==r or link.get('net') not in set(parts[r]['pins'].values())&set(parts[link['peer']]['pins'].values())&known or not link.get('evidence'):
             raise ValueError('functional link must bind same real net and peer '+r)
+    graph=PT.infer(dict(parts=parts,known=known,ground=ground,reference=ref))
     orientations={};fixed={};ports={};missing=[]
     for r,p in parts.items():
         cid=None
@@ -79,7 +81,7 @@ def model(index,context):
         allowed=[p['angle'] or 0]
         if ispassive(r) and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         elif rule and rule['kind']=='side' and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
-        if rules.get('rotate_components') and r not in fixed and not isport(r):allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
+        if (rules.get('rotate_components') or graph['roles'].get(r) in ('switch_controller','catch_diode','ldo')) and r not in fixed and not isport(r):allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         choices={}
         for a in allowed:
             tr=instance_transform(dict(p,x=0,y=0,angle=a))
@@ -110,8 +112,20 @@ def model(index,context):
     hasp=any(t=='POUR' and o for _,t,_,o in doc.rows)
     if any(geometry(t,o) and (t!='POURED' or hasp) for _,t,_,o in doc.rows):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
-    return dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
+    m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
                 ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links)
+    m['power_topology']=PT.infer(m)
+    # Optional integrated reference module. No private source paths/records belong in public reports.
+    if context.get('layout_skill',{}).get('root'):
+        import topology_reference
+        m['reference_profile']=topology_reference.build_profile(context['layout_skill']['root'],parts,policy,context.get('authorization',{}))
+        visual_path=policy.get('local_reference_visual_receipt')
+        visual_sha=policy.get('local_reference_visual_receipt_sha256')
+        if visual_path and visual_sha:
+            import topology_visual_reference as V
+            m['reference_visual']=V.load_visual_reference(m['reference_profile'],visual_path,visual_sha)
+            m['visual_constraints']=V.transfer_constraints(m['reference_profile'],parts,m['reference_visual'])
+    return m
 
 def realised(m,r,pos):
     x,y,a=pos;o=m['o'][r][a]
@@ -289,6 +303,49 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
             _,pos[r],boxes[r],pads[r]=best
     return pos
 
+def relocate_endpoint(m,frame,c,pair,edge,spacing):
+    """Probe a different channel near the real endpoint, holding all unrelated parts still."""
+    pos=c['positions']
+    boxes={r:realised(m,r,p)[0] for r,p in pos.items()}
+    corridors=[tuple(v['corridor']) for v in c['mechanical'].values()]
+    def pin(r,p,num):
+        return next((a['xy'] for a in realised(m,r,p)[2] if a['pin']==num and a['net']==pair['net']),None)
+    for a,b in [(pair['to'],pair['from']),(pair['from'],pair['to'])]:
+        r=a[0]
+        if not ispassive(r) or r in m['ports'] or r in m['fixed']:continue
+        target=pin(b[0],pos[b[0]],b[1])
+        start=pin(r,pos[r],a[1])
+        if not target or not start:continue
+        peer=boxes[b[0]]
+        options=[]
+        for angle,v in m['o'][r].items():
+            l,d,u,t=v['box']
+            offset=pin(r,(0,0,angle),a[1])
+            if not offset:continue
+            x,y=target[0]-offset[0],target[1]-offset[1]
+            for delta in (0,spacing,-spacing,2*spacing,-2*spacing):
+                for xx,yy in ((peer[0]-spacing-u,y+delta),(peer[2]+spacing-l,y+delta),
+                              (x+delta,peer[1]-spacing-t),(x+delta,peer[3]+spacing-d)):
+                    p=(xx,yy,angle)
+                    length=dist(pin(r,p,a[1]),target)
+                    if length>dist(start,target)+spacing:continue
+                    box=shift(v['box'],xx,yy)
+                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for k,q in boxes.items() if k!=r):continue
+                    if any(gap(box,q)<1e-6 for q in corridors):continue
+                    options.append((length,p))
+        # Rotation can trade a longer airwire for an unobstructed routing channel.
+        x,y,angle=pos[r]
+        for alt in sorted(m['o'][r]):
+            if (alt-angle)%360!=180:continue
+            p=(x,y,alt)
+            bb=realised(m,r,p)[0]
+            if inside(bb,frame,edge) and all(gap(bb,q)>=spacing-1e-6 for k,q in boxes.items() if k!=r):
+                options.append((dist(pin(r,p,a[1]),target),p))
+        for _,p in sorted(options):
+            if math.dist(p[:2],pos[r][:2])<0.01 and p[2]==pos[r][2]:continue
+            yield dict(pos,**{r:p})
+            break
+
 def critical(m,policy):
     asked=policy.get('critical_pairs',[])
     nets=policy.get('critical_nets',policy.get('priority',[]))
@@ -313,43 +370,44 @@ def critical(m,policy):
             output.append(dict(net=n,**{'from':p[0],'to':p[-1]},branch_only=True))
     return output
 
-def probe(pads,frame,pairs,width,clear,keepouts):
+def probe(pads,frame,pairs,width,clear,keepouts,widths=None):
     import shapely
     from shapely.geometry import box,LineString
     from grid_route import search
     routes=[];prior=[]
-    area=box(*frame).buffer(-(width/2+clear))
     def finish(a,b,step):
         x,y=a;u,v=b;dx=u-x;dy=v-y;q=min(abs(dx),abs(dy))
         sx=1 if dx>=0 else -1;sy=1 if dy>=0 else -1
         yield [a,(x+sx*q,y+sy*q),b]
         yield [a,(u-sx*q,v-sy*q),b]
     for pair in pairs:
-        net=pair['net'];a=next((p for p in pads if [p['ref'],p['pin']]==pair['from']),None);b=next((p for p in pads if [p['ref'],p['pin']]==pair['to']),None)
+        net=pair['net'];pair_width=float((widths or {}).get(net,width));a=next((p for p in pads if [p['ref'],p['pin']]==pair['from']),None);b=next((p for p in pads if [p['ref'],p['pin']]==pair['to']),None)
         if a is None or b is None:routes.append(dict(pair=pair,status='missing_endpoint'));continue
+        area=box(*frame).buffer(-(pair_width/2+clear))
         best=None
         for layer in set(a['layers'])&set(b['layers']):
             obstacles=[box(*p['box']) for p in pads if layer in p['layers'] and p['net']!=net]+[box(*k) for k in keepouts if k[0]<k[2] and k[1]<k[3]]
             allob=shapely.union_all(obstacles)
-            other=[g for n,z,g in prior if z==layer and n!=net]
+            # Keep prior centerlines as obstacles expanded for unequal physical widths.
+            other=[g.buffer(w/2) for n,z,g,w in prior if z==layer and n!=net]
             def legal(points):
                 points=[tuple(p) for p in points]
                 clean=[p for j,p in enumerate(points) if j==0 or p!=points[j-1]]
                 if len(clean)<2:return None
                 line=LineString(clean)
-                if not area.covers(line) or line.distance(allob)<width/2+clear-1e-7 or any(line.distance(s)<width+clear-1e-7 for s in other):return None
+                if not area.covers(line) or line.distance(allob)<pair_width/2+clear-1e-7 or any(line.distance(s)<pair_width/2+clear-1e-7 for s in other):return None
                 return line
             proposals=list(finish(a['xy'],b['xy'],8));tested=0
             for pts in proposals:
                 line=legal(pts)
                 if line is not None and (best is None or line.length<best[0]):best=(line.length,layer,line)
             if best is None:
-                for pts in search(a['xy'],b['xy'],12,area,obstacles,other,width/2+clear,width+clear,finish,limit=9500):
+                for pts in search(a['xy'],b['xy'],12,area,obstacles,other,pair_width/2+clear,pair_width/2+clear,finish,limit=9500):
                     tested+=1;line=legal(pts)
                     if line is not None:best=(line.length,layer,line);break
                     if tested>12:break
         if best:
-            length,layer,line=best;prior.append((net,layer,line))
+            length,layer,line=best;prior.append((net,layer,line,pair_width))
             routes.append(dict(pair=pair,status='geometry_trial',layer=layer,length_mm=length*MM,path_mil=list(line.coords),vias=0))
         else:routes.append(dict(pair=pair,status='not_routed_by_bounded_trial'))
     return routes
@@ -389,7 +447,7 @@ def assess(m,frame,pos,pairs,rules):
         else:lpdist=None
         passives[r]=dict(anchor=a,shared=sorted(shared),nearest_pin_mm=min(spans,default=None),functional_link=link,link_pin_mm=lpdist)
     def try_order(order):
-        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()])
+        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()],widths=rules.get('widths',{}))
     paths=try_order(pairs) if not issues else []
     trials=[paths]
     if paths and any(p['status']!='geometry_trial' for p in paths):
@@ -403,7 +461,18 @@ def assess(m,frame,pos,pairs,rules):
     verified=links(m["reference"],m["parts"],[(p["ref"],p["net"],p["box"],str(p["pin"]),p["layers"]) for p in pads])
     bias=weights(lens)
     study_cost=sum(cost(p,{})*MM for p in verified)+sum(v*bias.get(k,1) for k,v in lens.items())
-    return dict(study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    power=PT.evaluate(m,m['power_topology'],pos,spacing,paths=paths)
+    ref_eval={}
+    if m.get('reference_profile'):
+        import topology_reference
+        ref_eval=topology_reference.compare_candidate(m['reference_profile'],pads)
+        study_cost+=float(ref_eval.get('score',0))
+    alignment={}
+    if m.get('visual_constraints'):
+        import topology_visual_reference as V
+        alignment=V.alignment_score(m['visual_constraints'],pads)
+        study_cost+=alignment['score']+1000*alignment['missing_groups']
+    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
 
 def save_candidate(m,pos,frame,out):
     from edit import Document
@@ -462,7 +531,13 @@ def run(index:Path,context:dict):
         from skill_study_evidence import capture,unchanged,layout_reference
         study_profile=capture()
         if context.get('study_snapshot') is not None:unchanged(context['study_snapshot'])
-        m=model(index,context);pairs=critical(m,policy)
+        m=model(index,context);graph=m['power_topology']
+        base_pairs=critical(m,policy)
+        # Exact pin-to-pin supply and return chains, not one arbitrary net span.
+        mandatory=dict(graph,pairs=[p for p in graph['pairs'] if p['mandatory']])
+        pairs=PT.merged_pairs(base_pairs,mandatory)
+        feedback_refs,feedback_targets=PT.feedback_focus(m,context.get('iteration_feedback',[]))
+        seed=int(context.get('iteration_index',0))*3
         native_bound=False
         if context.get('native_baseline') and context.get('baseline_index'):
             from native_authority import require_current,saved_identity
@@ -475,18 +550,63 @@ def run(index:Path,context:dict):
                 nonpcb=lambda b:{k:v for k,v in b.items() if not str(k).lower().endswith('.epcb2')}
                 if nonpcb(binding(index))!=nonpcb(context['source_binding']):raise ValueError('non-PCB source binding changed')
         edge=rules.get('edge_mm',3)/MM;spacing=rules.get('assembly_gap_mm',1.0)/MM
-        for j,frame in enumerate(choose_frames(m,rules)):
+        from task_feedback import progress
+        frames=list(choose_frames(m,rules))
+        # An explicitly fixed outline or user dimensions remain immutable.
+        # A congested free trial may test one modestly roomier aspect ratio
+        # only when actual endpoint/assembly feedback authorizes a replan.
+        if feedback_refs and not m['frame'] and not rules.get('board_mm'):
+            x,y,z,w=frames[-1];factor=1.10
+            frames[-1]=(x,w-(w-y)*factor,x+(z-x)*factor,w)
+        def placement_key(pos):
+            q=PT.evaluate(m,graph,pos,spacing)
+            alignment=0.;miss=0
+            if m.get('visual_constraints'):
+                import topology_visual_reference as V
+                rows=[z for r,p in pos.items() for z in realised(m,r,p)[2]]
+                align=V.alignment_score(m['visual_constraints'],rows)
+                alignment=float(align['score']);miss=align['missing_groups']
+            return (len(q['mandatory_failures']),miss,round(alignment,3) if feedback_refs else 0.,q['weighted_pair_mm'],alignment)
+        def bank_options(frame,pos,focus):
+            # First jointly place a full bank, then the other bank where a
+            # legal compositional candidate exists. Actual complete geometry,
+            # not just an alignment score, is passed to the route engine.
+            outs=[]
+            for refs,one in PT.aligned_bank_variants(m,frame,pos,graph,edge,spacing,focus,max_results=4):
+                outs.append((one,set(refs)))
+                others=set(r for g in m.get('visual_constraints',{}).get('alignment_groups',[]) for r in g['refs'])-set(refs)
+                if others:
+                    for rr,two in PT.aligned_bank_variants(m,frame,one,graph,edge,spacing,others,max_results=2):
+                        outs.append((two,set(refs)|set(rr)))
+            return outs
+        for j,frame in enumerate(frames):
+            progress(f"功能布局 · 评估板框 {j+1}/{len(frames)}")
             try:
-                pos=pack(m,frame,j,edge,spacing);pos=refine(m,frame,pos,pairs,edge,spacing);metrics=assess(m,frame,pos,pairs,rules)
+                style=j+seed
+                pos=pack(m,frame,style,edge,spacing)
+                if graph['stages']:
+                    options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
+                    legal=[pos]+[p for p in options if p is not None]
+                    # Preserve feasible critical geometry while actually using
+                    # feedback-targeted alignment and hot-loop moves.
+                    pos=min(legal,key=placement_key)
+                    if feedback_refs:
+                        legal.extend(p for p,_ in bank_options(frame,pos,feedback_refs))
+                        pos=min(legal,key=placement_key)
+                    # Refinement cannot silently undo requested bank alignment.
+                    alt=refine(m,frame,pos,pairs,edge,spacing,{r for q in graph['pairs'] for r in (q['from'][0],q['to'][0])})
+                    if placement_key(alt)<placement_key(pos):pos=alt
+                else:pos=refine(m,frame,pos,pairs,edge,spacing)
+                metrics=assess(m,frame,pos,pairs,dict(rules,widths=policy.get('widths',{})))
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
-                metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb))
+                metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb),frame=frame,layout_seed=style,feedback_refs=sorted(feedback_refs))
                 candidates.append(metrics)
             except (RuntimeError,ValueError) as exc:issues.append('candidate %d: %s'%(j+1,exc))
         if m['missing']:issues.append('unverified connector/structure type '+', '.join(m['missing']))
         if m['visual']['device_fallback'] and not (native_bound and context['native_baseline']['native_authority'].get('exact_embedded_footprint_fallback')==m['visual']['device_fallback'] and saved_identity(index)[1]==m['visual']['device_fallback']):issues.append('device footprint fallback '+','.join(m['visual']['device_fallback']))
         if not m['reference']['passed'] and not native_bound:issues.append('native schematic/PCB evidence unresolved')
         if len(candidates)!=3 or len({json.dumps(c['positions'],sort_keys=True) for c in candidates})!=3:issues.append('three distinct feasible candidates not established')
-        best=min(candidates,key=lambda c:(len(c['issues']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['study_cost'],c['hpwl_mm'])) if candidates else None
+        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['power_quality']['weighted_pair_mm'],c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
         if benchmark_index and best:
@@ -516,36 +636,83 @@ def run(index:Path,context:dict):
         if best and policy.get('route_engine')=='local' and native_bound and not m['missing'] and not m['reference']['blocked'] and not benchmark_index:
             from local_planner import compare
             def feedback(c):
-                review=c.get('route_screen',{}).get('attempts',[])
-                chains=review[-1].get('critical_chains',[]) if review else []
-                worst=sorted(chains,key=lambda x:x.get('route_length_mm') or 0,reverse=True)[:4] or pairs
-                focus={z[k][0] for z in worst for k in ['from','to']}
-                frame=choose_frames(m,rules)[next(i for i,v in enumerate(candidates) if v is c)]
-                pos=refine(m,frame,c['positions'],worst,edge,spacing,focus)
-                if any(pos==old['positions'] for old in candidates):
-                    c['feedback']='no improved legal move'
-                    return None
-                updated=assess(m,frame,pos,pairs,rules)
-                idx,pcb=save_candidate(m,pos,frame,stage/'feedback')
-                updated.update(candidate=str(idx),pcb_sha256=sha(pcb),feedback_from=c['pcb_sha256'],
-                               moved=[r for r in pos if pos[r]!=c['positions'][r]])
-                return updated
+                # Use actual failed branches first, then the longest routed chains.
+                attempts=c.get('route_screen',{}).get('attempts',[])
+                last=attempts[-1] if attempts else {}
+                failed=[{'net':n,'from':a,'to':b} for n,a,b in last.get('unrouted',[])]
+                failed.extend(t['pair'] for t in c['trial_paths'] if t['status']!='geometry_trial')
+                chains=sorted(last.get('critical_chains',[]),key=lambda x:x.get('route_length_mm') or 0,reverse=True)
+                targets=failed+chains or pairs
+                frame=c['frame']
+                # Exhaust independent endpoint moves if a joint move fails.
+                def proposals():
+                    if graph['stages']:
+                        # Actual prior route failures identify the exact hot
+                        # endpoints; do not convert common GND into all refs.
+                        power_fail=[z for z in c.get('route_screen',{}).get('power_actual',{}).get('chains',[]) if z.get('status')!='ok']
+                        hot={r for z in power_fail for r in (z['from'][0],z['to'][0])}
+                        visual_fail={r for g in c.get('visual_alignment',{}).get('groups',[]) if g.get('cost') is None or g.get('alignment_spread_mm',0)>1.0 or g.get('direction_mismatch',0)>1e-9 for r in g['refs']}
+                        focus=hot|visual_fail|feedback_refs
+                        if focus:
+                            bank=bank_options(frame,c['positions'],focus)
+                            for pos,refs in sorted(bank,key=lambda z:placement_key(z[0]))[:3]:yield pos,refs
+                        for k in range(4):
+                            joint=PT.cluster_repack(m,frame,c['positions'],graph,edge,spacing,seed+len(candidates)+k,focus)
+                            if joint is not None:yield joint,focus
+                    for selected in [targets]+[[p] for p in targets]:
+                        focus={z[k][0] for z in selected for k in ('from','to')}
+                        yield refine(m,frame,c['positions'],selected,edge,spacing,focus),focus
+                    for pair in targets:
+                        for pos in relocate_endpoint(m,frame,c,pair,edge,spacing):
+                            yield pos,{pair['from'][0],pair['to'][0]}
+                for pos,focus in proposals():
+                    if any(pos==old['positions'] for old in candidates):continue
+                    updated=assess(m,frame,pos,pairs,dict(rules,widths=policy.get('widths',{})))
+                    if updated['issues']:continue
+                    idx,pcb=save_candidate(m,pos,frame,stage/f'feedback-{len(candidates)+1}')
+                    updated.update(candidate=str(idx),pcb_sha256=sha(pcb),feedback_from=c['pcb_sha256'],
+                                   frame=frame,focus=sorted(focus),moved=[r for r in pos if pos[r]!=c['positions'][r]])
+                    yield updated
             routed=compare(candidates,policy,pairs,context,stage,feedback)
             if routed:best=routed
             else:issues.append('本地试布未找到通过全板几何复核的布局，详见 route_screen')
+        stage_feedback=[]
         if best:
             issues+=best['issues']
-            if not pairs or any(p['status']!='geometry_trial' for p in best['trial_paths']):issues.append('critical path trial incomplete')
+            if graph['stages'] and best.get('local_plan'):
+                # Full native candidate route graph supersedes the earlier
+                # same-layer probe, not the actual geometry gate.
+                paths=best['route_screen']['attempts'][-1].get('critical_chains',[])
+                final_trial=[dict(pair={k:q[k] for k in ('net','from','to')},status='geometry_trial' if q.get('route_length_mm') is not None else 'not_routed',length_mm=q.get('route_length_mm')) for q in paths]
+                best['power_quality_actual']=PT.evaluate(m,graph,best['positions'],spacing,paths=final_trial)
+                power=best['power_quality_actual']
+            else:power=best['power_quality']
+            for q in graph['blockers']+graph['cautions']:
+                stage_feedback.append(dict(q,source_stage='layout',metrics={}))
+            if graph['blockers']:issues.append('power topology unresolved; cannot assert critical circuit')
+            if power['mandatory_failures']:
+                issues.append('power critical loop quality failed; inspect actual endpoint metrics')
+                for q in power['mandatory_failures']:
+                    stage_feedback.append(dict(kind='retryable_geometry',source_stage='layout',message=q['role']+': '+q['status'],refs=[q['from'][0],q['to'][0]],nets=[q['net']],metrics={k:q[k] for k in ('direct_mm','budget_mm','trial_length_mm')}))
+            if not pairs or (not best.get('local_plan') and any(p['status']!='geometry_trial' for p in best['trial_paths'])):issues.append('critical path trial incomplete')
             if len([r for r,p in best['passives'].items() if not p['shared'] and not p.get('functional_link')]):issues.append('passive functional ownership requires review for '+', '.join(r for r,p in best['passives'].items() if not p['shared'] and not p.get('functional_link')))
         limitations=['Trial is bounded single-layer branch geometry, not a full-net or physical return-path check.','Native DRC, actual reference copper, physical assembly, and final independent visual/DFM review are separate gates.','Bottom side changes require explicit footprint/assembly and routing evidence; this stage keeps existing side.']
-        evidence=dict(source_pcb_sha256=before,candidates=candidates,critical_pairs=pairs,selected=best['candidate'] if best else None,blocked_nets=m['reference']['blocked'],known_nets=sorted(m['known']),limitations=limitations,benchmark=benchmark,native_baseline_verified=native_bound)
+        evidence=dict(source_pcb_sha256=before,candidates=candidates,critical_pairs=pairs,selected=best['candidate'] if best else None,blocked_nets=m['reference']['blocked'],known_nets=sorted(m['known']),limitations=limitations,benchmark=benchmark,native_baseline_verified=native_bound,power_topology=graph,iteration_index=context.get('iteration_index',0),feedback_refs=sorted(feedback_refs),feedback_targets=feedback_targets)
+        if m.get('reference_profile'):
+            import topology_reference
+            topology_reference.verify_profile(m['reference_profile'])
+            evidence['topology_reference']=topology_reference.public_summary(m['reference_profile'])
+            if m.get('reference_visual'):
+                import topology_visual_reference as V
+                evidence['visual_reference']=V.public_visual_summary(V.load_visual_reference(m['reference_profile'],policy['local_reference_visual_receipt'],policy['local_reference_visual_receipt_sha256']))
+                evidence['visual_alignment_constraints']=m['visual_constraints']
         unchanged(study_profile)
         evidence['study_reference']=layout_reference(study_profile,m,best,context.get('authorization',{}))
-        policy_updates=dict(critical_nets=list(dict.fromkeys(policy.get('critical_nets',policy.get('priority',[]))+[p['net'] for p in pairs])),critical_pairs=pairs,ground=m['ground'],mechanical_keepouts=[v['corridor'] for v in best['mechanical'].values()] if best else [],route_probe=best['trial_paths'] if best else [])
+        policy_updates=dict(power_topology=graph,critical_nets=list(dict.fromkeys(policy.get('critical_nets',policy.get('priority',[]))+[p['net'] for p in pairs])),critical_pairs=pairs,ground=m['ground'],mechanical_keepouts=[v['corridor'] for v in best['mechanical'].values()] if best else [],route_probe=best['trial_paths'] if best else [])
     except (ValueError,KeyError,TypeError) as exc:
-        issues.append(str(exc));best=None;policy_updates={};native_bound=False
+        issues.append(str(exc));best=None;policy_updates={};native_bound=False;stage_feedback=[]
     if sha(get_board(index))!=before:raise ValueError('source was modified')
-    diagnostic_safe=bool(best and not best['issues'] and native_bound and not m['missing'] and not m['reference']['blocked'] and pairs and all(p['status']=='geometry_trial' for p in best['trial_paths']))
-    result=dict(diagnostic_safe=diagnostic_safe,status=('passed' if not issues else 'needs_review') if best and not best['issues'] else 'blocked',candidate=best['candidate'] if best and not best['issues'] else str(index),issues=issues,evidence=evidence,policy_updates=policy_updates)
+    diagnostic_safe=bool(best and not best['issues'] and native_bound and not m['missing'] and not m['reference']['blocked'] and pairs and (best.get('local_plan') or all(p['status']=='geometry_trial' for p in best['trial_paths'])))
+    result=dict(diagnostic_safe=diagnostic_safe,status=('passed' if not issues else 'needs_review') if best and not best['issues'] else 'blocked',candidate=best['candidate'] if best and not best['issues'] else str(index),issues=issues,evidence=evidence,policy_updates=policy_updates,feedback=stage_feedback)
     (stage/'layout-stage.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),'utf8')
     return result

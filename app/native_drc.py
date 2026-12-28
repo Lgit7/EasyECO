@@ -138,15 +138,19 @@ def run(index, *, export_capture=None,pcb_scope=False,netlist_authority=False,or
         copy_project(index.parent,copy.parent)
         if binding(copy) != files:
             raise ValueError("copy mismatch")
+        from task_feedback import progress
+        progress("原生核对 1/3 · 已核对副本，打开离线会话")
         session = cli("open", "--path", str(copy), "--mode", "offline", "--headless")
         sid = str(session["sessionId"])
         try:
             if Path(session["path"]).resolve() != copy.resolve() or not session["headless"]:
                 raise ValueError("unexpected native session")
+            progress("原生核对 2/3 · 等待原生检查回执")
             result = cli("invoke","--session",sid,"--timeout","120000","--args",json.dumps(args),
                          "--code",CODE)
         finally:
             cli("session","close","--session",sid)
+        progress("原生核对 3/3 · 回读副本与比对网表")
         after = binding(copy)
         source, layout = result.pop("source", None), result.pop("layout", None)
         if export_capture is not None:

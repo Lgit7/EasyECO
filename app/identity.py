@@ -9,14 +9,36 @@ from local_design import replace
 def align(board, exports):
     parts = read(board)["parts"]
     doc = Document(board, "PCB")
-    pcb = {item["props"]["Designator"]: item["props"]
-           for item in decode(exports["layout"])["components"].values()}
+    pcb = {}
+    for item in decode(exports["layout"])["components"].values():
+        p = item["props"]
+        ref = p["Designator"]
+        if ref in pcb:
+            raise ValueError(f"ambiguous binding: {ref} · PCB 导出中位号重复")
+        pcb[ref] = p
     changes = {}
-    for key, item in decode(exports["source"])["components"].items():
+    channels = {}
+    source = decode(exports["source"])["components"]
+    refs = {}
+    for key, item in source.items():
         props = item["props"]
         ref = props["Designator"]
-        if ref in changes or not props["Channel ID"] or props["Footprint"] != parts[ref]["footprint"]:
-            raise ValueError(f"ambiguous binding: {ref}")
+        if ref in refs:
+            raise ValueError(f"ambiguous binding: {ref} · 原理图位号重复（{refs[ref]}、{key}）")
+        refs[ref] = key
+        channel = props.get("Channel ID")
+        if not channel:
+            raise ValueError(f"ambiguous binding: {ref} · 原理图缺少 Channel ID")
+        if channel in channels:
+            raise ValueError(f"duplicate channel ID {channel}: {channels[channel]}、{ref}")
+        channels[channel] = ref
+        if ref not in parts or ref not in pcb:
+            raise ValueError(f"ambiguous binding: {ref} · PCB 或其导出缺少对应位号")
+        if not props.get("Footprint") or props["Footprint"] != parts[ref]["footprint"]:
+            raise ValueError(f"ambiguous binding: {ref} · 封装冲突（原理图 {props.get('Footprint')}，PCB {parts[ref]['footprint']}）")
+    for key, item in source.items():
+        props = item["props"]
+        ref = props["Designator"]
         cid, obj = doc.target(ref)
         n, = [n for n,t,i,_ in doc.rows if t=="COMPONENT" and i==cid]
         old = obj["attrs"]
@@ -32,8 +54,6 @@ def align(board, exports):
         changes[ref] = sorted(k for k in attrs if attrs[k]!=old.get(k))
         if changes[ref]:
             replace(doc,n,dict(obj,attrs=attrs))
-    if len({c["props"]["Channel ID"] for c in decode(exports["source"])["components"].values()})!=len(changes):
-        raise ValueError("duplicate channel ID")
     if changes.keys()!=parts.keys():
         raise ValueError("component coverage mismatch")
     if doc.changes:

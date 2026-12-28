@@ -169,6 +169,8 @@ def preview(idx,files,board,args):
     with tempfile.TemporaryDirectory() as tmp:
         pcb=Path(tmp)/board.name
         shutil.copyfile(board,pcb)
+        from task_feedback import progress
+        progress("几何预览 1/3 · 读取原始板况")
         before=snapshot(idx,preview_board=pcb)
         warning=""
         readiness=before["routing_readiness"]
@@ -182,9 +184,11 @@ def preview(idx,files,board,args):
             if visual.get("device_fallback") and not getattr(args,"skill_plan",None):
                 bindings=visual["footprint_bindings"]
                 warning+="  仅模拟 · 通过器件库解析封装 "+", ".join(visual["device_fallback"])+"，请先核实封装绑定。"
+        progress("几何预览 2/3 · 在临时副本计算变更")
         edits=geometry_edit(pcb,args,bindings)
         if edits.get("limitations"):
             warning+=("  " if warning else "仅模拟 · ")+edits["limitations"]
+        progress("几何预览 3/3 · 对比图元与源工程版本")
         after=snapshot(idx,preview_board=pcb)
     if binding(idx)!=files:
         raise ValueError("工程已变化，请重新预览")

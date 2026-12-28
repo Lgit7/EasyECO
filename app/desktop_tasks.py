@@ -35,7 +35,7 @@ GROUPS = {
         ("global_route","全局自动试布与图像复核","width! clearance! bw bh edge instructions","双层几何试布，不创建铺铜，不代表完整 PCB Skill 验收。"),
         ("via_trial","过孔泪滴实证","nets!","仅供无铺铜双层板的 +5V / VEE 小范围实验。在离线副本执行原生重开、DRC 与前后 CAM 对照，不发布。"),
         ("guided","关键网指定路径","route_rules! ask_ai hybrid","按约束 JSON 指定端点、转折及换层。可选择 API 规划及 Freerouting 补普通网络，仅输出候选。"),
-        ("skill_full","完整 PCB Skill 流程","width! clearance! ground! critical route_engine ask_ai preserve_layout via_nets copper_layers copper_edge copper_confirm rules diagnostic","独立候选。原生预检 → 功能簇布局 → 关键回路及完整布线 → 原生铺铜 → 丝印泪滴 → 独立图面/CAM 验收；缺项停止；默认本地离线多布局试布，按关键链路和整板结果择优。API须确认，指定路径须绑定；传统模式需明确选择。不自动发布。"),
+        ("skill_full","布局布线联合优化","width! clearance! ground! critical route_engine ask_ai preserve_layout via_nets copper_layers copper_edge copper_confirm rules diagnostic","独立候选。原生预检 → 功能簇布局 → 关键回路及完整布线 → 原生铺铜 → 丝印泪滴 → 独立图面/CAM 验收；真实阻塞停止；本地模式按已证实拓扑、关键回路和实际制造几何反馈联合迭代，保留最佳独立候选，不将诊断草案视作验收。API须确认，指定路径须绑定；传统模式需明确选择。不自动发布。"),
         ("routes","布线筛查","width! clearance!","未布线板的双焊盘网络逐网试走。"),
         ("route","局部自动布线","nets! width! clearance! instructions","PCB skill + Freerouting，双层联合试走选定网络。"),
         ("width","线宽调整","net! width!","调整已有网络线宽，必要时重铺铜。")],
@@ -57,7 +57,7 @@ DESIGN={"global_place","global_route","repair","substitute","place","route","wid
 WRITES=DESIGN|{"format","apply","skill_full","via_trial","guided"}
 SCRIPTS={"doctor":"doctor","format":"repair_format","diagnose":"diagnose",
          "roundtrip":"slide_replay","routes":"route_screen","replay":"replay"}
-LABELS=dict(via_nets="铺铜前过孔泪滴试验（选填）",route_engine="整板布线模式",route_rules="指定路径约束 JSON",ask_ai="允许 API 规划关键网路径",hybrid="使用 Freerouting 补齐普通网络",proof="等效证据 JSON",approval="独立审批 JSON",document="审核依据文档",digest="审核方提供的证据 SHA256",preserve_layout="优先保留经过本次实证的现有摆位",copper_confirm="已核对选层允许整片GND铜，且无须额外敏感区禁铺",copper_layers="新建地铜层（1 顶层、2 底层）",copper_edge="地铜距板边 / mm",diagnostic="仅诊断试做（未通过也只在安全前提下收集证据）",critical="关键网络（空格分隔）",rules="额外工程约束 JSON（可选）",instructions="AI 设计要求（选填）",bw="新板宽 / mm",bh="新板高 / mm",edge="新板边距 / mm",ref="目标位号",donor="参考位号",old="原供应商料号",new="新供应商料号",
+LABELS=dict(via_nets="铺铜前过孔泪滴试验（选填）",route_engine="整板布线模式",route_rules="指定路径约束 JSON",ask_ai="允许 API 规划关键网路径",hybrid="使用 Freerouting 补齐普通网络",proof="等效证据 JSON",approval="独立审批 JSON",document="审核依据文档",digest="审核方提供的证据 SHA256",preserve_layout="优先保留经过本次实证的现有摆位",copper_confirm="已核对选层允许整片GND铜，且无须额外敏感区禁铺",copper_layers="新建地铜层（1 顶层、2 底层）",copper_edge="地铜距板边 / mm",diagnostic="仅诊断试做（未通过也只在安全前提下收集证据）",critical="关键网络（空格分隔）",rules="工程约束 JSON（载流、铜区、禁区与封装证据；选填）",instructions="AI 设计要求（选填）",bw="新板宽 / mm",bh="新板高 / mm",edge="新板边距 / mm",ref="目标位号",donor="参考位号",old="原供应商料号",new="新供应商料号",
     refs="器件位号",pair="两个引脚或网络",bynet="按网络名交换",protect="保护网络",
     nc="已确认的 NC 脚",ids="线段 ID",net="网络名",nets="网络列表",ground="地网",
     offset="偏移 / mil",width="线宽 / mil",clearance="间距 / mil",plating="假设孔铜 / µm",
@@ -71,7 +71,7 @@ FILES={"route_rules","proof","approval","document","before","after","proposal","
 NUMBERS=dict(bw="--board-width",bh="--board-height",edge="--edge-mm",width="--width",offset="--offset",clearance="--clearance",plating="--plating-um",
              length="--max-added-mm",resistance="--max-delta-mohm")
 DEFAULTS=dict(route_engine="local",ground="GND",offset="12",width="6",clearance="6",auto=True)
-HINTS=dict(via_nets="仅 +5V 或 VEE，空格分开，默认不加",copper_layers="例如 1 2；留空由额外约束明确指定",copper_edge="新建地铜时必填，至少 0.3mm",critical="输入真实网络，如 ADC_IN VREF；可由布局阶段根据实证补充",rules="板层、禁布区、关键网等结构化项目约束",instructions="例如：采样回路优先，测试点就近",bw="宽高均留空则自动估算",bh="宽高均留空则自动估算",edge="默认 3 mm",ref="如 R3",donor="如 R2",pair="如 1 2",ids="从筛查表双击带入",nc="如 J1.2 J1.4",
+HINTS=dict(via_nets="仅 +5V 或 VEE，空格分开，默认不加",copper_layers="例如 1 2；留空由额外约束明确指定",copper_edge="新建地铜时必填，至少 0.3mm",critical="输入真实网络，如 ADC_IN VREF；可由布局阶段根据实证补充",rules="板层、真实电感禁布禁铺、额定电流、局部电源铜区等结构化约束；未知参数仅诊断，不能作为制造通过",instructions="例如：采样回路优先，测试点就近",bw="宽高均留空则自动估算",bh="宽高均留空则自动估算",edge="默认 3 mm",ref="如 R3",donor="如 R2",pair="如 1 2",ids="从筛查表双击带入",nc="如 J1.2 J1.4",
            mapping='{"1":"2","2":"1"}',nets="多个用空格分隔",refs="如 R1 R2 R3",net="如 ADC_IN",
            plating="留空则不估算电阻",resistance="填写时必须提供孔铜厚度")
 NEXT={"bridges":"bridge","detour":"reroute","slides":"slide","routes":"route"}
@@ -259,7 +259,7 @@ def snapshot(index, *, preview_board=None):
     from pcb_review import inspect_project
     from crosscheck import audit
     import bom
-    idx,_,board,pages=inspect_project(index,allow_pcb_only=True)
+    idx,files,board,pages=inspect_project(index,allow_pcb_only=True)
     if preview_board is not None:board=preview_board
     result=read(board,allow_empty=not pages,allow_blank=True)
     result["pcb_only"]=not bool(pages)
@@ -268,7 +268,15 @@ def snapshot(index, *, preview_board=None):
     result["via_pickable"]=[]
     from region_preview import TAGS,collect_regions
     region_rows=[];live_counts=Counter();pour_ids=set();poured_ids=[];outline_complex=False
+    from edit import geometry
+    from task_feedback import progress
+    progress("读取 PCB 图元与走线")
+    existing=set()
+    import hashlib
+    result["design_revision"]=hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()[:10]
     for t,i,o in records(board,"PCB"):
+        if o and geometry(t,o):
+            existing.add(t)
         if t in TAGS:
             region_rows.append((t,i,o))
         if not o:
@@ -290,6 +298,8 @@ def snapshot(index, *, preview_board=None):
         if t=="VIA":
             result["vias"].append([o["centerX"],o["centerY"],o["viaDiameter"],o.get("netName","")])
             result["via_pickable"].append(o.get("viaType","NORMAL")=="NORMAL" and not o.get("unusedInnerLayers") and not o.get("startLayer") and not o.get("endLayer"))
+    result["screen_geometry"]=sorted(existing)
+    progress("核对原理图、器件和网表")
     result["regions"]=collect_regions(region_rows)
     result["routing_readiness"]={"lines":live_counts["LINE"],"arcs":live_counts["ARC"],"pours":live_counts["POUR"],
         "vias":live_counts["VIA"],"teardrops":live_counts["TEARDROP"],"copper_fills":result["regions"].get("drawn",{}).get("fill",0),

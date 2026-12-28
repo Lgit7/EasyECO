@@ -217,6 +217,11 @@ def compare_official(source,target,pre_raw,post_raw):
                 if refs[i] in ref_uid and ref_uid[refs[i]]!=value:raise ValueError("conflicting native UID")
                 ref_uid[refs[i]]=value
     if set(ref_uid)!=set(parts):raise ValueError("saved native UID inventory incomplete")
+    from native_authority import embedded_vias,parse_export
+    exported=parse_export(pre_raw)[1]
+    if exported.keys()!=parts.keys():raise ValueError("official component coverage mismatch")
+    vias=embedded_vias(src,parts,exported)
+    if vias!=embedded_vias(dst,parts,exported):raise ValueError("embedded via mapping changed")
     seen=set();pins=0
     for uid,item in x['components'].items():
         prop=item['props'];r=prop['Designator']
@@ -226,10 +231,10 @@ def compare_official(source,target,pre_raw,post_raw):
         for k,v in item['pinInfoMap'].items():
             if not k or v['number']!=k or not isinstance(v['net'],str):raise ValueError("invalid official pin identity")
             actual[k]=v['net']
-        if actual!=parts[r]['pins']:raise ValueError("official saved pad mapping mismatch")
+        if actual!={k:v for k,v in parts[r]['pins'].items() if k not in vias.get(r,{})}:raise ValueError("official saved pad mapping mismatch")
         seen.add(r);pins+=len(actual)
     if seen!=set(parts):raise ValueError("official complete component coverage mismatch")
-    return dict(parts=len(seen),pins=pins,raw_diff_only_projectId=pid1!=pid2,project_ids=[pid1,pid2],document_uuid=uuid(a,'PCB'),index_sha256=sha(src.read_bytes()),all_other_raw_fields_equal=True)
+    return dict(parts=len(seen),pins=pins,embedded_vias=vias,raw_diff_only_projectId=pid1!=pid2,project_ids=[pid1,pid2],document_uuid=uuid(a,'PCB'),index_sha256=sha(src.read_bytes()),all_other_raw_fields_equal=True)
 
 def verify_candidate(source,target,before_zip,after_zip,items,pre_raw,pre_drc):
     src,sb,a,_=inspect_project(source);dst,tb,b,_=inspect_project(target)

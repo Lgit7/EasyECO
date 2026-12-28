@@ -7,7 +7,7 @@ import argparse, hashlib, json, os, sys, time, traceback, uuid
 from pathlib import Path
 from types import SimpleNamespace
 p=argparse.ArgumentParser()
-p.add_argument("--app",default=str(Path(__file__).resolve().parents[1]/"app" if (Path(__file__).resolve().parents[1]/"app").is_dir() else Path(__file__).resolve().parents[1]))
+p.add_argument("--app",required=True)
 p.add_argument("--v1-only",action="store_true")
 opts=p.parse_args()
 APP=Path(opts.app).resolve(strict=True)

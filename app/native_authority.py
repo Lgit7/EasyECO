@@ -128,6 +128,48 @@ def saved_identity(index):
     return normalized,fallback
 
 
+def embedded_vias(index,saved,exported):
+    """Separate physical via atoms only if the native footprint proves pad containment and net."""
+    from pcb_review import inspect_project
+    board=inspect_project(index)[2]
+    extras={r:set(row["pins"])-set(exported[r]["pins"]) for r,row in saved.items()}
+    if not any(extras.values()):return {}
+    libs=defaultdict(dict)
+    active=None
+    for line in board.read_text("utf-8-sig").splitlines():
+        if not line.strip():continue
+        left,right=line.strip().split("||",1)
+        head=decode(left)
+        tag=head["type"]
+        if tag=="DOCHEAD":
+            body=decode(right.removesuffix("|"))
+            active=body["uuid"] if body["docType"]=="FOOTPRINT" else None
+        elif active and tag in ("PAD","VIA"):
+            key=head["id"]
+            _require(key not in libs[active],"ambiguous embedded footprint atom")
+            libs[active][key]=(tag,decode(right.removesuffix("|")))
+    evidence={}
+    for ref,ids in extras.items():
+        lib=libs[saved[ref]["footprint"]]
+        for key in ids:
+            tag,via=lib.get(key,(None,None))
+            net=saved[ref]["pins"][key]
+            _require(tag=="VIA" and via and net and via.get("viaType")=="NORMAL" and via.get("netName") in ("",net)
+                     and 0<via["holeDiameter"]<via["viaDiameter"],"unproven extra pin "+ref+"."+key)
+            matches=[]
+            for kind,p in lib.values():
+                if kind!="PAD" or not p:continue
+                pad=p.get("defaultPad") or {}
+                _require(str(p.get("num"))!=key,"ambiguous via and pad number")
+                if (pad.get("padType")=="RECT" and not pad.get("radius") and not p.get("padAngle")
+                    and not p.get("specialPad") and not p.get("padOffsetX") and not p.get("padOffsetY")
+                    and all(2*abs(via[k]-p[k])+via["viaDiameter"]<=pad[size] for k,size in (("centerX","width"),("centerY","height")))):
+                    matches.append(str(p["num"]))
+            _require(len(matches)==1 and exported[ref]["pins"].get(matches[0])==net,"via pad/net conflict "+ref+"."+key)
+            evidence.setdefault(ref,{})[key]=dict(net=net,pad=matches[0],via=via)
+    return evidence
+
+
 def reconcile(index, source, layout, local=None, *, pcb_scope=True):
     """All native refs/pins/UIDs/footprints must match each other and saved files.
 
@@ -142,7 +184,9 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
     saved,fallback=saved_identity(index)
     _require(sch.keys()==pcb.keys()==saved.keys(),"native SCH/PCB/saved ref coverage mismatch")
     _require(sch==pcb,"native SCH/PCB UID, footprint or pin mapping differs")
-    _require(pcb==saved,"native PCB export differs from saved mapping or identity")
+    vias=embedded_vias(index,saved,pcb)
+    logical={r:dict(item,pins={k:v for k,v in item["pins"].items() if k not in vias.get(r,{})}) for r,item in saved.items()}
+    _require(pcb==logical,"native PCB export differs from saved mapping or identity")
     if local is None:
         local=audit(index,pcb_scope=pcb_scope)
     _require(isinstance(local,dict) and isinstance(local.get("schematic"),dict) and isinstance(local.get("issues"),list),"local audit unavailable")
@@ -177,7 +221,9 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
         key=(ref,kind,issue.get("pin"))
         _require(key not in issue_ids,"duplicate local issue")
         issue_ids.add(key)
-        if kind=="unresolved":
+        if kind=="unresolved" and issue.get("pin") in vias.get(ref,{}):
+            _require(issue["schematic"] is None and issue["pcb"]==vias[ref][issue["pin"]]["net"],"contradictory via issue")
+        elif kind=="unresolved":
             pin=issue.get("pin")
             _require((ref,pin) in unresolved and issue.get("schematic") in (None,"")
                 and issue.get("pcb")==saved[ref]["pins"][pin],"unresolved issue contains an actual contradiction")
@@ -200,7 +246,8 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
         "local_parser_passed":local["passed"],
         "resolved_local_issues":resolved_issues,
         "exact_embedded_footprint_fallback":fallback,
-        "mapping_sha256":_hash(sch),
+        "embedded_vias":vias,
+        "mapping_sha256":_hash(dict(logical=sch,embedded_vias=vias)) if vias else _hash(sch),
         "schematic_export_sha256":_hash(source),
         "pcb_export_sha256":_hash(layout),
         "not_verified":["ERC","DRC","manufacturing","release","explicit NC unless local evidence supports it"],

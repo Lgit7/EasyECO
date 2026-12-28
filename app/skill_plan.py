@@ -11,7 +11,7 @@ from pcb_visual import collect_visual
 def skills():
     root=Path(__file__).resolve().parent.parent/"skills"
     placement=root/"pcb/scripts/placement"
-    audit=root/"pcb-schematic-layout/scripts"
+    from layout_skill import SCRIPTS as audit
     for f in [placement/"geom2d.py",placement/"channels.py",audit/"route_audit.py"]:
         if not f.is_file():raise ValueError("缺少内置 PCB skill 文件 "+str(f))
     sys.path[:0]=[str(placement),str(audit)]
@@ -102,6 +102,11 @@ def _attempt(pcb,args):
         from ai_planner import choose
         bounds,packed=choose(doc,args,parts,boxes,pad_refs,pins,ref,bounds if outlines else None,(w,h,edge),g,ch)
         doc=Document(pcb,"PCB")
+        if global_mode and packed and args.mode=="place":
+            from study_feedback import _picked
+            trials=_picked(dict(packed,ai_policy=args.ai_policy)).get("branch_trials",[])
+            if not trials:warnings.append("缺少可试走的关键焊盘对")
+            elif any(t["status"]!="geometry_trial" for t in trials):warnings.append("布局关键支路试走未完成，需复核通道")
     if not outlines:
         proposal=(bounds,packed) if ai else compact(doc,args,parts,boxes,pins,ref,g,pad_refs) if global_mode else None
         if proposal:
