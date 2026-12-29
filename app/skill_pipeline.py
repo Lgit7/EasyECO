@@ -483,7 +483,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

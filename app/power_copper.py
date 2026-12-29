@@ -234,7 +234,29 @@ def power_specs(index,policy,outline,keepouts):
                     guard=foreign_route_guard(rows,net,l,float(policy.get('clearance_mil',6))*MM)
                     g,bank_evidence=promote_bank(q,centres,route,allowed,guard,w,n)
                     if g is not None:strategy='prospective_anchor_bank'
-            except (ValueError,KeyError,TypeError,RuntimeError) as exc:
+                    elif len(raw)==1 and item.get('anchors') and q and q.get('status')=='unresolved' and all(pad.get('known') for pad in vis['pads']):
+                        from power_bank_realization import native_pad_rectangles
+                        from power_witness_bank import fit_native_pad_row_bank,physical_domain
+                        pads=native_pad_rectangles(vis);clear=float(policy.get('clearance_mil',6))
+                        tentative,post=fit_native_pad_row_bank(q,centres,route,allowed,guard,w,n,
+                            pad_rows=pads,clearance_mil=clear,single_explicit_rail=True)
+                        decision=dict(post,prior_reason=bank_evidence.get('reason'))
+                        if tentative is not None:
+                            from shapely import wkb
+                            domain=physical_domain(pads,net,l,clear,allowed,guard)
+                            encoded=domain.wkb_hex
+                            decoded=wkb.loads(bytes.fromhex(encoded))
+                            if (not decision.get('accepted') or not decoded.is_valid or decoded.is_empty
+                                    or not decoded.equals_exact(domain,0.) or not decoded.covers(tentative)):
+                                raise ValueError('cannot bind full original physical mask to tentative rail bank')
+                            decision['physical_domain_wkb']=encoded
+                            # These five fields become visible as a single successful
+                            # promotion, only after the independently recovered mask is valid.
+                            g,strategy,original_domain,bank_evidence=tentative,'post_route_verified_anchor_bank',decoded,decision
+                        else:bank_evidence=decision
+            except (ValueError,KeyError,TypeError,RuntimeError,AttributeError) as exc:
+                # No partially populated candidate may reach serialization.
+                g,strategy=None,None
                 bank_evidence={'accepted':False,'reason':str(exc)}
         if g is None:g,strategy=envelope(route,centres,w,allowed)
         pieces=[g] if g.geom_type=='Polygon' else list(g.geoms) if g.geom_type=='MultiPolygon' else []
@@ -242,8 +264,15 @@ def power_specs(index,policy,outline,keepouts):
         from native_region_quantization import serializable_region
         specs=[]; generated=[]; precision=[]
         allowed_rail=allowed.difference(guard) if strategy=='prospective_anchor_bank' else allowed
+        if strategy=='post_route_verified_anchor_bank':allowed_rail=original_domain
         for i,p in enumerate(pieces):
             p,audit=serializable_region(p,allowed_rail,route,centres)
+            if strategy=='post_route_verified_anchor_bank':
+                from power_witness_bank import verify_observed_shape
+                # Check actual serializer precision even when serializable_region
+                # returned its original polygon and no correction was necessary.
+                p=Polygon([(round(x/MM,4)*MM,round(y/MM,4)*MM) for x,y in p.exterior.coords])
+                verify_observed_shape(p,original_domain,route,centres,w,n)
             generated.append(p)
             if audit:precision.append(audit)
             coords=list(p.exterior.coords)

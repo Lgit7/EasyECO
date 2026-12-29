@@ -702,6 +702,8 @@ def _run(index,context,trial=False,subset=None):
     q=match[0]
     actual=geom_commands(p["groups"][0]["paths"][0]);requested=geom_commands(path_commands(q["path"]))
     if actual.symmetric_difference(requested).area>.001 or actual.hausdorff_distance(requested)>.00002:raise ValueError("created pour polygon changed beyond native coordinate rounding")
+    from power_witness_bank import verify_saved_witness
+    verify_saved_witness(before['power_proof'],q,p,actual)
    for p in defs:
     if p["id"] in old_pours and p["groups"]!=old_pours[p["id"]]["groups"]:raise ValueError("existing pour polygon changed")
   ev["saved_pours"]=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs]
