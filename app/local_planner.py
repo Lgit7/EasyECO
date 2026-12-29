@@ -520,6 +520,13 @@ def compare(candidates,policy,pairs,context,stage,feedback):
         save(stage/'joint-search.json',history)
     if not ranked:return None
     _,i,winner,rows=min(ranked)
+    # Plan changes only when the bounded re-trial preserves all original
+    # hard checks. No budget or approval is inferred from a shorter route.
+    from power_rail_escape_refinement import refine_selected
+    rows,addition=refine_selected(winner,rows,policy,pairs,context)
+    if addition:
+        winner['route_screen'].update(addition)
+        if addition.get('post_selected_rail_refinement',{}).get('changed'):
+            save(stage/f'plan-{i}.json',dict(pcb_sha256=winner['pcb_sha256'],paths=rows))
     winner['local_plan']=dict(route_paths_pcb_sha256=winner['pcb_sha256'],route_paths=rows)
     return winner
-
