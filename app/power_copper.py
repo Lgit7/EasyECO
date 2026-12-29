@@ -234,7 +234,7 @@ def power_specs(index,policy,outline,keepouts):
                     guard=foreign_route_guard(rows,net,l,float(policy.get('clearance_mil',6))*MM)
                     g,bank_evidence=promote_bank(q,centres,route,allowed,guard,w,n)
                     if g is not None:strategy='prospective_anchor_bank'
-                    elif len(raw)==1 and item.get('anchors') and q and q.get('status')=='unresolved' and all(pad.get('known') for pad in vis['pads']):
+                    elif len(raw)==1 and item.get('anchors') and q and (q.get('status')=='unresolved' or (q.get('status')=='geometry_supported_prospective' and bank_evidence.get('reason')=='prospective bank conflicts with actual foreign route copper and clearance')) and all(pad.get('known') for pad in vis['pads']):
                         from power_bank_realization import native_pad_rectangles
                         from power_witness_bank import fit_native_pad_row_bank,physical_domain
                         pads=native_pad_rectangles(vis);clear=float(policy.get('clearance_mil',6))

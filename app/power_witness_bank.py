@@ -20,12 +20,24 @@ def fit_trial_bank(prior,centres,route,allowed,foreign_guard,pad_guard,width,nec
     scope='offline geometric proposal only; native repour, DRC, CAM and return verification still required'
     def refuse(reason):return None,{'accepted':False,'reason':reason,'scope':scope}
     if single_explicit_rail is not True:return refuse('requires one explicit rail and no bank competition')
-    if not isinstance(prior,dict) or prior.get('status')!='unresolved' or prior.get('issues')!=[SUPPORTED_REASON] or prior.get('bank_geometry_supported') is not False:return refuse('unsupported preflight status or missing physical binding')
+    if not isinstance(prior,dict):return refuse('unsupported preflight status or missing physical binding')
+    pending=(prior.get('status')=='unresolved' and prior.get('issues')==[SUPPORTED_REASON] and prior.get('bank_geometry_supported') is False)
+    collision_retry=(prior.get('status')=='geometry_supported_prospective' and prior.get('bank_geometry_supported') is True and prior.get('issues')==[] and prior.get('strategy') in ('convex_anchor_bank','rectangular_anchor_bank'))
+    if not (pending or collision_retry):return refuse('unsupported preflight status or missing physical binding')
     if prior.get('scope')!='prospective_geometry_not_copper_or_electrical_proof':return refuse('unknown preflight scope')
     if not isinstance(prior.get('net'),str) or not prior['net'] or prior['net'].upper() in ('GND','SW','SW_NODE','LX','PH','PHASE','BOOT','BST','FB') or prior.get('layer') not in (1,2):return refuse('sensitive or invalid net/layer')
     if any(type(a) not in (float,int) or not math.isfinite(a) for a in (width,neck)) or not .3<=neck<=width<=5:return refuse('unsupported width/neck')
     if any(g is None or not g.is_valid for g in (route,allowed,pad_guard,foreign_guard)) or route.geom_type not in ('LineString','MultiLineString') or route.is_empty or route.length<1e-6 or allowed.geom_type not in ('Polygon','MultiPolygon') or allowed.is_empty:return refuse('missing valid trial geometry')
     if any(g.geom_type not in ('Polygon','MultiPolygon') for g in (pad_guard,foreign_guard)):return refuse('guards must be known area geometry, even if empty')
+    if collision_retry:
+        # Recompute the specific hard-guard collision for this exact shape/route;
+        # labels, provided failure strings, or an unrelated failed gate are never enough.
+        try:
+            prior_shape,replay=promote_bank(prior,centres,route,allowed,foreign_guard,width,neck)
+        except (KeyError,ValueError,TypeError,IndexError,ArithmeticError):
+            return refuse('invalid bound native bank before retry')
+        if prior_shape is not None or replay.get('reason')!='prospective bank conflicts with actual foreign route copper and clearance':
+            return refuse('bound same-revision rail did not fail the foreign-copper guard')
     try:
         pa=prior['anchors']; expected={(str(a['ref']),str(a['pin'])):tuple(a['xy_mm']) for a in pa}
         actual={(str(a['ref']),str(a['pin'])):tuple(a['xy']) for a in centres}
