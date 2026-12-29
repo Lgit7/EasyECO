@@ -109,6 +109,9 @@ def policy_load(path, index, *, route_api_config_sha256=None):
         must(type(nets)==list and nets and set(nets)<=known & {'+5V','VEE'},'泪滴仅支持工程中的 +5V 和 VEE')
         count=policy.get('teardrop_trial_count',2)
         must(type(count)==int and 1<=count<=3,'泪滴试验限制 1 至 3 处')
+    if 'ground_via_rework' in policy:
+        from via_neck_stage import validate
+        validate(policy,index)
     return validate_full_route(policy,api_fingerprint=route_api_config_sha256),file_sha(Path(path))
 
 def preserved(base,candidate,original_files,original_parts,original_bom):
@@ -283,7 +286,10 @@ def protected_scope(key,before_board,after_board,before_index,after_index,eviden
     if key in ("copper","finish"):
         def paths(board):
             return sorted(canonical([t,o]) for t,i,o in records(board,"PCB") if o and t in ("LINE","ARC","VIA"))
-        if key=='copper' and evidence.get('rail_trial'):
+        if key=='copper' and evidence.get('ground_via_rework',{}).get('state')=='verified_rework_candidate':
+            from via_neck_stage import verify_change
+            verify_change(before_index,after_index,evidence,rail_policy,rail_context)
+        elif key=='copper' and evidence.get('rail_trial'):
             from rail_bank import verify_change
             verify_change(before_index,after_index,evidence,rail_policy,rail_context)
         else:
@@ -483,7 +489,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity')
+    modules=('pcb_visual','pcb_visual_graphics','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

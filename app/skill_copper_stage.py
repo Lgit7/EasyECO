@@ -808,7 +808,7 @@ def _run(index,context,trial=False,subset=None):
    dict(kind="evidence_blocker",source_stage="copper",message=str(e),refs=[],nets=[],metrics={})])
 
 
-def run(index,context):
+def _normal_copper(index,context):
     from rail_bank import eligible
     history=context.get('previous') or []
     origin=context.get('source_index')
@@ -855,3 +855,14 @@ def run(index,context):
     fallback['evidence']['repair_issues']=(retry or {}).get('issues',[])
     fallback['evidence']['rail_fallback']={'reason':result.get('issues',[]),'attempted':sorted(proof.get('removed_lines',{})),'initial_rail_capture':result.get('evidence',{}).get('post_rail_capture')}
     return fallback
+
+
+def run(index,context):
+    """The standard copper stage; optional explicitly authorized GND ECO."""
+    policy=context.get('policy',{})
+    if 'ground_via_rework' not in policy:
+        return _normal_copper(index,context)
+    from via_neck_stage import rework,validate
+    validate(policy,context['source_index'])
+    baseline=_normal_copper(index,context)
+    return rework(index,context,baseline)
