@@ -299,12 +299,20 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 raise ValueError("probe/native component coordinates mismatch")
         fields=probe["pins"]["fields"];known={f"{ref}_{num}":net for ref,o in model.items() for num,net in o["pins"].items()}
         seen={}
-        for row in probe["pins"]["rows"]:
-            pin=dict(zip(fields,row));key=pin.pop("PIN_NO");name=pin["PIN_NAME"]
+        raw_probes=[dict(zip(fields,row)) for row in probe["pins"]["rows"]]
+        from physical_pad_binding import bind_repeated_smd
+        multi_seen,multi_native,multi_proof=bind_repeated_smd(board,model,vis,known,raw_probes)
+        logical_present={p["PIN_NAME"] for p in raw_probes}
+        for pin in raw_probes:
+            pin=dict(pin);key=pin.pop("PIN_NO");name=pin["PIN_NAME"]
+            if name in multi_proof:continue
             if name in seen and pin!=seen[name]:raise ValueError("probe repeated pin has different geometry")
             seen[name]=pin
+        if multi_seen and (len(fields)!=len(set(fields)) or any(len(row)!=len(fields) for row in probe['pins']['rows']) or set(multi_seen)&set(seen)):
+            raise ValueError('expanded physical probe identity or raw row schema ambiguous')
+        seen.update(multi_seen)
         from native_authority import embedded_vias
-        exported={r:{"pins":{k:net for k,net in row["pins"].items() if r+"_"+k in seen}} for r,row in model.items()}
+        exported={r:{"pins":{k:net for k,net in row["pins"].items() if r+"_"+k in logical_present}} for r,row in model.items()}
         via_atoms=embedded_vias(index,{r:dict(row,footprint=vis["footprint_bindings"][r]) for r,row in model.items()},exported)
         for ref,atoms in via_atoms.items():
             part=model[ref]
@@ -315,6 +323,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 v=atom["via"];dx,dy=v["centerX"],v["centerY"]
                 vis["vias"].append(dict(id=ref+"."+ident,net=atom["net"],hole=v["holeDiameter"],
                     x=part["x"]+dx*math.cos(a)-dy*math.sin(a),y=part["y"]+dx*math.sin(a)+dy*math.cos(a)))
+        logical_probe_count=len(known)
+        expanded_names={(v["ref"],str(v["pin"]),v["id"]):key for key,v in multi_native.items()}
+        for logical,atoms in multi_proof.items():
+            net=known.pop(logical)
+            for atom in atoms:
+                key=atom["atom"]
+                if key in known:raise ValueError("expanded physical probe identity collision")
+                known[key]=net
         if set(seen)!=set(known):raise ValueError("probe/native pin inventory mismatch")
         for k,v in known.items():
             if v and seen[k]["NET_NAME"]!=v:raise ValueError("probe/native named net mismatch: "+k)
@@ -328,7 +344,10 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             angle=math.radians(q["angle"])
             px=q["x"]+x*math.cos(angle)-y*math.sin(angle)
             py=q["y"]+x*math.sin(angle)+y*math.cos(angle)
-            key=p["ref"]+"_"+str(p["pin"]);physical.setdefault(key,[]).append((px,py));physical_pads.setdefault(key,[]).append(p)
+            logical=p["ref"]+"_"+str(p["pin"])
+            key=expanded_names.get((p["ref"],str(p["pin"]),p["id"]),logical)
+            if logical in multi_proof and key==logical:raise ValueError("unbound physical repeated-pad object")
+            physical.setdefault(key,[]).append((px,py));physical_pads.setdefault(key,[]).append(p)
         for k,p in seen.items():
             if not any(math.hypot(x-p["PIN_X"],y-p["PIN_Y"])*MM<.004 for x,y in physical.get(k,[])):
                 raise ValueError("probe/native physical pad transform mismatch: "+k)
@@ -422,6 +441,10 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 for layer,k in zip(sel,keys):
                     if not all(polygons[k[0]][k[1]].covers(Point(x+r*math.cos(i*math.pi/4),y+r*math.sin(i*math.pi/4))) for i in range(8)):
                         raise ValueError("PTH annular copper not demonstrated")
+            if name in multi_native:
+                from physical_pad_binding import require_physical_shape
+                if len(keys)!=1 or keys[0][0]!=1:raise ValueError("unmapped repeated-pad copper layer "+name)
+                require_physical_shape(name,multi_native[name],p,polygons[1][keys[0][1]])
             attach(name,known[name] or "NC:"+name,keys)
             pin_layers[name]=sel
         for v in vis["vias"]:
@@ -460,6 +483,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             for l,path in lines:detail(projection[net],path,ground[3-l],l)
         report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
+        report["logical_probe_pins"]=logical_probe_count
+        report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
         if milling_proof:report["milled_cutouts"]=milling_proof
         if include_nets:

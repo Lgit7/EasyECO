@@ -48,9 +48,11 @@ def board_model(index,domain_policy=None):
         raise ValueError('only unrouted candidate accepted; protected existing copper must not be erased')
     parts=read(pcb)['parts']; vis,libs=collect_visual(pcb,parts); g,_,_=skills()
     if vis['missing_footprints']: raise ValueError('missing footprint')
+    from physical_pad_binding import bind_route_atoms
+    repeated=bind_route_atoms(pcb,parts,vis)
     refs=[]
     for r,p in parts.items():
-        for pad in libs[vis['footprint_bindings'][r]].values():
+        for pid,pad in libs[vis['footprint_bindings'][r]].items():
             if pad.get('specialPad') or pad['defaultPad']['padType'] not in ('RECT','OVAL','ELLIPSE'):raise ValueError('unsupported pad geometry '+r)
             x,y=g.rot(pad['centerX'],pad['centerY']*(-1 if p['layerId']==2 else 1),p['angle'])
             x+=p['x'];y+=p['y'];d=pad['defaultPad'];angle=(p['angle'] or 0)+(pad.get('padAngle',0) or 0)*(1 if p['layerId']==1 else -1)
@@ -60,7 +62,14 @@ def board_model(index,domain_policy=None):
             base_shape=box(-d['width']*MM/2,-d['height']*MM/2,d['width']*MM/2,d['height']*MM/2) if d['padType']!='ELLIPSE' else affinity.scale(Point(0,0).buffer(1),d['width']*MM/2,d['height']*MM/2)
             shape=affinity.translate(affinity.rotate(base_shape,angle,origin=(0,0)),x*MM,y*MM)
             if extra:shape=shape.buffer(extra*MM)
-            refs.append(dict(net=n,des=r,num=str(pad.get('num')),layers=ls,pad_shape=shape,poly=[(a*MM,b*MM),(c*MM,b*MM),(c*MM,e*MM),(a*MM,e*MM)],center=(x*MM,y*MM),bbox=(a,b,c,e)))
+            atom=repeated.get((r,pid));logical_pin=str(pad.get('num'));physical_pin=logical_pin
+            if atom:
+                if atom["logical_pin"]!=logical_pin or atom["net"]!=n or ls!=("TopLayer",) or math.dist(atom["xy_native"],(x,y))*MM>=.004:
+                    raise ValueError("repeated physical route atom changed during compilation")
+                physical_pin=atom["physical_pin"]
+            ref=dict(net=n,des=r,num=physical_pin,layers=ls,pad_shape=shape,poly=[(a*MM,b*MM),(c*MM,b*MM),(c*MM,e*MM),(a*MM,e*MM)],center=(x*MM,y*MM),bbox=(a,b,c,e))
+            if atom:ref.update(logical_num=logical_pin,physical_pad_uuid=pid,physical_atom_receipt=atom)
+            refs.append(ref)
     outlines=[o for _,t,i,o in doc.rows if t=='POLY' and o and o.get('polyType')=='BOARD_OUTLINE']
     if len(outlines)!=1 or outlines[0].get('layerId')!=11: raise ValueError('one rectangular outline required')
     p=outlines[0]['path']
@@ -75,6 +84,8 @@ def board_model(index,domain_policy=None):
             z=domain["zones"].get(domain["owners"].get(r["net"]))
             if not z or min(r["bbox"][0]-z[0],r["bbox"][1]-z[1],z[2]-r["bbox"][2],z[3]-r["bbox"][3])<clear-1e-6:
                 raise ValueError("actual route pad crosses explicit domain "+r["des"])
+    if len({(p["des"],p["num"]) for p in refs})!=len(refs):raise ValueError("unbound duplicate physical route endpoint")
+    if sum("physical_pad_uuid" in p for p in refs)!=len(repeated):raise ValueError("repeated physical route atom coverage mismatch")
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)

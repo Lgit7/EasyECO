@@ -522,3 +522,9 @@ Run `python -B tests/test_layout_copper_constraints.py --app app` (nine tests). 
 The [ground via diagnostic API](app/GROUND-VIA-TRIAL.md) can return a **candidate copy in memory** with larger lands on existing common-ground through-vias. It requires independent source, copper and drill identity, allowed land sizes and explicit positive margins. It never enlarges the hole, invents a ground connection, approves a design or runs automatically from the desktop.
 
 Run `python -B tests/test_via_neck_guards.py --app app`, `python -B tests/test_via_neck_trial.py --app app` and `python -B tests/test_ground_corridor.py --app app` (33 synthetic tests). On one two-layer fixture, the API reproduced the exact revised native input and declined a second change after rechecking the result. In independently captured artwork, the five selected ground-terminal pairs went from zero to five planar-width witnesses at 0.3048 mm. This does not establish a return current, impedance, ampacity or manufacturing approval.
+
+### Preserve each physical land of a shared logical pin
+
+Routing and exported-artwork checks now distinguish separate native top-side rectangular SMD lands with the same logical pin number. Each land must bind to its saved device, footprint, pad UUID and pad net; its own exported probe must agree on position, angle, dimensions and net. The artwork must cover the transformed land within the existing coordinate tolerance. This does not rename a net or alter the source board. Other ambiguous repeated-pad geometries remain unsupported.
+
+Run `python -B tests/test_repeated_route_atoms.py --app app` (14 synthetic tests). In a local fixture with nine lands sharing one logical pin, 85 lands now yield 85 distinct routing endpoints rather than 77. Across four previously captured artwork packages, an unrelated exported net-name mismatch still blocks validation. This is a pad-identity fix, not manufacturing approval.
