@@ -89,7 +89,11 @@ def region_model(board):
  m=collect_regions(records(board,"PCB"))
  if m["omitted"]:raise ValueError("unresolved native copper/outline objects: "+str(m["omitted"])[:400])
  if len(m["outlines"])!=1:raise ValueError("exactly one verified board outline required")
- return m,geom_commands(m["outlines"][0]["commands"])
+ from milled_cutout import native_cutouts,physical_outline
+ outer=geom_commands(m["outlines"][0]["commands"])
+ cuts=native_cutouts(list(records(board,"PCB")))
+ if cuts:m["milled_cutouts"]=cuts
+ return m,physical_outline(outer,cuts)
 def _legacy_plan_regions(index,policy):
  from shapely.geometry import box
  from shapely.ops import unary_union
@@ -115,25 +119,36 @@ def _legacy_plan_regions(index,policy):
   raise ValueError("unsafe/unknown board margin or exclusions")
  # Known existing prohibitions always preserved. For new automatic creation,
  # unsupported slots, nonrectangular geometry, plane or solid fill are blockers.
- if any(o["category"]=="fill" for o in m["objects"]) or any(t=="FILL" and o.get("layerId")==12 for t,i,o in rows):raise ValueError("existing copper/keepout/slot requires explicit polygon plan review")
+ if any(o["category"]=="fill" for o in m["objects"]):raise ValueError("existing copper/keepout/slot requires explicit polygon plan review")
+ # Exact locked milled contours are accepted only when region_model has verified
+ # native geometry; actual strict GKO and clear copper are required after repour.
  static=[o for o in m["objects"] if o["category"]=="keepout"]
  if static:
   from mechanical_copper import require_existing_keepouts
   # Native keeps the proven locked both-layer washer keepouts; CAM verifies actual exclusion.
   require_existing_keepouts(rows,outline,static)
- if not outline.equals(box(*outline.bounds)):raise ValueError("automatic creation only supports exact rectangle")
- # Native outline is inset; independent CAM must verify board clearance later.
- region=outline.buffer(-edge,join_style=2)
+ outer=box(*outline.bounds)
+ if not outline.equals(outer) and not m.get("milled_cutouts"):raise ValueError("automatic creation only supports exact rectangle")
+ # Keep the locked native internal cutout; the editor must clip copper on rebuild.
+ # Explicit per-layer rectangular cutout exclusions must contain the full
+ # opening plus the edge margin, and strict post-export CAM verifies them.
+ region=outer.buffer(-edge,join_style=2)
  if region.is_empty:raise ValueError("no valid copper area")
  result=[]
  for layer in layers:
-  reg=region
+  reg=region;rects=[]
   for e in ex:
    if not isinstance(e,dict) or set(e)!={"layer","bounds_mm","reason"} or e["layer"] not in layers or not isinstance(e["reason"],str) or not e['reason'].strip():raise ValueError("unverified exclusion")
    xy=e["bounds_mm"]
    if len(xy)!=4 or any(type(v) not in (int,float) or not math.isfinite(v) for v in xy) or not xy[0]<xy[2] or not xy[1]<xy[3]:raise ValueError("bad exclusion polygon")
-   if e["layer"]==layer:reg=reg.difference(box(*xy))
+   if e["layer"]==layer:
+    rects.append(box(*xy));reg=reg.difference(rects[-1])
+  if m.get("milled_cutouts"):
+   from milled_cutout import require_clearance_exclusions,split_hole_polygon
+   require_clearance_exclusions(m["milled_cutouts"],rects,edge)
   geoms=[reg] if reg.geom_type=="Polygon" else list(reg.geoms) if reg.geom_type=="MultiPolygon" else []
+  if m.get("milled_cutouts") and any(g.interiors for g in geoms):
+   geoms=[q for g in geoms for q in (split_hole_polygon(g,rects) if g.interiors else [g])]
   for k,g in enumerate(geoms):
    if g.area<4 or g.interiors:raise ValueError("hole/tiny region needs explicit complex polygon review")
    coords=list(g.exterior.coords)
@@ -252,7 +267,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 piece=union_all([g for _,g in group]);out=out.union(piece) if dark else out.difference(piece)
             if out.is_empty or not out.is_valid:raise ValueError("incomplete actual copper geometry")
             copper[layer]=out
-        border=union_all([o for p,o in parser.parse(z.read("Gerber_BoardOutlineLayer.GKO")) if p])
+        gko=z.read("Gerber_BoardOutlineLayer.GKO")
+        border=union_all([o for p,o in parser.parse(gko) if p])
+        from milled_cutout import native_cutouts,physical_outline,verify_gko,verify_drills,verify_drill_members
+        cuts=native_cutouts(rows)
+        milling_proof=[]
+        if cuts:
+            if not physical_outline(box(*outline.bounds),cuts).equals(outline):raise ValueError("actual native milling/outline model differs")
+            milling_proof=verify_gko(cuts,gko,copper,outline.bounds)
         # Native outline coordinates and Gerber board outline bound the exact
         # frame, with 10mil stroke. Probe verifies independently asymmetric parts.
         if border.is_empty or border.boundary.hausdorff_distance(outline.boundary)>.15:
@@ -305,6 +327,9 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 raise ValueError("probe/native physical pad transform mismatch: "+k)
         slots=[]
         holes=drill_points(z.read("Drill_PTH_Through.DRL"),slots)
+        if cuts:
+            verify_drill_members(z,holes,drill_points,bool(mechanical_copper))
+            verify_drills(cuts,holes+[tuple(h["drill_mm"]) for h in mechanical_copper.get("holes",[])],slots)
         slot_proof={}
         for pad in vis["pads"]:
             h=pad.get("hole") or {}
@@ -429,6 +454,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
         report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
+        if milling_proof:report["milled_cutouts"]=milling_proof
         if include_nets:
             netgeom={}
             for net,roots in roots_by_net.items():

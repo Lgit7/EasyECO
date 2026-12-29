@@ -135,6 +135,12 @@ def optimize_silk(index,board,files,stage,root,cam=None):
     rects=[q['path'] for t,k,q in records(board,'PCB') if t=='POLY' and q.get('layerId')==11 and q.get('polyType')=='BOARD_OUTLINE']
     if len(rects)!=1 or rects[0][0]!='R' or rects[0][5]!=0 or rects[0][6]!=0:raise ValueError('unsupported PCB outline for silk placement')
     _,x,y,w,h,*_=rects[0];bounds=box(x,-y,x+w,-y+h)
+    from milled_cutout import native_cutouts
+    if native_cutouts(list(records(board,'PCB'))):
+        from skill_copper_stage import region_model
+        _,effective=region_model(board)
+        # Qt text paths use y-flipped native mil; preserve actual circular void.
+        bounds=affinity.scale(effective,1/.0254,-1/.0254,origin=(0,0))
     def qbox(r,pad=0):return box(r.left()-pad,r.top()-pad,r.right()+pad,r.bottom()+pad)
     envelopes={};obstacles=defaultdict(list)
     for ref,c in parts.items():
@@ -292,7 +298,7 @@ def run(index:Path,context:dict)->dict:
         if auth.get('operate_copies') is True and auth.get('native') is True and auth.get('native_offline') is True and auth.get('publish') is False and context.get('stage_dir'):
             try:
                 from skill_finish_exec import capture_binding,plan,verify_delta,rebuild_teardrop_copper
-                from skill_release_stage import native_export,both_side_legend
+                from skill_release_stage import native_export,both_side_legend,milled_legend
                 from skill_teardrop_stage import write_candidate
                 import uuid
                 stage=Path(context['stage_dir']).resolve(strict=True);policy=context.get('policy',{})
@@ -344,6 +350,8 @@ def run(index:Path,context:dict)->dict:
                         raise ValueError('fresh native netlist/geometry readback not clean')
                     comparison=verify_delta(index,w,cam,ac,items,policy,proof,receipt,silk_index=silk_index,repour=repour)
                     after=both_side_legend(ac,root)
+                    legend_cutout=milled_legend(wboard,ac,root)
+                    if legend_cutout:attempt['actual_milled_legend']=legend_cutout
                     if any(after[k]['overlap_mm2']>evidence['before_legend'][k]['overlap_mm2']+1e-7 for k in after):
                         raise ValueError('silk candidate worsens actual Gerber mask intersections')
                     tears=script(root,'teardrop_review',wboard,ac)

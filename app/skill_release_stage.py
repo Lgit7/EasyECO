@@ -327,6 +327,21 @@ def cam_connectivity(board,cam,padmap,root):
             fixed_mechanical={}
             from static_mechanical import objects
             raw=list(records(board,'PCB'))
+            from milled_cutout import native_cutouts,verify_gko,verify_drills,verify_drill_members
+            cuts=native_cutouts(raw);milling_proof=[]
+            if cuts:
+                gko=z.read('Gerber_BoardOutlineLayer.GKO')
+                from skill_copper_stage import region_model
+                _,outline=region_model(board)
+                border=union_all([o for polarity,o in parse(gko) if polarity])
+                if border.is_empty or border.boundary.hausdorff_distance(outline.boundary)>.15:
+                    raise ValueError('manufacturing/native board outline transform disagreement')
+                milling_proof=verify_gko(cuts,gko,{l:union_all(g) for l,g in copper.items()},outline.bounds)
+                from skill_copper_stage import drill_points
+                strict_primary=drill_points(z.read('Drill_PTH_Through.DRL'))
+                verify_drill_members(z,strict_primary,drill_points,bool(objects(raw)[1]))
+                if set(strict_primary)!=set(pth):raise ValueError('independent plated drill inventory differs from primary')
+                verify_drills(cuts,pth+npth)
             if objects(raw)[1]:
                 from skill_copper_stage import region_model
                 from mechanical_copper import verify_and_remove
@@ -412,7 +427,7 @@ def cam_connectivity(board,cam,padmap,root):
         for x,y,d in npth:
             for l,arr in copper.items():
                 if any(arr[i].intersects(Point(x,y).buffer(d/2-.001)) for i in trees[l].query(Point(x,y).buffer(d/2))):issues['npth_copper_overlap'].append([l,x,y,d])
-        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),fixed_mechanical_copper=fixed_mechanical,scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
+        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),fixed_mechanical_copper=fixed_mechanical,milled_cutouts=milling_proof,scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
     finally:sys.path.remove(str(root/'scripts'))
 
 def match_all_drills(expected_round,expected_slots,actual_round,actual_slots,tolerance=.004):
@@ -525,6 +540,18 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
                 scope='fresh independent slot-aware topology proof; source plating/geometry, exact native pad map, actual full Excellon and both-side annulus graph; no electrical return, thermal, visual or manufacturing approval')
 
 
+def milled_legend(board,cam,root):
+    from native import records
+    from milled_cutout import native_cutouts,verify_archive_legend
+    cuts=native_cutouts(list(records(board,'PCB')))
+    if not cuts:return []
+    sys.path.insert(0,str(root/'scripts'))
+    try:
+        from teardrop_cam import parse
+        with zipfile.ZipFile(cam) as z:
+            return verify_archive_legend(cuts,z,parse)
+    finally:sys.path.remove(str(root/'scripts'))
+
 def run(index:Path,context:dict)->dict:
     issues=[];evidence={}
     try:
@@ -552,6 +579,10 @@ def run(index:Path,context:dict)->dict:
             evidence['both_side_legend']=both_side_legend(cam,root)
             if any(x['overlap_mm2']>1e-8 for x in evidence['both_side_legend'].values()):issues.append('actual Gerber silk/mask intersections')
         except Exception as exc:issues.append('unsupported actual both-side legend CAM: '+str(exc))
+        try:
+            ml=milled_legend(board,cam,root)
+            if ml:evidence['milled_legend']=ml
+        except Exception as exc:issues.append('actual milled-opening legend review unresolved: '+str(exc))
         try:evidence['gerber_physical_faces']=cam_face_preview(cam,root,evidence_dir)
         except Exception as exc:issues.append('actual Gerber face preview blocked: '+str(exc))
         try:
