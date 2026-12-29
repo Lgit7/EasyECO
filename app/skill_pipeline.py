@@ -462,7 +462,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

@@ -1,7 +1,7 @@
 """Native copper stage: create/rebuild only in an isolated candidate.
 A successful API call is not a manufacturing or electrical pass.
 """
-import base64,hashlib,json,math,os,stat,zipfile
+import base64,hashlib,json,math,os,stat,zipfile,time
 from pathlib import Path
 from collections import Counter
 from native import records,read,decode
@@ -510,6 +510,7 @@ def _run(index,context,trial=False,subset=None):
  from task_feedback import progress
  progress("铺铜 1/3 · 核对区域与原始制造层")
  issues=[];ev={};candidate=None;diagnostic_safe=False
+ began_ms=time.time_ns()//1_000_000;empty_pending=None
  try:
   auth=context.get("authorization",{})
   if auth.get("operate_copies") is not True or auth.get("native_offline") is not True or auth.get("external_ai") is not False or auth.get("publish") is not False:raise ValueError("copper stage lacks bounded local authorization")
@@ -590,8 +591,18 @@ def _run(index,context,trial=False,subset=None):
   keepout_violations=native_keepout_violations(candidate,before["resolved_keepouts"])
   if keepout_violations:raise PowerGeometryError("new copper stage violates native keepout",keepout_violations)
   from rail_bank import receipt
-  if read(idx)["parts"]!=read(candidate)["parts"] or live_noncopper(checked_board)!=live_noncopper(cb,new_ids)+receipt(removed):
+  old_noncopper=live_noncopper(checked_board);new_noncopper=live_noncopper(cb,new_ids)+receipt(removed)
+  if read(idx)["parts"]!=read(candidate)["parts"]:
    raise ValueError("non-copper geometry changed")
+  if old_noncopper!=new_noncopper:
+   # Narrowly witness native serialization of a single true-NC empty NET row.
+   # No rail-trial/keepout/track-edit exception and no user-provided evidence.
+   if trial or removed or new_ids or copper_base!=idx:raise ValueError("non-copper geometry changed")
+   from empty_net_normalization import begin
+   empty_pending=begin(idx,candidate,old_noncopper,new_noncopper,native_operation=result,
+       pre_native=a,post_native=b,pre_gerber=ev["pre_gerber"],post_gerber=ev["post_gerber"],
+       pre_path=baseline_cam,post_path=stage/"after-copper.zip",started_ms=began_ms)
+   ev["native_empty_net_normalization"]=empty_pending.facts
   if any(old[k]!=after.get(k) for k in old if k.startswith("sch/")):raise ValueError("schematic changed")
   try:post,_=region_model(cb)
   except ValueError as exc:
@@ -627,8 +638,12 @@ def _run(index,context,trial=False,subset=None):
   # An explicit native full-board check may be valid evidence but is not enough
   # to certify independent CAM island continuity and sensitive return safety.
   try:
-   ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"])
+   if empty_pending is not None:
+    from empty_net_normalization import finish
+    ev["native_empty_net_normalization"],ev["cam"]=finish(empty_pending,policy=context.get("policy",{}),power_proof=before["power_proof"],resolved_keepouts=before["resolved_keepouts"])
+   else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"])
   except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
+   if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM") from exc
    issues.append("独立CAM铜形/连通严格复核失败："+str(exc))
   else:
    cr=ev["cam"]["after"]
