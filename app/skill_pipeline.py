@@ -457,6 +457,26 @@ def layout_plan_signature(evidence,candidate):
         return x
     return digest([geometry_signature(candidate),sorted(canonical(rounded(x)) for x in paths)])
 
+def copper_repeat_engine_sha256():
+    from importlib.util import find_spec
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc')
+    try:
+        files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
+        files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
+        return digest(files)
+    except (AttributeError,OSError,TypeError,ValueError):return None # missing compiler: no skip authorization
+
+def copper_repeat_input(evidence,candidate,policy):
+    plan=layout_plan_signature(evidence,candidate)
+    if not plan:return None
+    # All actual layout/route geometry, native electrical identity and every
+    # validated policy field (including derived copper/keepout/connector rules)
+    # are included. Different geometry strategy or code must be tried normally.
+    engine=copper_repeat_engine_sha256()
+    if engine is None:return None
+    fields=dict(layout_plan_sha256=plan,policy_sha256=digest(policy),engine_sha256=engine,pad_identity_sha256=digest(saved_identity(candidate)[0]))
+    return dict(fields,key=digest(fields))
+
 def complete_native_round(stages):
     """Previously recorded native diagnostics, not necessarily an accepted round."""
     rows={r["stage"]:r for r in stages}
@@ -583,6 +603,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         preflight=data["stages"][0]
         initial_diagnostic=diagnostic
         completed_layout_plans={}
+        completed_copper_geometry_trials={}
         def run_round(iteration_index,iteration_feedback,stage_root):
             policy=json.loads(canonical(policy_original))
             diagnostic=bool(initial_diagnostic)
@@ -726,17 +747,34 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         # Policy is JSON data. Normalize real tuple coordinates once so the protected-scope
                         # gate compares exactly the same semantic policy as the stage context.
                         policy[k]=json.loads(canonical(v))
+                    if key=="layout" and policy.get("route_engine")=="local" and status in ("passed","needs_review"):
+                        repeat=copper_repeat_input(evidence,candidate,policy)
+                        if repeat:evidence["repeat_copper_input"]=repeat
+                    elif key=="copper":
+                        evidence["repeat_copper_policy_sha256"]=digest(policy)
+                        evidence["repeat_copper_engine_sha256"]=copper_repeat_engine_sha256()
                     recheck_stages()
                     save_stage(key,title,status,issues,evidence,stage_dir,files,candidate,current_binding,feedback)
                     if key=="layout" and policy.get("route_engine")=="local" and status in ("passed","needs_review"):
                         signature=layout_plan_signature(evidence,candidate)
-                        if signature and signature in completed_layout_plans:
-                            prior=completed_layout_plans[signature]
-                            reason="same physical layout and bound route plan as previous completed native diagnostic; do not duplicate native writes"
+                        repeat=evidence.get("repeat_copper_input") or {}
+                        repeat_key=repeat.get("key")
+                        if repeat_key and repeat_key in completed_layout_plans:
+                            prior=completed_layout_plans[repeat_key]
+                            reason="same physical layout, bound route, pad identity and complete strategy as previous completed native diagnostic; do not duplicate native writes"
                             data.update(state="needs_review",diagnostic=True,stopped_at="layout",
                                         duplicate_layout=dict(geometry_sha256=signature,previous_round=prior,reason=reason),
                                         issues=list(dict.fromkeys([*issues,reason])))
                             progress("重复实际布局及路径，保留已完成同形制造诊断，停止重复原生写入")
+                            dump(manifest_path,data)
+                            break
+                        repeat=evidence.get("repeat_copper_input") or {}
+                        repeat_key=repeat.get("key")
+                        if repeat_key and repeat_key in completed_copper_geometry_trials:
+                            prior=completed_copper_geometry_trials[repeat_key]
+                            reason="same physical layout, bound route, pad identity and complete copper policy/engine as actual previous native copper geometry blocker; skip duplicate native write"
+                            data.update(state="needs_review",diagnostic=True,stopped_at="layout",duplicate_layout=dict(geometry_sha256=signature,previous_round=prior,reason=reason,repeat_scope="captured_copper_geometry_blocker",repeat_copper_input=repeat),issues=list(dict.fromkeys([*issues,reason])))
+                            progress("重复实际铜区几何阻塞，未改变布局/路径/规则，停止重复原生写入")
                             dump(manifest_path,data)
                             break
                     if status!="passed":
@@ -799,7 +837,11 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             if complete_native_round(stages):
                 layout=next(s for s in stages if s["stage"]=="layout")
                 previous_signature=layout_plan_signature(layout.get("evidence",{}),layout.get("candidate"))
-                if previous_signature:completed_layout_plans.setdefault(previous_signature,iteration_index)
+                prior_repeat=(layout.get("evidence",{}).get("repeat_copper_input") or {}).get("key")
+                if previous_signature and prior_repeat:completed_layout_plans.setdefault(prior_repeat,iteration_index)
+            from workflow_repeat_guard import captured_copper_blocker
+            captured_key=captured_copper_blocker(stages)
+            if captured_key:completed_copper_geometry_trials.setdefault(captured_key,iteration_index)
             repeated=signature is not None and signature in seen
             if signature:seen.add(signature)
             snapshot=dict(round=iteration_index,rank=ranking,geometry_sha256=signature,

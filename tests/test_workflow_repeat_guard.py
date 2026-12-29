@@ -1,0 +1,62 @@
+"""Synthetic archive and binding regressions. Never manufacturing evidence."""
+import copy,hashlib,json,sys,tempfile,unittest,zipfile
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
+import workflow_repeat_guard as w
+
+def sha_bytes(b):return hashlib.sha256(b).hexdigest()
+class RepeatCapture(unittest.TestCase):
+    def setUp(self):
+        root=Path(__file__).parent/".artifacts";root.mkdir(exist_ok=True)
+        temp=tempfile.TemporaryDirectory(dir=root);self.addCleanup(temp.cleanup)
+        base=Path(temp.name).resolve();self.pad_id={"J1":{"pins":{"1":"VIN","2":"GND"}}}
+        bindings={}
+        for n in ("layout","route","copper/CopperCandidate"):
+            p=base/n/"board.eprj3";p.parent.mkdir(parents=True);p.write_text("synthetic",encoding="utf8");bindings[p]={p.name:sha_bytes(str(n).encode())}
+        lp=base/"layout/board.eprj3";rp=base/"route/board.eprj3";cp=base/"copper/CopperCandidate/board.eprj3"
+        g=base/"copper/actual-cam.zip"; members={"Gerber_TopLayer.GTL":b"synthetic top","Gerber_BottomLayer.GBL":b"synthetic bottom","FlyingProbeTesting.json":b"{}"}
+        with zipfile.ZipFile(g,"w") as z:
+            for k,v in members.items():z.writestr(k,v)
+        l=dict(layout_plan_sha256="1"*64,policy_sha256="2"*64,engine_sha256="3"*64,pad_identity_sha256=w._digest(self.pad_id))
+        l["key"]=w._digest(l);self.key=l["key"]
+        row=dict(status="retryable_geometry",neck_supported=False,net="VIN")
+        ev=dict(input_binding=bindings[rp],candidate_binding=bindings[cp],repeat_copper_policy_sha256=l["policy_sha256"],repeat_copper_engine_sha256=l["engine_sha256"],
+            post_gerber=dict(path=str(g),sha256=sha_bytes(g.read_bytes()),files={k:dict(bytes=len(v),sha256=sha_bytes(v)) for k,v in members.items()}),
+            native_operation=dict(saved=True,rebuilt=2),session_identity_proof=dict(all_other_raw_fields_equal=True),post_native_netlist={"synthetic":True},
+            post_drc=dict(state="passed",totalCount=0,failedItems=0,violations=[]),post_ratlines=dict(total=0,items=[],hasMore=False),
+            cam={"after":dict(shorts=[],splits={},ground_root_count=1,probe_pins=2,orphan_area_mm2={"1":0.,"2":0.},power_regions=[row])},geometry_feedback=[row])
+        self.stages=[dict(stage="layout",status="passed",candidate=str(lp),output_binding=bindings[lp],evidence=dict(repeat_copper_input=l)),
+            dict(stage="route",status="passed",candidate=str(rp),output_binding=bindings[rp]),
+            dict(stage="copper",status="needs_review",candidate=str(cp),input_binding=bindings[rp],output_binding=bindings[cp],evidence=ev,feedback=[dict(kind="retryable_geometry",message="Actual CAM power neck/keepout synthetic fixture")])]
+        for obj,name,f in [(w,"binding",lambda p:bindings[p]),(w,"saved_identity",lambda p:(self.pad_id,{}))]:
+            ctx=patch.object(obj,name,f);ctx.start();self.addCleanup(ctx.stop)
+    def mutate(self,fn):
+        r=copy.deepcopy(self.stages);fn(r);return w.captured_copper_blocker(r)
+    def test_positive_skip_key(self):self.assertEqual(w.captured_copper_blocker(self.stages),self.key)
+    def test_no_actual_failure_rejected(self):self.assertIsNone(self.mutate(lambda r:r[2]["evidence"].update(geometry_feedback=[])))
+    def test_wrong_archive_member_hash_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"]["post_gerber"]["files"]["Gerber_TopLayer.GTL"].update(sha256="9"*64)))
+    def test_wrong_archive_member_size_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"]["post_gerber"]["files"]["Gerber_TopLayer.GTL"].update(bytes=999)))
+    def test_missing_orphan_layer_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"]["cam"]["after"].update(orphan_area_mm2={})))
+    def test_mismatched_strategy_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"].update(repeat_copper_policy_sha256="9"*64)))
+    def test_mismatched_engine_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"].update(repeat_copper_engine_sha256="9"*64)))
+    def test_wrong_pad_rejected(self):
+        def change(r):
+            l=r[0]["evidence"]["repeat_copper_input"];l["pad_identity_sha256"]="9"*64;l["key"]=w._digest({k:v for k,v in l.items() if k!="key"})
+        self.assertIsNone(self.mutate(change))
+    def test_native_failure_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"]["post_drc"].update(totalCount=1)))
+    def test_not_clean_ratlines_rejected(self):
+        self.assertIsNone(self.mutate(lambda r:r[2]["evidence"]["post_ratlines"].update(total=1)))
+    def test_approved_copper_is_not_captured_blocker(self):
+        self.assertIsNone(self.mutate(lambda r:r[2].update(status="passed")))
+    def test_missing_engine_disables_skip_not_pipeline(self):
+        import skill_pipeline as sp
+        with patch.object(sp,"layout_plan_signature",return_value="a"*64),patch.object(sp,"copper_repeat_engine_sha256",return_value=None):
+            self.assertIsNone(sp.copper_repeat_input({},Path("not-a-real-pcb"),{}))
+if __name__=="__main__":unittest.main(verbosity=2)
