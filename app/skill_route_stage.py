@@ -171,17 +171,70 @@ def build_dsn(m,p,selected,protected=(),margin_mil=.1):
     # Layer and allowed-zone policies are enforced independently on the actual returned geometry.
     return text,{v:k for k,v in alias.items()}
 
+def validated_route_width_scale(text,meta):
+    """Verify the unit actually declared in the routed part of this SES.
+    The upstream parser reports the first declaration, commonly from placement.
+    Never apply a grid from a label, a quoted string, or a different section.
+    """
+    import re
+    token=re.compile(r'"(?:[^"\\]|\\.)*"|;[^\r\n]*|\(|\)|[^();\s"]+')
+    stack=[];units=[];routes=0;route_units=[];at_root=0;malformed=False;roots=0;end=0
+    for it in token.finditer(text):
+        if text[end:it.start()].strip():malformed=True
+        end=it.end();s=it.group(0)
+        if s.startswith(";"):continue
+        if s=="(":
+            if not stack:roots+=1
+            elif not stack[-1] or stack[-1][0]=="resolution":malformed=True
+            stack.append([]);continue
+        if s==")":
+            if not stack:return {}
+            n=stack.pop();tag=n[0] if n else None;ancestry=tuple(x[0] if x else None for x in stack)
+            if not stack:at_root+=int(tag=="session")
+            if tag=="routes" and ancestry==("session",):routes+=1
+            if tag=="resolution":
+                if len(n)!=3 or not n[1].isascii() or not n[2].isascii() or not n[2].isdecimal():
+                    malformed=True;continue
+                key=(n[1].lower(),int(n[2]))
+                if key[1]<=0:raise ValueError("invalid SES physical resolution")
+                units.append(key)
+                if ancestry==("session","routes"):route_units.append(key)
+            continue
+        if not stack:malformed=True
+        elif len(stack[-1])<4:stack[-1].append(s)
+    if text[end:].strip():malformed=True
+    if len(set(units))>1:raise ValueError("inconsistent SES physical resolutions in exported file")
+    if stack or roots!=1 or at_root!=1 or malformed or routes!=1 or route_units!=[("mil",1000)] or not units:return {}
+    return meta
+
+def restored_ses_width(raw, requested, meta):
+    """Round the requested minimum OUTWARD to this SES's verified mil/1000 grid.
+    Never reduce wider routed copper or apply an unknown importer's resolution.
+    Independent post-import and saved-board geometry checks are still mandatory.
+    """
+    if any(type(x) not in (float,int) or not math.isfinite(x) or x<=0 for x in (raw, requested)):
+        raise ValueError("invalid physical trace width")
+    unchanged=max(raw,requested)
+    if type(meta) is not dict or meta.get("unit")!="mil" or meta.get("denominator")!=1000 or meta.get("mm_per_count")!=.0254/1000:
+        return unchanged
+    step=meta["mm_per_count"]
+    # Preserve intentional off-grid imported widths, as well as wider on-grid routes.
+    if abs(raw/step-round(raw/step))>1e-7:return unchanged
+    ticks=math.ceil(math.nextafter(requested/step,-math.inf))
+    return max(unchanged,ticks*step)
+
 def solver(m,p,selected,stage,protected=(),margin_mil=.1):
     text,alias=build_dsn(m,p,selected,protected,margin_mil)
     (stage/'input.dsn').write_text(text,'ascii')
-    session=engine(text);(stage/'result.ses').write_text(session,'utf8'); tracks,vias,_=ses_import.parse_ses(session)
+    session=engine(text);(stage/'result.ses').write_text(session,'utf8'); tracks,vias,meta=ses_import.parse_ses(session)
+    meta=validated_route_width_scale(session,meta)
     for o in tracks+vias:
         if o['net'] not in alias or alias[o['net']] not in selected: raise ValueError('unexpected routed net')
         o['net']=alias[o['net']]
     for v in vias:
         if v['padstack'].strip('"')!='via_main': raise ValueError('unexpected via template')
         v['pad']=24*MM
-    for t in tracks:t['w']=max(t['w'],p['widths'].get(t['net'],p['width_mil'])*MM)
+    for t in tracks:t['w']=restored_ses_width(t['w'],p['widths'].get(t['net'],p['width_mil'])*MM,meta)
     return tracks,vias
 
 def geometry_equal(old,new,allowed_nets):
