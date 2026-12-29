@@ -7,6 +7,7 @@ import hashlib, json, math, re, shutil, itertools
 import power_topology as PT
 import multichannel_layout as MC
 import repeated_star_layout as RS
+import differential_cluster_layout as DC
 from types import SimpleNamespace
 
 MM=.0254
@@ -626,8 +627,22 @@ def assess(m,frame,pos,pairs,rules):
         qq=[p for p in pads if p['ref']==a and p['net'] in shared]
         spans=[dist(p['xy'],q['xy'])*MM for p in pp for q in qq if p['net']==q['net']]
         link=m['links'].get(r)
+        owned=m.get('bound_bypass',{}).get(r)
+        if not link and owned:
+            # Exact current-project critical pair evidence is a distinct
+            # ownership basis; do not equate shared rail name with ownership.
+            detail=[]
+            for pin,q,peerpin,n in owned:
+                lp=[p for p in pads if p['ref']==r and p['pin']==pin and p['net']==n]
+                lq=[p for p in pads if p['ref']==q and p['pin']==peerpin and p['net']==n]
+                if len(lp)!=1 or len(lq)!=1:break
+                detail.append(dict(net=n,pin=pin,peer=q,peer_pin=peerpin,length_mm=dist(lp[0]['xy'],lq[0]['xy'])*MM))
+            if len(detail)==len(owned):
+                primary=next((z for z in detail if z['net'] not in m['ground']),detail[0])
+                link=dict(peer=primary['peer'],net=primary['net'],pin=primary['pin'],peer_pin=primary['peer_pin'],
+                          evidence='exact explicit critical pin-pair ownership; physical loop remains subject to actual route/CAM',pairs=detail)
         if link:
-            q=link['peer'];n=link['net'];lp=[p for p in pads if p['ref']==r and p['net']==n];lq=[p for p in pads if p['ref']==q and p['net']==n]
+            q=link['peer'];n=link['net'];lp=[p for p in pads if p['ref']==r and p['net']==n and (not link.get('pin') or p['pin']==link['pin'])];lq=[p for p in pads if p['ref']==q and p['net']==n and (not link.get('peer_pin') or p['pin']==link['peer_pin'])]
             lpdist=min((dist(p['xy'],v['xy'])*MM for p in lp for v in lq),default=None)
         else:lpdist=None
         passives[r]=dict(anchor=a,shared=sorted(shared),nearest_pin_mm=min(spans,default=None),functional_link=link,link_pin_mm=lpdist)
@@ -738,6 +753,7 @@ def run(index:Path,context:dict):
         m=model(index,context);graph=m['power_topology']
         channel_graph=MC.infer(m,rules);m['multichannel_graph']=channel_graph
         star_graph=RS.infer(m,rules);m['repeated_star_graph']=star_graph
+        differential_graph=DC.infer(m,rules,policy);m['bound_bypass']=DC.bound_bypass(m,policy)
         base_pairs=critical(m,policy)
         # Exact pin-to-pin supply and return chains, not one arbitrary net span.
         mandatory=dict(graph,pairs=[p for p in graph['pairs'] if p['mandatory']])
@@ -787,7 +803,7 @@ def run(index:Path,context:dict):
                     for rr,two in PT.aligned_bank_variants(m,frame,one,graph,edge,spacing,others,max_results=2):
                         outs.append((two,set(refs)|set(rr)))
             return outs
-        channel_cache={};star_cache={}
+        channel_cache={};star_cache={};diff_cache={}
         for j,frame in enumerate(frames):
             progress(f"功能布局 · 评估板框 {j+1}/{len(frames)}")
             try:
@@ -803,6 +819,15 @@ def run(index:Path,context:dict):
                     if frame not in star_cache:star_cache[frame]=RS.candidates(m,frame,edge,spacing,rules,star_graph)
                     opts=star_cache[frame]
                     ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
+                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
+                if bank is None and differential_graph and j<2:
+                    if frame not in diff_cache:diff_cache[frame]=DC.variants(m,frame,edge,spacing,rules,policy,differential_graph)
+                    opts=diff_cache[frame]
+                    # Each pitch alternative includes ordinary and exact
+                    # bypass variants. Skip in pairs to compare actual pitch
+                    # and residual-placement alternatives before feedback.
+                    k=(style*6)%len(opts) if opts else 0
+                    ordered=opts[k:]+opts[:k]
                     bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
                 if bank is not None:pos=bank
                 else:pos=pack(m,frame,style,edge,spacing)
@@ -874,6 +899,9 @@ def run(index:Path,context:dict):
                             yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
                     if star_graph:
                         for joint in RS.candidates(m,frame,edge,spacing,rules,star_graph):
+                            yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
+                    if differential_graph:
+                        for joint in DC.variants(m,frame,edge,spacing,rules,policy,differential_graph):
                             yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
                     if graph['stages']:
                         # Actual prior route failures identify the exact hot

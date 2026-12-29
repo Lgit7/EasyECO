@@ -230,8 +230,13 @@ def bank_anchor_screen(groups,tracks):
                 failure_count=sum(r['status']=='unresolved' for r in rows))
 
 
-def solve(m,policy,attempts=5,*,bank_report=None):
+def solve(m,policy,attempts=5,*,bank_report=None,order_strategy='normal'):
     pairs=[{k:a[k] for k in ('net','from','to')} for a in policy.get('critical_pairs',[])]
+    if order_strategy=='restricted_first':
+        strict={n for n,ls in policy.get('net_layers',{}).items() if len(ls)==1}
+        # The same exact pair list, reordered for a real alternate grid trial.
+        pairs=sorted(pairs,key=lambda p:(p['net'] not in strict,p['net']))
+    elif order_strategy!='normal':raise ValueError('unknown route order strategy')
     targets=chains(m,pairs)
     priority={a['net'] for a in targets}|set(policy.get('critical_nets',[]))
     q=normalize_policy(dict(policy,route_engine='specified',route_paths=[],critical_pairs=targets_without_tags(targets),
@@ -249,7 +254,7 @@ def solve(m,policy,attempts=5,*,bank_report=None):
     groups=bank_anchor_evidence(m,bank_report)
     preferred=bank_layer_preferences(m,q,groups)
     for attempt in range(attempts):
-        row={'round':attempt+1}
+        row={'round':attempt+1,'routing_order':order_strategy}
         base_layers=q['net_layers']
         # Reserve a search after the first feasible baseline for a bank-aware route retaining the
         # baseline route, then resume ordinary attempts. More restrictive
@@ -425,6 +430,17 @@ def compare(candidates,policy,pairs,context,stage,feedback):
             q['critical_pairs']=pairs
             q['critical_nets']=list(dict.fromkeys(q.get('critical_nets',[])+[p['net'] for p in pairs]))
             result=solve(m,q,5,bank_report=c.get('power_bank_preflight'))
+            if not result['paths'] and any(len(z)==1 for z in q.get('net_layers',{}).values()):
+                # Exact restricted-layer escape order is a genuinely different
+                # trial, bounded separately after the normal attempts failed.
+                # The original layer restrictions and required paths are not
+                # changed. Preserve unsuccessful baseline evidence.
+                original=result
+                alt=solve(m,q,5,bank_report=c.get('power_bank_preflight'),order_strategy='restricted_first')
+                if alt['paths']:
+                    result=alt;result['previous_order_attempts']=original['attempts']
+                else:
+                    result['attempts']+=alt['attempts']
             rows=result.pop('paths')
             if binding(index)!=m['files']:raise ValueError('layout changed during planning')
             c['route_screen']=result
