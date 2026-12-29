@@ -148,8 +148,14 @@ def model(index,context):
     from edit import geometry
     hasp=any(t=='POUR' and o for _,t,_,o in doc.rows)
     from static_mechanical import objects
-    static,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows],frame)
-    if static and not frame:raise ValueError('static NPTH needs fixed rectangular board')
+    raw_rows=[(t,i,o) for _,t,i,o in doc.rows]
+    static,static_boxes=objects(raw_rows,frame)
+    from milled_layout import locked_cutouts,protected_boxes
+    fixed_mills,mills=locked_cutouts(raw_rows,frame)
+    if mills:
+        static.update(fixed_mills)
+        static_boxes=[*static_boxes,*protected_boxes(mills,frame,policy.get('mechanical_keepouts',[]),rules.get('edge_mm',3))]
+    if static and not frame:raise ValueError('fixed mechanical geometry needs rectangular board')
     if any(geometry(t,o) and (t!='POURED' or hasp) and (t,i) not in static for _,t,i,o in doc.rows):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
@@ -205,7 +211,7 @@ def choose_frames(m,rules):
 
 def pack(m,frame,style,edge,spacing):
     left,bottom,right,top=frame;W=right-left;H=top-bottom
-    pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@npth:'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
+    pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@'+x.get('kind','npth')+':'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
     from static_mechanical import axis_records
     for axis in axis_records(m.get('mechanical_axis')):bounds['@axis:'+axis['ref']]=tuple(axis['box'])
     groups=list(m['groups'])
@@ -598,7 +604,7 @@ def assess(m,frame,pos,pairs,rules):
     for r,b in bb.items():
         if axis_body_issue(m.get('mechanical_axis'),r,b):issues.append('fixed mechanical axis exclusion '+r)
         for h in m.get('static_mechanical',[]):
-            if gap(b,tuple(h['box']))<spacing-1e-6:issues.append('fixed NPTH mechanical clearance '+r+' '+h['id'])
+            if gap(b,tuple(h['box']))<spacing-1e-6:issues.append('fixed '+h.get('kind','NPTH')+' mechanical clearance '+r+' '+h['id'])
     for r,q in itertools.combinations(bb,2):
         if gap(bb[r],bb[q])<spacing-1e-6:issues.append('assembly gap '+r+' '+q)
     for r,v in mechanical.items():

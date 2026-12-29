@@ -34,7 +34,11 @@ def board_model(index):
     doc=Document(pcb,'PCB')
     active_pours=any(t=='POUR' and o for _,t,i,o in doc.rows)
     from static_mechanical import objects
-    statics,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows])
+    raw_rows=[(t,i,o) for _,t,i,o in doc.rows]
+    statics,static_boxes=objects(raw_rows)
+    from milled_layout import locked_cutouts,frame_validate
+    fixed_mills,mills=locked_cutouts(raw_rows,require_frame=False)
+    statics.update(fixed_mills)
     if any(geometry(t,o) and (t!='POURED' or active_pours) and (t,i) not in statics for _,t,i,o in doc.rows):
         raise ValueError('only unrouted candidate accepted; protected existing copper must not be erased')
     parts=read(pcb)['parts']; vis,libs=collect_visual(pcb,parts); g,_,_=skills()
@@ -58,11 +62,12 @@ def board_model(index):
     if p[:1]!=['R'] or len(p)<5 or (p[5:] and p[5]!=0) or (len(p)>6 and p[6]):raise ValueError('unsupported complex/rotated outline')
     _,x,y,w,h,*_=p
     bounds=x,y-h,x+w,y
-    statics,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows],bounds)
+    statics,static_boxes=objects(raw_rows,bounds)
+    frame_validate(mills,bounds)
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)
-    return dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
+    return dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,milled_cutouts=mills,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
 
 def normalize_policy(raw, m):
     allowed={'route_paths','route_engine','critical_nets','critical_pairs','priority','widths','width_mil','clearance_mil','route_layers','ground','ground_nets','zones','reserved_corridors','mechanical_keepouts','net_layers','route_probe','edge_mil','max_short_segments','max_detour_ratio','max_critical_length_mm','max_critical_vias','defer_ground','allow_unverified_source_preview'}
@@ -98,6 +103,12 @@ def normalize_policy(raw, m):
             rects.append(dict(d,kind=kind,layers=ls))
     from static_mechanical import route_keepouts
     rects.extend(route_keepouts(m.get('static_mechanical',[])))
+    if m.get('milled_cutouts'):
+        from milled_layout import protected_boxes,validate_route_pads
+        fixed=protected_boxes(m['milled_cutouts'],m['bounds'],p['mechanical_keepouts'],p['edge_mil']*MM)
+        validate_route_pads(m['refs'],fixed)
+        # The same explicit both-layer rectangle is already in rects; route
+        # solver and physical track/via metrics enforce it without duplicate geometry.
     p['rectangles']=rects
     for pair in p['critical_pairs']:
         if set(pair)!={'net','from','to'} or pair['net'] not in p['critical_nets']:raise ValueError('critical pair invalid')

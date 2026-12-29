@@ -220,6 +220,8 @@ def protected_scope(key,before_board,after_board,before_index,after_index,eviden
     evidence=evidence or {}
     from static_mechanical import assert_preserved,validate_axis_board
     assert_preserved(list(records(before_board,'PCB')),list(records(after_board,'PCB')),stage=key)
+    from milled_layout import assert_preserved as preserve_milled
+    preserve_milled(list(records(before_board,'PCB')),list(records(after_board,'PCB')))
     if rail_policy and rail_policy.get('mechanical_axis') is not None:validate_axis_board(after_index,rail_policy['mechanical_axis'])
     # Only the layout stage may change component geometry or board outline.
     if key!="layout":
@@ -470,7 +472,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
