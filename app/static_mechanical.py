@@ -74,8 +74,25 @@ def locked_refs(rows):
         if parent in byid and byid[parent].get('locked') is True and o.get('locked') is True:out.add(ref)
     return out
 def axis_binding(rule,parts,footprints,locked,frame):
-    """Explicit fixture constraint, never inferred from an IC name."""
+    """Explicit fixture constraint(s), never inferred from an IC name.
+
+    One legacy dict is retained exactly. Multiple axes must each have a distinct
+    actual locked top footprint and non-overlapping explicit exclusion circles.
+    """
     if rule is None:return None
+    if isinstance(rule,list):
+        if not rule:raise ValueError('empty explicit mechanical axes')
+        axes=[_axis_one(item,parts,footprints,locked,frame) for item in rule]
+        if len({a['ref'] for a in axes})!=len(axes):raise ValueError('duplicate explicit mechanical axis ref')
+        for i,a in enumerate(axes):
+            for b in axes[i+1:]:
+                if math.dist(a['point_mil'],b['point_mil'])<a['radius_mil']+b['radius_mil']-1e-6:
+                    raise ValueError('overlapping explicit mechanical axis exclusion circles')
+        return axes
+    return _axis_one(rule,parts,footprints,locked,frame)
+
+
+def _axis_one(rule,parts,footprints,locked,frame):
     keys={'ref','footprint','center_mm','radius_mm','tolerance_mm','evidence'}
     if not isinstance(rule,dict) or set(rule)!=keys or not isinstance(rule['evidence'],str) or not rule['evidence'].strip():raise ValueError('invalid explicit mechanical_axis binding')
     ref=rule['ref'];c=rule['center_mm'];rad=rule['radius_mm'];tol=rule['tolerance_mm']
@@ -85,10 +102,16 @@ def axis_binding(rule,parts,footprints,locked,frame):
     if math.dist((parts[ref]['x']*MM,parts[ref]['y']*MM),c)>tol+1e-8:raise ValueError('locked sensor does not match explicitly requested axis')
     if not frame or not (frame[0]<=point[0]-r and frame[1]<=point[1]-r and frame[2]>=point[0]+r and frame[3]>=point[1]+r):raise ValueError('mechanical axis halo outside fixed frame')
     return dict(rule,point_mil=point,radius_mil=r,box=(point[0]-r,point[1]-r,point[0]+r,point[1]+r))
+def axis_records(axis):
+    return axis if isinstance(axis,list) else [axis] if axis else []
+
+
 def axis_body_issue(axis,ref,b):
-    if not axis or axis['ref']==ref:return False
-    x,y=axis['point_mil'];d=math.hypot(max(0,b[0]-x,x-b[2]),max(0,b[1]-y,y-b[3]))
-    return d<axis['radius_mil']-1e-6
+    for a in axis_records(axis):
+        if a['ref']==ref:continue
+        x,y=a['point_mil'];d=math.hypot(max(0,b[0]-x,x-b[2]),max(0,b[1]-y,y-b[3]))
+        if d<a['radius_mil']-1e-6:return True
+    return False
 def validate_axis_board(index,rule):
     """Read actual candidate body/pad/hole geometry even after route or pour."""
     if rule is None:return

@@ -206,7 +206,8 @@ def choose_frames(m,rules):
 def pack(m,frame,style,edge,spacing):
     left,bottom,right,top=frame;W=right-left;H=top-bottom
     pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@npth:'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
-    if m.get('mechanical_axis'):bounds['@axis']=tuple(m['mechanical_axis']['box'])
+    from static_mechanical import axis_records
+    for axis in axis_records(m.get('mechanical_axis')):bounds['@axis:'+axis['ref']]=tuple(axis['box'])
     groups=list(m['groups'])
     # Real net graph drives group order. Different seeds change functional adjacency and physical orientation.
     def weight(g,h):
