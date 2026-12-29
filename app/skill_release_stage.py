@@ -222,8 +222,15 @@ def verified_pad_geometry(board,padmap,*,allow_slots=False):
     import math
     parts=read(board)['parts'];visual,_=collect_visual(board,parts)
     if visual['omitted'] or visual['missing_footprints']:raise ValueError('unknown exact physical pad geometry')
-    physical={}
+    physical={};fixed={}
+    if any(not p.get('ref') or not p.get('pin') for p in visual['pads']):
+        from native import records
+        from skill_copper_stage import region_model
+        from mechanical_copper import verified_visual_fixed
+        _,outline=region_model(board)
+        fixed=verified_visual_fixed(list(records(board,'PCB')),outline,visual['pads'])
     for p in visual['pads']:
+        if p.get('id') in fixed and not p.get('ref') and not p.get('pin'):continue
         key=(p.get('ref'),str(p.get('pin')))
         physical.setdefault(key,[]).append(p)
     result={}
@@ -317,6 +324,20 @@ def cam_connectivity(board,cam,padmap,root):
                 elif 'PTH' in n.upper():pth+=data
                 else:raise ValueError('ambiguous drill plating '+n)
             pth=list(set(pth));npth=list(set(npth))
+            fixed_mechanical={}
+            from static_mechanical import objects
+            raw=list(records(board,'PCB'))
+            if objects(raw)[1]:
+                from skill_copper_stage import region_model
+                from mechanical_copper import verify_and_remove
+                _,outline=region_model(board)
+                if set(copper)!={1,2}:raise ValueError('fixed NPTH verification requires exactly two copper layers')
+                files=[n for n in drills if 'NPTH' in n.upper()]
+                if files!=['Drill_NPTH_Through.DRL']:raise ValueError('unresolved additional NON_PLATED drill file')
+                physical,fixed_mechanical=verify_and_remove(raw,outline,z,{l:union_all(g) for l,g in copper.items()})
+                if sorted(tuple(h['drill_mm']) for h in fixed_mechanical['holes'])!=sorted(npth):
+                    raise ValueError('independent fixed NPTH inventory mismatch')
+                copper={l:list(g.geoms) if g.geom_type=='MultiPolygon' else [g] for l,g in physical.items()}
         parent={};trees={}
         for l,arr in copper.items():
             trees[l]=STRtree(arr)
@@ -391,7 +412,7 @@ def cam_connectivity(board,cam,padmap,root):
         for x,y,d in npth:
             for l,arr in copper.items():
                 if any(arr[i].intersects(Point(x,y).buffer(d/2-.001)) for i in trees[l].query(Point(x,y).buffer(d/2))):issues['npth_copper_overlap'].append([l,x,y,d])
-        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
+        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),fixed_mechanical_copper=fixed_mechanical,scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
     finally:sys.path.remove(str(root/'scripts'))
 
 def match_all_drills(expected_round,expected_slots,actual_round,actual_slots,tolerance=.004):

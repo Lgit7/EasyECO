@@ -44,6 +44,14 @@ def _blank_scope(index):
     # This narrow exception does not infer embedded/multiple or standalone pads.
     visual,libs=collect_visual(board,parts);need(not visual['missing_footprints'] and not visual['omitted'],'unresolved actual footprint geometry')
     rows=list(records(board,'PCB'));refs={};components={};padnets={}
+    fixed_mechanical={}
+    if any(t=='PAD' and o for t,i,o in rows):
+        from static_mechanical import objects
+        need(bool(objects(rows)[1]),'unsupported standalone physical PAD')
+        from mechanical_copper import verified_visual_fixed
+        from skill_copper_stage import region_model
+        _,outline=region_model(board)
+        fixed_mechanical=verified_visual_fixed(rows,outline,visual['pads'])
     for t,i,o in rows:
         if t=='ATTR' and o and o.get('key')=='Designator':
             r=o.get('value');cid=o.get('parentId');need(r in parts and isinstance(cid,str) and r not in refs and cid not in refs.values(),'ambiguous physical ref');refs[r]=cid
@@ -51,7 +59,7 @@ def _blank_scope(index):
             need(o and i not in components,'missing or duplicate physical component');components[i]=o
         elif t=='PAD_NET':
             key=decode(i);need(isinstance(key,list) and len(key)==4 and key[0]=='PAD_NET' and all(isinstance(k,str) for k in key[1:]) and tuple(key[1:]) not in padnets and o and isinstance(o.get('padNet'),str),'ambiguous physical PAD_NET');padnets[tuple(key[1:])]=o['padNet']
-        elif t=='PAD' and o:raise ValueError('empty NET normalization: unsupported standalone physical PAD')
+        elif t=='PAD' and o:need(i in fixed_mechanical,'unsupported standalone physical PAD')
         if o and t in ('LINE','ARC','VIA','POUR','FILL') and (t in ('VIA','POUR') or o.get('layerId') in (1,2)):
             need(isinstance(o.get('netName'),str) and bool(o['netName']),'unbound conductive object')
     need(set(refs)==set(parts) and set(refs.values())==set(components),'physical component identity incomplete')
@@ -65,7 +73,7 @@ def _blank_scope(index):
             if not net:physical_nc.append([ref,n,cid,pid])
         need(seen_pins==set(part['pins']),'logical pin/physical pad inventory mismatch')
     need(expected==padnets and len(physical_nc)==len(blank),'actual physical PAD_NET scope mismatch')
-    return {'nc_pins':[list(x) for x in sorted(blank)],'physical_nc_atoms':sorted(physical_nc),'physical_pad_count':len(expected)}
+    return {'nc_pins':[list(x) for x in sorted(blank)],'physical_nc_atoms':sorted(physical_nc),'physical_pad_count':len(expected),'fixed_mechanical_ids':sorted(fixed_mechanical)}
 def static_delta(source,candidate,before,after):
     delta(before,after)
     src,sb,board,pages=inspect_project(source);dst,db,post,postpages=inspect_project(candidate)
@@ -142,4 +150,7 @@ def finish(pending,*,policy,power_proof=(),resolved_keepouts=()):
     need(isinstance(cam,dict) and isinstance(cam.get('before'),dict) and isinstance(cam.get('after'),dict),'no current independent CAM')
     for key in ('before','after'):
         c=cam[key];need(type(c.get('probe_pins')) is int and c['probe_pins']==f['official_pin_count'] and c.get('shorts')==[] and c.get('splits')=={},'CAM pin coverage/short/split mismatch')
+        ids=f.get('fixed_mechanical_ids',[])
+        actual=c.get('fixed_mechanical_copper',{}).get('holes',[])
+        need(sorted(h.get('id') for h in actual)==ids,'standalone mechanical hole fresh CAM scope mismatch')
     return dict(f,status='verified_only_empty_net_metadata',scope='native serialization only; not board acceptance'),cam

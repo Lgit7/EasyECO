@@ -115,7 +115,12 @@ def _legacy_plan_regions(index,policy):
   raise ValueError("unsafe/unknown board margin or exclusions")
  # Known existing prohibitions always preserved. For new automatic creation,
  # unsupported slots, nonrectangular geometry, plane or solid fill are blockers.
- if any(o["category"] in ("fill","keepout") for o in m["objects"]) or any(t=="FILL" and o.get("layerId")==12 for t,i,o in rows):raise ValueError("existing copper/keepout/slot requires explicit polygon plan review")
+ if any(o["category"]=="fill" for o in m["objects"]) or any(t=="FILL" and o.get("layerId")==12 for t,i,o in rows):raise ValueError("existing copper/keepout/slot requires explicit polygon plan review")
+ static=[o for o in m["objects"] if o["category"]=="keepout"]
+ if static:
+  from mechanical_copper import require_existing_keepouts
+  # Native keeps the proven locked both-layer washer keepouts; CAM verifies actual exclusion.
+  require_existing_keepouts(rows,outline,static)
  if not outline.equals(box(*outline.bounds)):raise ValueError("automatic creation only supports exact rectangle")
  # Native outline is inset; independent CAM must verify board clearance later.
  region=outline.buffer(-edge,join_style=2)
@@ -252,6 +257,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
         # frame, with 10mil stroke. Probe verifies independently asymmetric parts.
         if border.is_empty or border.boundary.hausdorff_distance(outline.boundary)>.15:
             raise ValueError("manufacturing/native board outline transform disagreement")
+        from mechanical_copper import verify_and_remove
+        copper,mechanical_copper=verify_and_remove(rows,outline,z,copper)
         probe=decode(z.read("FlyingProbeTesting.json").decode("utf-8-sig"))
         if probe.get("lengthUnit")!="mil":raise ValueError("unexpected probe unit")
         fields=probe["components"]["fields"];crows=[dict(zip(fields,r)) for r in probe["components"]["rows"]]
@@ -421,6 +428,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             for l,path in lines:detail(projection[net],path,ground[3-l],l)
         report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
+        if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
         if include_nets:
             netgeom={}
             for net,roots in roots_by_net.items():
