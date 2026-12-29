@@ -177,6 +177,10 @@ def model(index,context):
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
                 ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links,static_mechanical=static_boxes)
     from static_mechanical import axis_binding,locked_refs
+    from external_module_envelope import bind as bind_external_module
+    external=rules.get('external_module_envelope')
+    if external is not None and domain:raise ValueError('combined assembly envelope and electrical domain layout unsupported')
+    m['assembly_envelopes']=bind_external_module(external,parts,visual['footprint_bindings'],locked_refs(raw_rows) if external is not None else set(),frame)
     arule=rules.get('mechanical_axis')
     lockref=locked_refs([(t,i,o) for _,t,i,o in doc.rows]) if arule is not None else set()
     m['mechanical_axis']=axis_binding(arule,parts,visual['footprint_bindings'],lockref,frame)
@@ -251,6 +255,7 @@ def pack(m,frame,style,edge,spacing):
     pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@'+x.get('kind','npth')+':'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
     from static_mechanical import axis_records
     for axis in axis_records(m.get('mechanical_axis')):bounds['@axis:'+axis['ref']]=tuple(axis['box'])
+    for e in m.get('assembly_envelopes',()):bounds['@assembly:'+e['id']]=tuple(e['box'])
     groups=list(m['groups'])
     # Real net graph drives group order. Different seeds change functional adjacency and physical orientation.
     def weight(g,h):
@@ -444,6 +449,7 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
     from static_mechanical import axis_body_issue
     boxes={r:realised(m,r,p)[0] for r,p in pos.items()}
     pads={r:realised(m,r,p)[2] for r,p in pos.items()}
+    envelope_boxes=[tuple(x['box']) for x in m.get('assembly_envelopes',())]
     protected=[tuple(side_opening(m,r,pos[r],frame,edge)['corridor']) for r in m['ports'] if m['ports'][r]['kind']=='side' and side_opening(m,r,pos[r],frame,edge)]
     def electrical(r,newpads):
         score=0
@@ -478,7 +484,7 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
                 xx=sorted(xx,key=lambda l:abs(l+w/2-aim[0]))[:18];yy=sorted(yy,key=lambda d:abs(d+h/2-aim[1]))[:18]
                 for l,d in itertools.product(xx,yy):
                     box=(l,d,l+w,d+h)
-                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected) or any(gap(box,tuple(z['box']))<spacing-1e-6 for z in m.get('static_mechanical',[])) or axis_body_issue(m.get('mechanical_axis'),r,box):continue
+                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected) or any(gap(box,tuple(z['box']))<spacing-1e-6 for z in m.get('static_mechanical',[])) or any(gap(box,b)<spacing-1e-6 for b in envelope_boxes) or axis_body_issue(m.get('mechanical_axis'),r,box):continue
                     p=(l-b[0],d-b[1],a);_,_,pp=realised(m,r,p);score,crit=electrical(r,pp)
                     if any(v>u+1e-6 for u,v in zip(oldcrit,crit)):continue
                     if score < best[0]-1e-6:best=(score,p,box,pp)
@@ -637,8 +643,11 @@ def assess(m,frame,pos,pairs,rules):
             if abs(off-edge)>1e-5:issues.append('explicit vertical connector edge '+r)
         if rule.get('rotation_angles_deg') and p[2] not in rule['rotation_angles_deg']:issues.append('explicit connector rotation '+r)
     from static_mechanical import axis_body_issue
+    from external_module_envelope import body_clear as external_clear
     for r,b in bb.items():
         if axis_body_issue(m.get('mechanical_axis'),r,b):issues.append('fixed mechanical axis exclusion '+r)
+        for e in m.get('assembly_envelopes',()):
+            if not external_clear(b,r,e,spacing):issues.append('external assembly body clearance '+r+' '+e['id'])
         for h in m.get('static_mechanical',[]):
             if gap(b,tuple(h['box']))<spacing-1e-6:issues.append('fixed '+h.get('kind','NPTH')+' mechanical clearance '+r+' '+h['id'])
     for r,q in itertools.combinations(bb,2):

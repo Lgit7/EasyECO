@@ -57,7 +57,7 @@ def layout_rules(policy):
     """Pass only validated engineering layout options, never execution/approval data."""
     if "rotate_components" in policy:
         must(type(policy["rotate_components"]) is bool,"rotate_components must be an explicit boolean")
-    result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","rotate_components"}}
+    result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","external_module_envelope","rotate_components"}}
     from layout_copper_constraints import explicit_plan
     if (plan:=explicit_plan(policy)) is not None:result["copper_plan"]=plan
     return result
@@ -78,6 +78,8 @@ def policy_load(path, index, *, route_api_config_sha256=None):
                 must(k not in policy or policy[k]==v,"工程约束组与界面冲突 "+k)
                 policy[k]=v
     layout_rules(policy)  # validate types before any native or geometry stages
+    if policy.get('external_module_envelope') is not None:
+        must(isinstance(policy.get('source_pcb_sha256'),str) and len(policy['source_pcb_sha256'])==64,'external module envelope requires exact source PCB identity')
     if "source_pcb_sha256" in policy:
         must(policy["source_pcb_sha256"].lower()==file_sha(inspect_project(index)[2]).lower(),"工程约束来自其他PCB版本，重新核对")
     # Settings are engineering data, never code or acceptance / credentials.
@@ -232,6 +234,9 @@ def protected_scope(key,before_board,after_board,before_index,after_index,eviden
     assert_preserved(list(records(before_board,'PCB')),list(records(after_board,'PCB')),stage=key)
     from milled_layout import assert_preserved as preserve_milled
     preserve_milled(list(records(before_board,'PCB')),list(records(after_board,'PCB')))
+    if rail_policy and rail_policy.get('external_module_envelope') is not None:
+        from external_module_envelope import reread as reread_external_assembly
+        reread_external_assembly(after_index,rail_policy['external_module_envelope'],rail_policy.get('assembly_gap_mm',1.0))
     if rail_policy and rail_policy.get('mechanical_axis') is not None:validate_axis_board(after_index,rail_policy['mechanical_axis'])
     # Only the layout stage may change component geometry or board outline.
     if key!="layout":
@@ -489,7 +494,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
+    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
