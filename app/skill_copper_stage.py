@@ -250,7 +250,7 @@ def drill_points(raw,slots=None):
     if len(set(pts))!=len(pts):raise ValueError("duplicate plated drill")
     return pts
 
-def cam_capture(index,archive,policy,outline,*,include_nets=False):
+def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identity_diagnostic=None):
     """Actual manufacturing copper components, pad/probe binding, drilled vias,
     island detection and paired reference-plane projection. Strict subset only.
     No inferred connectivity from a nominal POUR ID or a visual image.
@@ -290,6 +290,9 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
         copper,mechanical_copper=verify_and_remove(rows,outline,z,copper)
         probe=decode(z.read("FlyingProbeTesting.json").decode("utf-8-sig"))
         if probe.get("lengthUnit")!="mil":raise ValueError("unexpected probe unit")
+        if _probe_identity_diagnostic is not None:
+            from cam_probe_identity import check_table
+            check_table(probe['components']);check_table(probe['pins'])
         fields=probe["components"]["fields"];crows=[dict(zip(fields,r)) for r in probe["components"]["rows"]]
         if len(crows)!=len(model) or {r["COMPONENT_NAME"] for r in crows}!=set(model):
             raise ValueError("probe part inventory mismatch")
@@ -332,8 +335,17 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
                 if key in known:raise ValueError("expanded physical probe identity collision")
                 known[key]=net
         if set(seen)!=set(known):raise ValueError("probe/native pin inventory mismatch")
-        for k,v in known.items():
-            if v and seen[k]["NET_NAME"]!=v:raise ValueError("probe/native named net mismatch: "+k)
+        # Strict production name gate stays unchanged. The optional private
+        # diagnostic cannot return a normal CAM result: it must raise after
+        # all physical contacts and drill/annulus/copper topology are read.
+        mismatches=[k for k,v in known.items() if v and seen[k]["NET_NAME"]!=v]
+        if mismatches and _probe_identity_diagnostic is None:raise ValueError("probe/native named net mismatch: "+mismatches[0])
+        if _probe_identity_diagnostic is not None:
+            if not mismatches:raise ValueError("no raw probe name mismatch")
+            ids=[dict(zip(fields,x)).get("PIN_NO") for x in probe["pins"]["rows"]]
+            if (len(fields)!=len(set(fields)) or any(len(x)!=len(fields) for x in probe["pins"]["rows"])
+                or any(type(i) is not int or i<1 for i in ids) or len(ids)!=len(set(ids))):
+                raise ValueError("ambiguous raw probe identity")
         # Full pin/via coordinate binding; no graph labels derived from nominal net alone.
         physical={};physical_pads={}
         for p in vis["pads"]:
@@ -463,6 +475,22 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             roots_by_net.setdefault(net,set()).add(root)
         shorts=[sorted(v) for v in nets_by_root.values() if len(v)>1]
         splits={n:len(v) for n,v in roots_by_net.items() if len(v)>1}
+        if _probe_identity_diagnostic is not None:
+            from cam_probe_identity import DiagnosticOnly,classify,verify_tracks
+            if set(physical_pads)!=set(known) or any(len(v)!=1 for v in physical_pads.values()):
+                raise ValueError("incomplete or ambiguous physical pad coverage for diagnostic")
+            atom={k:v[0] for k,v in physical_pads.items()}
+            # These roots come from actual Gerber polygons and matched plated
+            # holes above, never from a network name or pair of near points.
+            diagnostic=classify(known,seen,_probe_identity_diagnostic,atom,
+                {k:find(keys[0]) for k,keys in contacts.items()},labels,shorts,splits,
+                {k:polygons[1][contacts[k][0][1]] for k in mismatches if len(contacts[k])==1 and contacts[k][0][0]==1})
+            alias_nets={a['native_net'] for a in diagnostic['aliases']}
+            matching={(n,l):union_all([pg for i,pg in enumerate(ps) if find((l,i)) in roots_by_net.get(n,set())])
+                      for n in alias_nets for l,ps in polygons.items()}
+            other={l:sum(pg.area for i,pg in enumerate(ps) if find((l,i)) not in nets_by_root) for l,ps in polygons.items()}
+            diagnostic['unattached_copper_area_by_layer_mm2']=verify_tracks(rows,diagnostic['aliases'],matching,other)
+            raise DiagnosticOnly(diagnostic)
         gnd_roots=roots_by_net.get("GND",set())
         ground={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) in gnd_roots]) for layer in copper}
         orphan={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) not in nets_by_root]) for layer in copper}
@@ -717,6 +745,15 @@ def _run(index,context,trial=False,subset=None):
    else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"])
   except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
    if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM") from exc
+   if str(exc).startswith("probe/native named net mismatch: "):
+    # Advisory sidecar only. Always retain the original error below.
+    try:
+     from cam_probe_identity import capture_pair
+     if Path(baseline_cam).resolve()!=Path(ev["pre_gerber"]["path"]).resolve():raise ValueError("different baseline artwork")
+     ev["raw_probe_name_review"]=capture_pair(copper_base,candidate,ev["pre_gerber"],ev["post_gerber"],policy,
+         context["baseline_index"],context["native_baseline"]["native_authority"],a["netlist"],b["netlist"])
+    except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError,ArithmeticError,AttributeError) as why:
+     ev["raw_probe_name_review"]={"status":"insufficient_independent_evidence","reason":str(why),"raw_name_gate":"blocked","release_authorized":False}
    issues.append("独立CAM铜形/连通严格复核失败："+str(exc))
   else:
    cr=ev["cam"]["after"]
