@@ -59,6 +59,21 @@ def make_taper(center,other,target,width,target_kind):
     if not g.is_valid or g.area<=0:raise ValueError('invalid taper polygon')
     return g
 
+def offset_endpoint_witness(contact,target,center,root=None):
+    # Only the actual LINE endpoint already inside supported pad geometry.
+    # No inferred support for pad-edge/T junctions, eccentric drill or slots.
+    if (not target.get('supported') or contact.get('contact')!='endpoint' or contact.get('kind') not in ('SMD','PTH','via')
+        or contact.get('net')!=target.get('net') or contact.get('layer') not in target.get('layers',set())):
+        raise ValueError('unsupported off-center pad contact')
+    point=Point(*center)
+    local=point.buffer(.002)
+    if not target['target_geometry'].covers(local):
+        raise ValueError('off-center endpoint not inside exact target copper')
+    if root is not None:
+        if root.geom_type!='Polygon' or root.is_empty or not root.is_valid or not root.covers(local) or not root.covers(Point(*target['center'])):
+            raise ValueError('off-center physical contact and pad center not on same CAM copper')
+    return math.dist(center,target['center'])
+
 def _rings(g):return [g] if g.geom_type=='Polygon' else list(g.geoms) if g.geom_type=='MultiPolygon' else []
 def _clearance(geom,foreign,minimum):return foreign.is_empty or foreign.distance(geom)>=minimum
 def _target_objects(board,root):
@@ -141,7 +156,15 @@ def plan(index,cam,policy,inventory,proof):
     prior={('TEARDROP',i):o for t,i,o in records(board,'PCB') if t=='TEARDROP'}
     # Sort by stable native candidate identity. Every contact gets a result,
     # not just selected contacts; unsupported cases never count as accepted.
-    for candidate in inventory['candidates']:
+    def off_center(c):
+        if c.get('kind')=='width':return False
+        ts=by.get((c.get('kind'),c.get('target')),[])
+        try:return len(ts)==1 and math.dist(tuple(c['end_mm']),ts[0]['center'])>.003
+        except (ValueError,KeyError,TypeError):return False
+    # Existing eligible center contacts retain their previous relative order.
+    # New off-center candidates may add evidence but must not crowd out an
+    # already valid center taper upon introducing the optional geometry.
+    for candidate in sorted(inventory['candidates'],key=off_center):
         c=dict(candidate);entry=dict(c,decision='unresolved',reason='')
         ledger.append(entry)
         try:
@@ -161,12 +184,17 @@ def plan(index,cam,policy,inventory,proof):
                 if len(ts)!=1:raise ValueError('ambiguous target identity')
                 target=ts[0]
                 if not target['supported']:raise ValueError(target['reason'])
-                if l not in target['layers'] or net!=target['net'] or math.dist(center,target['center'])>.003:raise ValueError('offset or net/layer contact')
+                if l not in target['layers'] or net!=target['net']:raise ValueError('net/layer contact mismatch')
+                if math.dist(center,target['center'])>.003:
+                    off=offset_endpoint_witness(c,target,center)
+                    c['offset_endpoint_mm']=off;entry['offset_endpoint_mm']=off
             g=make_taper(center,z,target['target_geometry'],w,kind)
             if not outline.buffer(-.3).covers(g):raise ValueError('board edge clearance')
             if any(g.intersects(x) for x in exclusion[l]):raise ValueError('keepout / NPTH intersection')
             root=[p for p in root_polys[l] if p.covers(Point(*center))]
             if len(root)!=1:raise ValueError('ambiguous actual copper contact')
+            if c.get('offset_endpoint_mm') is not None:
+                offset_endpoint_witness(c,target,center,root[0])
             # Compare **whole shape** to actual foreign/unconnected copper.
             # Also protect native other pads/tracks; no board-geometry widening
             # by merely attaching to a distant same-net region.

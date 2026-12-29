@@ -492,3 +492,9 @@ Run `python -B tests/test_workflow_repeat_guard.py` and `python -B tests/test_pi
 For an explicitly partitioned, rectangular two-layer board, the planner now binds every pad and net to its declared zone and preserves native locked copper/track barriers. The copper check binds every nonempty repour cache to its parent definition, then reads the actual copper and drill data. Touching zones, missing barriers, mismatched caches, unassigned pads, shorts, splits, or unanchored copper block this path. Unsupported combinations are not silently converted to a common ground.
 
 Run the synthetic cases with `python tests/test_domain_copper.py --app app` (requires Shapely). Independent comparisons on three real routing rounds (two distinct physical candidates) reproduced their native copper-stage results and same-revision CAM net graphs. Geometric projection and one connected ground per domain do **not** prove an electrical return, insulation rating, temperature rise, or suitability for manufacture.
+
+### Teardrops at off-centre track endpoints
+
+A supported pad may receive a teardrop when the actual track endpoint lies strictly inside its native pad shape and the measured copper on that net and layer connects the endpoint to the pad centre. Centre-aligned contacts keep their previous priority. An edge-only contact, split copper, insufficient neck or clearance, and unsupported drill geometry do not qualify.
+
+Run `python -B tests/test_offset_endpoint.py --app app` (six synthetic tests). On one two-layer fixture, the previous planner reproduced eight measured shapes. On the same input this change retained all eight and accounted for seven additional native shapes in the exported artwork, adding 0.306067 mm² of copper in the exported files. Native shape bodies and the independently exported artwork were compared; this does not establish board acceptance, solder performance or current capacity.
