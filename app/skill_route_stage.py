@@ -33,7 +33,9 @@ def board_model(index):
     idx,files,pcb,pages=inspect_project(index)
     doc=Document(pcb,'PCB')
     active_pours=any(t=='POUR' and o for _,t,i,o in doc.rows)
-    if any(geometry(t,o) and (t!='POURED' or active_pours) for _,t,i,o in doc.rows):
+    from static_mechanical import objects
+    statics,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows])
+    if any(geometry(t,o) and (t!='POURED' or active_pours) and (t,i) not in statics for _,t,i,o in doc.rows):
         raise ValueError('only unrouted candidate accepted; protected existing copper must not be erased')
     parts=read(pcb)['parts']; vis,libs=collect_visual(pcb,parts); g,_,_=skills()
     if vis['missing_footprints']: raise ValueError('missing footprint')
@@ -56,10 +58,11 @@ def board_model(index):
     if p[:1]!=['R'] or len(p)<5 or (p[5:] and p[5]!=0) or (len(p)>6 and p[6]):raise ValueError('unsupported complex/rotated outline')
     _,x,y,w,h,*_=p
     bounds=x,y-h,x+w,y
+    statics,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows],bounds)
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)
-    return dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
+    return dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
 
 def normalize_policy(raw, m):
     allowed={'route_paths','route_engine','critical_nets','critical_pairs','priority','widths','width_mil','clearance_mil','route_layers','ground','ground_nets','zones','reserved_corridors','mechanical_keepouts','net_layers','route_probe','edge_mil','max_short_segments','max_detour_ratio','max_critical_length_mm','max_critical_vias','defer_ground','allow_unverified_source_preview'}
@@ -93,6 +96,8 @@ def normalize_policy(raw, m):
             if kind=='allowed_zone' and (not d.get('nets') or not set(d['nets'])<=nets):raise ValueError('allowed_zone requires known nets')
             if kind=='keepout' and d.get('nets'):raise ValueError('net-specific keepout not supported; cannot silently ignore')
             rects.append(dict(d,kind=kind,layers=ls))
+    from static_mechanical import route_keepouts
+    rects.extend(route_keepouts(m.get('static_mechanical',[])))
     p['rectangles']=rects
     for pair in p['critical_pairs']:
         if set(pair)!={'net','from','to'} or pair['net'] not in p['critical_nets']:raise ValueError('critical pair invalid')

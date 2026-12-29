@@ -59,4 +59,22 @@ class RepeatCapture(unittest.TestCase):
         import skill_pipeline as sp
         with patch.object(sp,"layout_plan_signature",return_value="a"*64),patch.object(sp,"copper_repeat_engine_sha256",return_value=None):
             self.assertIsNone(sp.copper_repeat_input({},Path("not-a-real-pcb"),{}))
+    def test_mechanical_dependency_changes_engine_or_disables_skip(self):
+        import skill_pipeline as sp, importlib.util
+        from types import SimpleNamespace
+        original = importlib.util.find_spec
+        def fake_spec(name):
+            return SimpleNamespace(origin=str(Path('synthetic')/(name+'.py')))
+        def missing_spec(name):
+            return None if name=='static_mechanical' else fake_spec(name)
+        def hash_version(path):
+            return sha_bytes(path.name.encode())
+        def changed(path):
+            return '9'*64 if path.name=='static_mechanical.py' else hash_version(path)
+        with patch.object(importlib.util,'find_spec',side_effect=fake_spec):
+            with patch.object(sp,'file_sha',side_effect=hash_version): first=sp.copper_repeat_engine_sha256()
+            with patch.object(sp,'file_sha',side_effect=changed): second=sp.copper_repeat_engine_sha256()
+        self.assertIsNotNone(first); self.assertIsNotNone(second); self.assertNotEqual(first,second)
+        with patch.object(importlib.util,'find_spec',side_effect=missing_spec),patch.object(sp,'file_sha',side_effect=hash_version):
+            self.assertIsNone(sp.copper_repeat_engine_sha256())
 if __name__=="__main__":unittest.main(verbosity=2)

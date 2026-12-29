@@ -210,6 +210,9 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
 
 def protected_scope(key,before_board,after_board,before_index,after_index,evidence=None,rail_policy=None,rail_context=None):
     evidence=evidence or {}
+    from static_mechanical import assert_preserved,validate_axis_board
+    assert_preserved(list(records(before_board,'PCB')),list(records(after_board,'PCB')),stage=key)
+    if rail_policy and rail_policy.get('mechanical_axis') is not None:validate_axis_board(after_index,rail_policy['mechanical_axis'])
     # Only the layout stage may change component geometry or board outline.
     if key!="layout":
         must(read(before_index)["parts"]==read(after_index)["parts"],"非布局阶段修改了器件摆位或属性")
@@ -459,7 +462,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
@@ -623,7 +626,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 progress(f"联合优化第 {iteration_index} 轮 · {count+1}/{len(STAGES)+1} {title}")
                 layout_policy=dict(policy,ground=policy.get("ground",policy["ground_nets"]))
                 context=dict(stage_dir=stage_dir,policy=json.loads(canonical(layout_policy if key=="layout" else policy)),
-                             rules={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology"}},
+                             rules={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis"}},
                              iteration_index=iteration_index,iteration_feedback=json.loads(canonical(iteration_feedback)),layout_skill=skill_version,
                              visual_reference_receipt=policy_original.get("local_reference_visual_receipt") if key=="layout" else None,
                              visual_reference_receipt_sha256=policy_original.get("local_reference_visual_receipt_sha256") if key=="layout" else None,

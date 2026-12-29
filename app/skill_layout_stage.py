@@ -127,10 +127,17 @@ def model(index,context):
         for r in missing:fixed[r]=(parts[r]['x'],parts[r]['y'],parts[r]['angle'] or 0)
     from edit import geometry
     hasp=any(t=='POUR' and o for _,t,_,o in doc.rows)
-    if any(geometry(t,o) and (t!='POURED' or hasp) for _,t,_,o in doc.rows):
+    from static_mechanical import objects
+    static,static_boxes=objects([(t,i,o) for _,t,i,o in doc.rows],frame)
+    if static and not frame:raise ValueError('static NPTH needs fixed rectangular board')
+    if any(geometry(t,o) and (t!='POURED' or hasp) and (t,i) not in static for _,t,i,o in doc.rows):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
-                ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links)
+                ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links,static_mechanical=static_boxes)
+    from static_mechanical import axis_binding,locked_refs
+    arule=rules.get('mechanical_axis')
+    lockref=locked_refs([(t,i,o) for _,t,i,o in doc.rows]) if arule is not None else set()
+    m['mechanical_axis']=axis_binding(arule,parts,visual['footprint_bindings'],lockref,frame)
     m['power_topology']=PT.infer(m)
     # Optional integrated reference module. No private source paths/records belong in public reports.
     if context.get('layout_skill',{}).get('root'):
@@ -178,7 +185,8 @@ def choose_frames(m,rules):
 
 def pack(m,frame,style,edge,spacing):
     left,bottom,right,top=frame;W=right-left;H=top-bottom
-    pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};corridors={}
+    pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@npth:'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
+    if m.get('mechanical_axis'):bounds['@axis']=tuple(m['mechanical_axis']['box'])
     groups=list(m['groups'])
     # Real net graph drives group order. Different seeds change functional adjacency and physical orientation.
     def weight(g,h):
@@ -348,6 +356,7 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
     """Actual pad-offset local search. Reject overlap and electrical regressions of critical pairs."""
     pos=dict(pos)
     fixed=set(m['fixed'])|set(m['ports'])
+    from static_mechanical import axis_body_issue
     boxes={r:realised(m,r,p)[0] for r,p in pos.items()}
     pads={r:realised(m,r,p)[2] for r,p in pos.items()}
     protected=[tuple(side_opening(m,r,pos[r],frame,edge)['corridor']) for r in m['ports'] if m['ports'][r]['kind']=='side' and side_opening(m,r,pos[r],frame,edge)]
@@ -384,7 +393,7 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
                 xx=sorted(xx,key=lambda l:abs(l+w/2-aim[0]))[:18];yy=sorted(yy,key=lambda d:abs(d+h/2-aim[1]))[:18]
                 for l,d in itertools.product(xx,yy):
                     box=(l,d,l+w,d+h)
-                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected):continue
+                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected) or any(gap(box,tuple(z['box']))<spacing-1e-6 for z in m.get('static_mechanical',[])) or axis_body_issue(m.get('mechanical_axis'),r,box):continue
                     p=(l-b[0],d-b[1],a);_,_,pp=realised(m,r,p);score,crit=electrical(r,pp)
                     if any(v>u+1e-6 for u,v in zip(oldcrit,crit)):continue
                     if score < best[0]-1e-6:best=(score,p,box,pp)
@@ -533,6 +542,11 @@ def assess(m,frame,pos,pairs,rules):
         if mech:mechanical[r]=mech
         elif not inside(b,frame,edge):issues.append('edge/body '+r)
         if m['ports'].get(r,{}).get('kind')=='side' and not mech:issues.append('connector opening '+r)
+    from static_mechanical import axis_body_issue
+    for r,b in bb.items():
+        if axis_body_issue(m.get('mechanical_axis'),r,b):issues.append('fixed mechanical axis exclusion '+r)
+        for h in m.get('static_mechanical',[]):
+            if gap(b,tuple(h['box']))<spacing-1e-6:issues.append('fixed NPTH mechanical clearance '+r+' '+h['id'])
     for r,q in itertools.combinations(bb,2):
         if gap(bb[r],bb[q])<spacing-1e-6:issues.append('assembly gap '+r+' '+q)
     for r,v in mechanical.items():
@@ -560,7 +574,7 @@ def assess(m,frame,pos,pairs,rules):
         else:lpdist=None
         passives[r]=dict(anchor=a,shared=sorted(shared),nearest_pin_mm=min(spans,default=None),functional_link=link,link_pin_mm=lpdist)
     def try_order(order):
-        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()],widths=rules.get('widths',{}))
+        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}))
     paths=try_order(pairs) if not issues else []
     trials=[paths]
     if paths and any(p['status']!='geometry_trial' for p in paths):
