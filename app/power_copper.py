@@ -171,6 +171,15 @@ def power_specs(index,policy,outline,keepouts):
     parts=read(index)['parts'];vis,_=collect_visual(board,parts)
     if vis['missing_footprints'] or vis['omitted']:fail('power pad geometry unavailable')
     model=collect_regions(rows);ls=set(model['copper_layers'])
+    # Recompute physical anchor-bank candidates from the actual selected layout;
+    # these are preferences only, never native or CAM proof. Existing workflow
+    # remains the fallback and all later evidence is preserved.
+    bank_report=None;bank_error=None
+    try:
+        from power_bank_realization import prepared_bank_report
+        bank_report=prepared_bank_report(vis,outline,policy,keepouts)
+    except (ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
+        bank_error=str(exc)
     seen=set();out=[];proof=[]
     for item in raw:
         if not isinstance(item,dict) or not {'net','layer','width_mm','min_neck_mm','rationale'}<=set(item) or set(item)-{'net','layer','width_mm','min_neck_mm','rationale','anchors'}:fail('power plan requires net/layer/width_mm/min_neck_mm/rationale and optional explicit anchors')
@@ -212,7 +221,22 @@ def power_specs(index,policy,outline,keepouts):
         for e in policy.get('copper_plan',{}).get('excluded_regions_mm',[]):
             if e['layer']==l:allowed=allowed.difference(box(*e['bounds_mm']))
         from rail_bank import envelope
-        g,strategy=envelope(route,centres,w,allowed)
+        g,strategy=None,None
+        bank_evidence={'accepted':False,'reason':bank_error or 'no prospective bank report'}
+        if bank_report:
+            try:
+                from power_bank_realization import foreign_route_guard,promote_bank
+                q=next((x for x in bank_report['rails'] if (x['net'],x['layer'])==(net,l)),None)
+                conflicts=[x for x in bank_report['conflicts'] if x['layer']==l and net in x['nets']]
+                if conflicts:
+                    bank_evidence={'accepted':False,'reason':'prospective conflicting rail banks','conflicts':conflicts}
+                else:
+                    guard=foreign_route_guard(rows,net,l,float(policy.get('clearance_mil',6))*MM)
+                    g,bank_evidence=promote_bank(q,centres,route,allowed,guard,w,n)
+                    if g is not None:strategy='prospective_anchor_bank'
+            except (ValueError,KeyError,TypeError,RuntimeError) as exc:
+                bank_evidence={'accepted':False,'reason':str(exc)}
+        if g is None:g,strategy=envelope(route,centres,w,allowed)
         pieces=[g] if g.geom_type=='Polygon' else list(g.geoms) if g.geom_type=='MultiPolygon' else []
         if not pieces or any(p.area<.05 or p.interiors or not p.is_valid for p in pieces):fail('power corridor requires simple non-hole polygons '+net)
         specs=[]
@@ -222,7 +246,7 @@ def power_specs(index,policy,outline,keepouts):
             path=[coords[0][0]/MM,coords[0][1]/MM,'L']+[v/MM for pt in coords[1:] for v in pt]
             row=dict(net=net,layer=l,path=path,name=name,priority=100+len(out),lineWidth=10)
             specs.append(row);out.append(row)
-        proof.append(dict(item,anchors=centres,strategy=strategy,boundaries_mm=[list(p.exterior.coords) for p in pieces],requested_area_mm2=g.area,
+        proof.append(dict(item,anchors=centres,strategy=strategy,bank_realization=bank_evidence,boundaries_mm=[list(p.exterior.coords) for p in pieces],requested_area_mm2=g.area,
                           region_names=[s['name'] for s in specs],route_length_mm=sum(p.length for p in lines),
                           route_polylines=[list(p.coords) for p in lines],scope='geometry trial; current/copper thickness/thermal unverified'))
     return out,proof

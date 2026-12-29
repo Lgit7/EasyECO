@@ -5,6 +5,7 @@ from pathlib import Path
 from collections import defaultdict
 import hashlib, json, math, re, shutil, itertools
 import power_topology as PT
+import multichannel_layout as MC
 from types import SimpleNamespace
 
 MM=.0254
@@ -503,6 +504,27 @@ def probe(pads,frame,pairs,width,clear,keepouts,widths=None):
         else:routes.append(dict(pair=pair,status='not_routed_by_bounded_trial'))
     return routes
 
+def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
+    # Explicit per-net policies and physical pads only. This estimate is not
+    # proof of a copper zone. Use conservative placed-component bounds for
+    # declared component-relative keepouts until native exact resolution.
+    plans=rules.get('power_copper_plan',[])
+    if not plans:return {'scope':'not_applicable','unresolved_count':0,'conflicts_count':0,'cost_mm':0.,'rails':[]}
+    keep=[]
+    for item in rules.get('keepout_plan',[]):
+        r=item['ref']
+        if r not in pos:raise ValueError('missing keepout component for bank pre-screen')
+        b=realised(m,r,pos[r])[0];margin=float(item['margin_mm'])
+        bounds=[b[0]*MM-margin,b[1]*MM-margin,b[2]*MM+margin,b[3]*MM+margin]
+        for layer in item['layers']:
+            keep.append(dict(layer=layer,flags=item['flags'],bounds_mm=bounds))
+    from power_bank_preflight import evaluate_bank_geometry
+    return evaluate_bank_geometry(pads,frame,plans,float(rules.get('clearance_mil',6)),
+        edge_clearance_mm=float((rules.get('copper_plan') or {}).get('edge_clearance_mm',.5)),
+        keepouts=keep,topology=m.get('power_topology'),ground_nets=m['ground'],
+        critical_pairs=pairs,quick=quick)
+
+
 def assess(m,frame,pos,pairs,rules):
     bb={};pads=[];mechanical={};issues=[];edge=rules.get('edge_mm',3)/MM;spacing=rules.get('assembly_gap_mm',1.0)/MM
     for r,p in pos.items():
@@ -561,6 +583,9 @@ def assess(m,frame,pos,pairs,rules):
         if len(xy)>=3 and len(xy)==len(wanted):
             bank_spread+=min(max(v)-min(v) for v in zip(*xy))*MM
     power['anchor_spread_mm']=bank_spread
+    bank_prior=power_bank_prior(m,frame,pos,pads,rules,pairs)
+    channel=MC.evaluate(m,frame,pos,rules,paths=paths,graph=m.get('multichannel_graph'))
+    study_cost+=float(channel.get('penalty_mm',0.))
     ref_eval={}
     if m.get('reference_profile'):
         import topology_reference
@@ -571,7 +596,7 @@ def assess(m,frame,pos,pairs,rules):
         import topology_visual_reference as V
         alignment=V.alignment_score(m['visual_constraints'],pads)
         study_cost+=alignment['score']+1000*alignment['missing_groups']
-    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
 
 def save_candidate(m,pos,frame,out):
     from edit import Document
@@ -631,6 +656,7 @@ def run(index:Path,context:dict):
         study_profile=capture()
         if context.get('study_snapshot') is not None:unchanged(context['study_snapshot'])
         m=model(index,context);graph=m['power_topology']
+        channel_graph=MC.infer(m,rules);m['multichannel_graph']=channel_graph
         base_pairs=critical(m,policy)
         # Exact pin-to-pin supply and return chains, not one arbitrary net span.
         mandatory=dict(graph,pairs=[p for p in graph['pairs'] if p['mandatory']])
@@ -657,7 +683,7 @@ def run(index:Path,context:dict):
         if feedback_refs and not m['frame'] and not rules.get('board_mm'):
             x,y,z,w=frames[-1];factor=1.10
             frames[-1]=(x,w-(w-y)*factor,x+(z-x)*factor,w)
-        def placement_key(pos):
+        def placement_key(pos,frame=None):
             q=PT.evaluate(m,graph,pos,spacing)
             alignment=0.;miss=0
             if m.get('visual_constraints'):
@@ -665,7 +691,9 @@ def run(index:Path,context:dict):
                 rows=[z for r,p in pos.items() for z in realised(m,r,p)[2]]
                 align=V.alignment_score(m['visual_constraints'],rows)
                 alignment=float(align['score']);miss=align['missing_groups']
-            return (len(q['mandatory_failures']),miss,round(alignment,3) if feedback_refs else 0.,q['weighted_pair_mm'],alignment)
+            row=[z for r,p in pos.items() for z in realised(m,r,p)[2]]
+            qp=power_bank_prior(m,frame or m['frame'] or frames[0],pos,row,rules,pairs,quick=True)
+            return (len(q['mandatory_failures']),miss,round(alignment,3) if feedback_refs else 0.,q['weighted_pair_mm'],qp.get('unresolved_count',0),qp.get('cost_mm',0),alignment)
         def bank_options(frame,pos,focus):
             # First jointly place a full bank, then the other bank where a
             # legal compositional candidate exists. Actual complete geometry,
@@ -678,28 +706,33 @@ def run(index:Path,context:dict):
                     for rr,two in PT.aligned_bank_variants(m,frame,one,graph,edge,spacing,others,max_results=2):
                         outs.append((two,set(refs)|set(rr)))
             return outs
+        channel_cache={}
         for j,frame in enumerate(frames):
             progress(f"功能布局 · 评估板框 {j+1}/{len(frames)}")
             try:
                 style=j+seed
-                pos=pack(m,frame,style,edge,spacing)
                 bank=None
-                if rules.get('power_copper_plan') and style%3==2:
-                    try:bank=branch_bank(m,pos,frame,edge,spacing,rules['power_copper_plan'])
-                    except (KeyError,ValueError,StopIteration):bank=None
+                if channel_graph:
+                    if frame not in channel_cache:
+                        channel_cache[frame]=MC.bank_variants(m,frame,edge,spacing,rules,channel_graph)
+                    opts=channel_cache[frame]
+                    ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
+                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
                 if bank is not None:pos=bank
+                else:pos=pack(m,frame,style,edge,spacing)
+                if bank is not None:pass
                 elif graph['stages']:
                     options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
                     legal=[pos]+[p for p in options if p is not None]
                     # Preserve feasible critical geometry while actually using
                     # feedback-targeted alignment and hot-loop moves.
-                    pos=min(legal,key=placement_key)
+                    pos=min(legal,key=lambda p:placement_key(p,frame))
                     if feedback_refs:
                         legal.extend(p for p,_ in bank_options(frame,pos,feedback_refs))
-                        pos=min(legal,key=placement_key)
+                        pos=min(legal,key=lambda p:placement_key(p,frame))
                     # Refinement cannot silently undo requested bank alignment.
                     alt=refine(m,frame,pos,pairs,edge,spacing,{r for q in graph['pairs'] for r in (q['from'][0],q['to'][0])})
-                    if placement_key(alt)<placement_key(pos):pos=alt
+                    if placement_key(alt,frame)<placement_key(pos,frame):pos=alt
                 else:pos=refine(m,frame,pos,pairs,edge,spacing)
                 metrics=assess(m,frame,pos,pairs,dict(rules,widths=policy.get('widths',{})))
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
@@ -710,7 +743,7 @@ def run(index:Path,context:dict):
         if m['visual']['device_fallback'] and not (native_bound and context['native_baseline']['native_authority'].get('exact_embedded_footprint_fallback')==m['visual']['device_fallback'] and saved_identity(index)[1]==m['visual']['device_fallback']):issues.append('device footprint fallback '+','.join(m['visual']['device_fallback']))
         if not m['reference']['passed'] and not native_bound:issues.append('native schematic/PCB evidence unresolved')
         if len(candidates)!=3 or len({json.dumps(c['positions'],sort_keys=True) for c in candidates})!=3:issues.append('three distinct feasible candidates not established')
-        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['power_quality']['weighted_pair_mm'],c['study_cost'],c['hpwl_mm'])) if candidates else None
+        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
         if benchmark_index and best:
@@ -750,6 +783,9 @@ def run(index:Path,context:dict):
                 frame=c['frame']
                 # Exhaust independent endpoint moves if a joint move fails.
                 def proposals():
+                    if channel_graph:
+                        for joint in MC.bank_variants(m,frame,edge,spacing,rules,channel_graph):
+                            yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
                     if graph['stages']:
                         # Actual prior route failures identify the exact hot
                         # endpoints; do not convert common GND into all refs.
@@ -759,7 +795,7 @@ def run(index:Path,context:dict):
                         focus=hot|visual_fail|feedback_refs
                         if focus:
                             bank=bank_options(frame,c['positions'],focus)
-                            for pos,refs in sorted(bank,key=lambda z:placement_key(z[0]))[:3]:yield pos,refs
+                            for pos,refs in sorted(bank,key=lambda z:placement_key(z[0],frame))[:3]:yield pos,refs
                         for k in range(4):
                             joint=PT.cluster_repack(m,frame,c['positions'],graph,edge,spacing,seed+len(candidates)+k,focus)
                             if joint is not None:yield joint,focus

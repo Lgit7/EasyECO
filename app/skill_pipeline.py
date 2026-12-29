@@ -363,7 +363,11 @@ def measured_stage_feedback(key,result,evidence,policy,parts):
                 result["status"]="needs_review" if result.get("status")=="passed" else result.get("status")
                 message="实际同类电容成组对齐/供回朝向未满足本次样板几何偏好"
                 if message not in result["issues"]:result["issues"].append(message)
+    elif key=="route":
+        from joint_quality import route_quality_findings
+        out.extend(route_quality_findings(evidence,policy,parts))
     elif key=="copper":
+        evidence["joint_quality_expected"]={"critical_nets":sorted(policy.get("critical_nets",[])),"power_nets":sorted({p["net"] for p in policy.get("power_copper_plan",[])})}
         cam=evidence.get("cam",{}).get("after",{})
         proj=cam.get("reference_projection",{})
         feedback_nets={v.get("feedback_net") for v in policy.get("power_topology",{}).get("stages",[]) if v.get("feedback_net")}
@@ -471,7 +475,7 @@ def iteration_rank(stages):
     passed=sum(s["status"]=="passed" for s in stages)
     depth=sum(bool(s.get("candidate")) for s in stages)
     retry=sum(x.get("kind")=="retryable_geometry" for s in stages for x in s.get("feedback",[]))
-    measures=[]
+    measures=[]; unknown_physical=0
     for s in stages:
         e=s.get("evidence",{})
         if s["stage"]=="layout":
@@ -489,14 +493,18 @@ def iteration_rank(stages):
                 if c.get("name")==e.get("selected"):
                     score=c.get("total_length_mm")
                     if type(score) in (int,float) and math.isfinite(score):measures.append(score)
-    return (-passed,-depth,retry,round(sum(measures),3) if measures else 1e12)
+        if s["stage"]=="copper":
+            from joint_quality import copper_rank
+            unknown,score=copper_rank(e)
+            unknown_physical+=unknown;measures.append(score)
+    return (-passed,-depth,unknown_physical,retry,round(sum(measures),3) if measures else 1e12)
 
 
 def material_improvement(rank, previous):
     # Categorical gates first; numerical differences must be material, not jitter.
-    if rank[:3]!=previous[:3]:
-        return rank[:3]<previous[:3]
-    return previous[3]-rank[3]>=max(.1,abs(previous[3])*.005)
+    if rank[:-1]!=previous[:-1]:
+        return rank[:-1]<previous[:-1]
+    return previous[-1]-rank[-1]>=max(.1,abs(previous[-1])*.005)
 
 def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None):
     index, source_files, _, _=inspect_project(index)
@@ -708,8 +716,6 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         updates=layout_route_updates(updates,evidence,board)
                     for k,v in updates.items():
                         must(key=="layout" and k in {"critical_nets","critical_pairs","priority","ground","mechanical_keepouts","route_probe","power_topology"},"未经授权的派生规则更新")
-                        # Stage policy is JSON data; normalize native tuple coordinates before comparison.
-                        # This preserves exact JSON scope while still rejecting changed constraints.
                         v=json.loads(canonical(v))
                         if k in policy_original and policy_original[k]!=v:
                             if k in ("critical_nets","priority","critical_pairs","mechanical_keepouts") and isinstance(v,list) and isinstance(policy_original[k],list):
@@ -717,7 +723,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                             else:
                                 raise ValueError("阶段覆盖用户设计约束: "+k)
                         must(k not in ("approved","authorization","publish","external_ai","stage_dir","review_receipt","candidate"),"阶段试图覆盖执行权限")
-                        policy[k]=v
+                        # Policy is JSON data. Normalize real tuple coordinates once so the protected-scope
+                        # gate compares exactly the same semantic policy as the stage context.
+                        policy[k]=json.loads(canonical(v))
                     recheck_stages()
                     save_stage(key,title,status,issues,evidence,stage_dir,files,candidate,current_binding,feedback)
                     if key=="layout" and policy.get("route_engine")=="local" and status in ("passed","needs_review"):

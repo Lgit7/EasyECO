@@ -363,3 +363,30 @@ Baseline: commit `aed75c0` (rail-copper and return diagnostics). Run `python -B 
 #### Exact offset-round plated holes — independent change
 
 Run `python -B tests/test_offset_round.py`, `python -B tests/test_cam_graph.py --app app`, and `python -B tests/test_finish_exec.py`. Expected: 15 synthetic offset checks, 8 CAM graph tests and 10 finish geometry tests pass. The adapter accepts only a uniquely matched actual drill at the transformed native offset with verified round plated dimensions and complete annulus on both mapped copper layers. Bottom-mirrored offsets, shaped or ambiguous holes, and mixed slot/offset release profiles remain unsupported. Offset contacts are excluded from the old centered-PTH gap attribution; raw uncovered projection is never reduced. Independent local physical CAM diagnostics of one 23-pad board passed, and three deliberate archive tamper cases were rejected in both copper and release CAM graphs; private project and archives are not distributed. Native API acceptance, electrical return, thermal and manufacturing approval are not inferred.
+
+#### Coupled layout, power-bank and route feedback — validated foundation, not optimized boards
+
+This checkpoint adds prospective multi-channel and compact anchor-bank geometry, actual-route-aware bank promotion, and measured joint ranking of layout/routing/copper evidence. The placement-time bank is a proposal, never actual copper or a current rating. Unproven physical evidence is ranked categorically before numeric quality; raw reference-plane gaps remain intact; exact duplicate completed layout+route plans are not executed again. The fixed comparison outlines, native clearance rules and manufacturing gates are not relaxed for these measurements.
+
+Reproduce the isolated software checks (after installing requirements):
+
+```text
+python -B tests/test_joint_quality.py
+python -B tests/test_power_bank_preflight.py
+python -B tests/test_power_bank_realization.py
+python -B tests/test_power_bank_route_alignment.py
+python -B tests/test_joint_entry.py --app app
+python -B tests/test_pipeline_mock.py --app app
+```
+
+Expected: 9 + 7 + 6 + 4 + 4 + 11 = 41 targeted synthetic checks pass. The independent frozen local application had 112 files matching the QA snapshot and 35 test/CLI invocations exiting zero (182 previous/new public checks; additional internal and independent checks include overlapping cases and are not summed as distinct public coverage).
+
+Actual local same-source design comparisons (straight LINE length, not total copper path length/capacity):
+
+| Case category | Shared outline area | Independently refined Skill reference | Agent candidate | Outcome |
+|---|---:|---:|---:|---|
+| DCDC conversion | 1408 mm² | 53.207 mm | 461.598 mm | blocked; second round same bound layout+route stopped before duplicate native writes |
+| Split rail distribution | 1024 mm² | 22.318 mm | 126.406 mm | needs review; 6 substituted tracks independently reverified in final CAM without reducing raw gaps |
+| Low-voltage switched-load | 832 mm² | 35.993 mm | 109.710 mm | needs review; second fully evidenced round worsened to 124.159 mm, retaining round 1 |
+
+Both completed low-voltage switched-load rounds were inspected; a partial third local layout was stopped without a third native route/copper/finish/release operation. The stop record is separate from the original flow manifest. Native PCB DRC and ratlines were zero, and same-revision mapped CAM graphs found no shorts/splits/orphan copper in the reported best candidates; this does **not** establish functional design aesthetics, return impedance, current capacity, thermal behavior, silk/assembly suitability, or release readiness. All three Agent outcomes remain below the independently refined Skill references in line-length quality. Earlier larger DCDC automatic drafts were deliberately compared at the same board boundary, rather than enlarging the board to improve results. Further topology-specific optimization experiments not integrated into this frozen checkpoint are not advertised as implemented features. Private reference boards, images, source projects and native reports are not distributed.

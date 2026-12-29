@@ -167,7 +167,7 @@ def chains(m,pairs):
                 result.append({'net':a['net'],'from':key(a),'to':key(pins[0]),'series':end[0]})
     return result
 
-def solve(m,policy,attempts=5):
+def solve(m,policy,attempts=5,*,bank_report=None):
     pairs=[{k:a[k] for k in ('net','from','to')} for a in policy.get('critical_pairs',[])]
     targets=chains(m,pairs)
     priority={a['net'] for a in targets}|set(policy.get('critical_nets',[]))
@@ -223,7 +223,13 @@ def solve(m,policy,attempts=5):
         critical_length=sum(z['route_length_mm'] for z in stats['critical_chains'])
         critical_vias=sum(x['net'] in priority for x in v)
         score=stats['total_length_mm']+4*critical_length+6*stats['vias']+10*critical_vias+.4*stats['layer_length_mm'].get('BottomLayer',0)+.12*stats['short_segments']
-        return dict(paths=paths,score=score,critical_length_mm=critical_length,critical_vias=critical_vias,attempts=log)
+        result=dict(paths=paths,score=score,critical_length_mm=critical_length,critical_vias=critical_vias,attempts=log)
+        if bank_report and bank_report.get('rails'):
+            from power_bank_route_alignment import route_bank_alignment
+            try:result['bank_route_alignment']=route_bank_alignment(bank_report,t,clearance_mm=float(q['clearance_mil'])*MM)
+            except (ValueError,TypeError,KeyError) as exc:
+                result['bank_route_alignment']={'scope':'diagnostic_unresolved','error':str(exc),'cost_mm':1e5,'missing_route_count':len(bank_report['rails'])}
+        return result
     return dict(paths=[],score=None,attempts=log)
 
 def targets_without_tags(pairs):
@@ -322,7 +328,7 @@ def compare(candidates,policy,pairs,context,stage,feedback):
                 q['mechanical_keepouts']+=derive_route_keepouts(index,policy)
             q['critical_pairs']=pairs
             q['critical_nets']=list(dict.fromkeys(q.get('critical_nets',[])+[p['net'] for p in pairs]))
-            result=solve(m,q,4)
+            result=solve(m,q,4,bank_report=c.get('power_bank_preflight'))
             rows=result.pop('paths')
             if binding(index)!=m['files']:raise ValueError('layout changed during planning')
             c['route_screen']=result
@@ -355,7 +361,12 @@ def compare(candidates,policy,pairs,context,stage,feedback):
             # Only real valid routes are ranked. Hard power failures precede
             # the measured number of poorly aligned banks. This makes the
             # feedback actionable rather than burying it in total line length.
-            return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),round(screen['score']+.1*c['study_cost']+8*c.get('power_quality',{}).get('anchor_spread_mm',0),2))
+            bank=c.get('power_bank_preflight',{});channels=c.get('multichannel_layout',{});bank_alignment=screen.get('bank_route_alignment',{})
+            return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),
+                    round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),
+                    bank.get('unresolved_count',0),bank.get('conflicts_count',0),
+                    bank_alignment.get('missing_route_count',0),round(bank_alignment.get('cost_mm',0.),2),round(channels.get('penalty_mm',0.),3),round(bank.get('cost_mm',0.),2),
+                    round(screen['score']+.1*c['study_cost']+8*c.get('power_quality',{}).get('anchor_spread_mm',0),2))
         failed=sum(p['status']!='geometry_trial' for p in c['trial_paths'])
         attempts=screen.get('attempts',[])
         return (1,len(c['issues']),len(c.get('power_quality',{}).get('mandatory_failures',[])),failed,min((len(a.get('unrouted',[]))+len(a.get('errors',[])) for a in attempts),default=100000),round(c['study_cost'],2))
@@ -367,7 +378,8 @@ def compare(candidates,policy,pairs,context,stage,feedback):
         prior=objective(reference)
         row=dict(source=reference['pcb_sha256'],objective=prior,attempted=[])
         history.append(row)
-        if prior[0]==0 and reference.get('power_quality',{}).get('rows') and reference.get('route_screen',{}).get('power_actual',{}).get('mandatory_failures',1)==0 and prior[2]==0:
+        bank=reference.get('power_bank_preflight',{})
+        if prior[0]==0 and reference.get('power_quality',{}).get('rows') and reference.get('route_screen',{}).get('power_actual',{}).get('mandatory_failures',1)==0 and prior[2]==0 and not bank.get('unresolved_count',0) and not bank.get('conflicts_count',0):
             row['decision']='all actual mandatory power geometry chains meet local envelope screen; stop local search, remaining copper/reference/thermal/native gates required'
             save(stage/'joint-search.json',history)
             break
@@ -396,3 +408,4 @@ def compare(candidates,policy,pairs,context,stage,feedback):
     _,i,winner,rows=min(ranked)
     winner['local_plan']=dict(route_paths_pcb_sha256=winner['pcb_sha256'],route_paths=rows)
     return winner
+
