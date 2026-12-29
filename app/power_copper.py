@@ -194,7 +194,7 @@ def power_specs(index,policy,outline,keepouts):
             if q['layer']==2:y=-y
             a=math.radians(q['angle'])
             x0=(q['x']+x*math.cos(a)-y*math.sin(a))*MM;y0=(q['y']+x*math.sin(a)+y*math.cos(a))*MM
-            centres.append(dict(ref=p['ref'],pin=p['pin'],xy=[x0,y0]))
+            centres.append(dict(ref=p['ref'],pin=p['pin'],xy=[x0,y0],through=p["layer"]==12))
         if 'anchors' in item:
             aa=item['anchors']
             if not isinstance(aa,list) or len(aa)<2 or any(not isinstance(a,list) or len(a)!=2 or not all(text(x) for x in a) for a in aa) or len({tuple(a) for a in aa})!=len(aa):fail('malformed main current anchors '+net)
@@ -209,7 +209,10 @@ def power_specs(index,policy,outline,keepouts):
         allowed=outline.buffer(-policy.get('copper_plan',{}).get('edge_clearance_mm',.5),join_style=2)
         for k in keepouts:
             if k['layer']==l and 'POUR' in k['flags']:allowed=allowed.difference(box(*k['bounds_mm']))
-        g=route.buffer(w/2,cap_style=3,join_style=2).intersection(allowed)
+        for e in policy.get('copper_plan',{}).get('excluded_regions_mm',[]):
+            if e['layer']==l:allowed=allowed.difference(box(*e['bounds_mm']))
+        from rail_bank import envelope
+        g,strategy=envelope(route,centres,w,allowed)
         pieces=[g] if g.geom_type=='Polygon' else list(g.geoms) if g.geom_type=='MultiPolygon' else []
         if not pieces or any(p.area<.05 or p.interiors or not p.is_valid for p in pieces):fail('power corridor requires simple non-hole polygons '+net)
         specs=[]
@@ -219,7 +222,7 @@ def power_specs(index,policy,outline,keepouts):
             path=[coords[0][0]/MM,coords[0][1]/MM,'L']+[v/MM for pt in coords[1:] for v in pt]
             row=dict(net=net,layer=l,path=path,name=name,priority=100+len(out),lineWidth=10)
             specs.append(row);out.append(row)
-        proof.append(dict(item,anchors=centres,requested_area_mm2=g.area,
+        proof.append(dict(item,anchors=centres,strategy=strategy,boundaries_mm=[list(p.exterior.coords) for p in pieces],requested_area_mm2=g.area,
                           region_names=[s['name'] for s in specs],route_length_mm=sum(p.length for p in lines),
                           route_polylines=[list(p.coords) for p in lines],scope='geometry trial; current/copper thickness/thermal unverified'))
     return out,proof
@@ -270,6 +273,7 @@ def assess_power(proof, net_before, net_after):
         planned=unary_union([LineString(q) for q in p.get('route_polylines',[])])
         # No invented geometry when using test-only abstract fixtures.
         planned=planned.buffer(p['width_mm']/2,cap_style=3,join_style=2) if not planned.is_empty and 'width_mm' in p else g
+        if p.get('boundaries_mm'):planned=unary_union([Polygon(r) for r in p['boundaries_mm']])
         outside=g.difference(a).difference(planned.buffer(.01)).area
         lost=a.difference(g).area
         pieces=[core] if core.geom_type=='Polygon' else list(core.geoms) if core.geom_type=='MultiPolygon' else []

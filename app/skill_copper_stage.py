@@ -50,7 +50,7 @@ if(__CLI__.args.action!=='inspect'){
  if(saved!==true)throw Error('save did not return true');
  return {before,after:await state(),created,keepoutCreated,rebuilt:rebuilt.length,saved};
 }
-return {before,after:before,manufacture:await format(),drc:await eda.pcb_Drc.checkDetailed({includeGroups:true}),netlist:await eda.pcb_Net.getNetlist('JLCEDA')};
+return {before,after:before,manufacture:await format(),drc:await eda.pcb_Drc.checkDetailed({includeGroups:true}),rats:await doc.getRatlines(),netlist:await eda.pcb_Net.getNetlist('JLCEDA')};
 """
 def sha(b):return hashlib.sha256(b).hexdigest()
 def invoke(index,action,regions=(),keepouts=()):
@@ -398,6 +398,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             lines=[(o["layerId"],LineString([(o["startX"]*MM,o["startY"]*MM),(o["endX"]*MM,o["endY"]*MM)])) for t,i,o in rows if t=="LINE" and o.get("netName")==net and o.get("layerId") in (1,2)]
             actual=sum(g.length for l,g in lines);coverage=sum(g.intersection(ground[3-l]).length for l,g in lines)
             projection[net]=dict(length_mm=actual,opposite_ground_projection_mm=coverage,uncovered_mm=max(0,actual-coverage))
+            # Attribute only same-revision actual plated contact clearance.
+            # A geometric diagnostic never changes uncovered_mm or a gate.
+            from pth_projection import regions_for_net,detail
+            regions=(regions_for_net(net,seen,known,contacts,polygons,pin_layers,ground)
+                     if not shorts and not splits and len(gnd_roots)==1 else {"1":[],"2":[]})
+            projection[net].update(pth_regions_by_layer=regions,near_pth_mm=0.,away_from_pth_mm=0.,
+                 path_basis="native LINE centreline; no zero-length return proof")
+            for l,path in lines:detail(projection[net],path,ground[3-l],l)
         report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
         if include_nets:
@@ -485,7 +493,7 @@ def via_trial(index,stage,policy,pre,raw):
  return target,dict(status='verified_subset',count=len(items),screen=screen,extraction=extraction,
                     verification=verification,items=[{k:v for k,v in item.items() if k!='geometry'} for item in items])
 
-def run(index,context):
+def _run(index,context,trial=False,subset=None):
  from task_feedback import progress
  progress("铺铜 1/3 · 核对区域与原始制造层")
  issues=[];ev={};candidate=None;diagnostic_safe=False
@@ -528,6 +536,14 @@ def run(index,context):
     if binding(candidate)!=binding(copper_base):raise ValueError("via copy mismatch")
   progress("铺铜 2/3 · 在独立副本重建铜层")
   created_keepout_ids=write_native_keepouts(candidate,before["keepout_specs"]) if before["keepout_specs"] else []
+  removed={}
+  if trial:
+   from rail_bank import editable,apply
+   edit_board=inspect_project(candidate)[2]
+   removed=editable(list(records(edit_board,'PCB')),before['power_proof'],policy,index)
+   if subset is not None:removed={i:b for i,b in removed.items() if i in subset}
+   ev['rail_trial']={'removed_lines':removed,'mode':'generated_rails_or_passive_return'}
+   apply(edit_board,removed)
   result=invoke(candidate,action,regions)
   result["keepoutCreated"]=created_keepout_ids
   result["keepoutMethod"]="documented PROHIBIT record + native save/reopen"
@@ -539,7 +555,16 @@ def run(index,context):
   _,after,cb,cp=inspect_project(candidate)
   checked_board=inspect_project(copper_base)[2]
   b=invoke(candidate,"inspect");ev["post_gerber"]=save_gerber(b.pop("manufacture"),stage/"after-copper.zip")
+  ev['post_ratlines']=b.get('rats')
   ev["post_drc"]=b["drc"];ev["post_native_netlist"]=sha(json.dumps(decode(b["netlist"]),sort_keys=True).encode())
+  # Bind the actual failed trial before refusing it. Its CAM may identify a
+  # strictly smaller repair subset, but never authorize the failed board.
+  if binding(idx)!=old or binding(candidate)!=after:raise ValueError("source/reopened copy changed")
+  ev["candidate_binding"]=after
+  if trial:
+   from rail_bank import capture_receipt
+   ev["post_rail_capture"]=capture_receipt(candidate,ev["post_gerber"],ev["post_drc"],ev["post_ratlines"],ev["post_native_netlist"])
+   if not isinstance(b.get('rats'),dict) or b['rats'].get('total')!=0 or b['rats'].get('items')!=[] or b['rats'].get('hasMore') is not False:raise ValueError('rail trial requires zero native ratlines')
   if ev["pre_native_netlist"]!=ev["post_native_netlist"]:
    # Distinct offline folders can change the editor session's projectId.
    # Require identical saved index, document identity, all other raw fields
@@ -551,7 +576,8 @@ def run(index,context):
   new_ids=[r["id"] for r in ev["keepout_created"]]
   keepout_violations=native_keepout_violations(candidate,before["resolved_keepouts"])
   if keepout_violations:raise PowerGeometryError("new copper stage violates native keepout",keepout_violations)
-  if read(idx)["parts"]!=read(candidate)["parts"] or live_noncopper(checked_board)!=live_noncopper(cb,new_ids):
+  from rail_bank import receipt
+  if read(idx)["parts"]!=read(candidate)["parts"] or live_noncopper(checked_board)!=live_noncopper(cb,new_ids)+receipt(removed):
    raise ValueError("non-copper geometry changed")
   if any(old[k]!=after.get(k) for k in old if k.startswith("sch/")):raise ValueError("schematic changed")
   try:post,_=region_model(cb)
@@ -604,10 +630,26 @@ def run(index,context):
     ev["geometry_feedback"]=[*failures,*keepout_failures]
    if all(v["keep_island"] is False for v in defs) and not [x for x in issues if not x.startswith("过孔泪滴试验失败")] and b["drc"].get("state")=="passed" and b["drc"].get("totalCount")==0 and b["drc"].get("failedItems")==0:diagnostic_safe=True
   if ev.get("via_trial",{}).get("status")=="no_eligible_contact":issues.append("未找到满足条件的泪滴接入点")
+  if trial and diagnostic_safe:
+   # Verify former centreline coverage on the correct manufactured net,
+   # and keep removed routes in the projection denominator.
+   from shapely.geometry import LineString
+   _,outline=region_model(cb)
+   _,_,ground,_,mapped=cam_capture(candidate,stage/"after-copper.zip",policy,outline,include_nets=True)
+   from rail_bank import project_removed_paths
+   project_removed_paths(cr["reference_projection"],removed,mapped,ground)
+   ev['rail_trial']['same_net_copper_verified']=True
   if diagnostic_safe:
    projection=ev["cam"]["after"]["reference_projection"]
    gaps={k:row["uncovered_mm"] for k,row in projection.items() if row["uncovered_mm"]>.005 or not row["length_mm"]}
    if gaps:issues.append("关键网络未完全覆盖对侧地铜或缺失实走证据 "+str(gaps))
+   if policy.get("power_copper_plan"):
+    try:
+     from pour_return_diagnostic import audit as pour_return_audit
+     ev["pour_return_diagnostic"]=pour_return_audit(candidate,stage/"after-copper.zip",policy,after,ev["post_gerber"]["sha256"])
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError,ImportError,zipfile.BadZipFile) as exc:
+     ev["pour_return_diagnostic"]=dict(status="blocked",electrical_return_verified=False,release_authorized=False,reason=str(exc),
+      feedback=[dict(kind="evidence_blocker",source_stage="copper",message="Power copper terminal/return diagnostic unavailable: "+str(exc),refs=[],nets=[],metrics={})])
    ev["thermal_review"]={"state":"needs_review","geometry_checked":True,
       "unverified":["actual load current and temperature rise","thermal pad copper neck and return current under load"]}
    issues.append("已核对制造铜、孔和连通性，缺少热焊盘载流、温升及实际回流工程复核，不能签收")
@@ -616,6 +658,7 @@ def run(index,context):
   for v in ev.get("geometry_feedback",[]):
    feedback.append(dict(kind=v.get("status","retryable_geometry"),source_stage="copper",message="Actual CAM power neck/keepout does not satisfy policy",refs=[v["ref"]] if "ref" in v else sorted({a["ref"] for a in v.get("anchors",[]) if "ref" in a}),nets=[v["net"]] if "net" in v else [],metrics=v))
   if diagnostic_safe:
+   feedback.extend(ev.get("pour_return_diagnostic",{}).get("feedback",[]))
    feedback.append(dict(kind="evidence_blocker",source_stage="copper",message="Current rating, copper thickness, actual temperature rise and return-path confirmation unavailable",refs=[],nets=[],metrics={"geometry_supported":True}))
   return dict(status="needs_review",diagnostic_safe=diagnostic_safe,issues=issues,evidence=ev,candidate_index=str(candidate),feedback=feedback)
  except PowerGeometryError as e:
@@ -625,3 +668,52 @@ def run(index,context):
  except (OSError,ValueError,KeyError,TypeError,RuntimeError,ImportError,LookupError,zipfile.BadZipFile) as e:
   issues.append(str(e));return dict(status="blocked",diagnostic_safe=False,issues=issues,evidence=ev,feedback=[
    dict(kind="evidence_blocker",source_stage="copper",message=str(e),refs=[],nets=[],metrics={})])
+
+
+def run(index,context):
+    from rail_bank import eligible
+    history=context.get('previous') or []
+    origin=context.get('source_index')
+    policy=context.get('policy',{})
+    if not eligible(index,context):return _run(index,context)
+    folder=Path(context['stage_dir'])/'RailTrial'
+    folder.mkdir()
+    result=_run(index,dict(context,stage_dir=folder),True)
+    proof=result.get('evidence',{}).get('rail_trial',{})
+    if result.get('diagnostic_safe') and proof.get('same_net_copper_verified'):
+        return result
+    if binding(index)!=history[-1]['output_binding'] or binding(origin)!=context['source_binding']:
+        raise ValueError('protected input changed during rail trial')
+    # A lost thermal or anchor invalidates the bulk edit. Select only
+    # physically covered individual lines from that failed manufacturing trial.
+    retry=None
+    try:
+        from rail_bank import surviving,capture_receipt
+        work=folder/'CopperCandidate'/Path(index).name
+        evidence=result.get('evidence',{})
+        entry=evidence.get('post_gerber',{})
+        archive=folder/'after-copper.zip'
+        if (evidence.get('candidate_binding')!=binding(work) or Path(entry.get('path','')).resolve()!=archive.resolve()
+                or sha(archive.read_bytes())!=entry.get('sha256')
+                or evidence.get('post_rail_capture')!=capture_receipt(work,entry,evidence['post_drc'],evidence['post_ratlines'],evidence['post_native_netlist'])):raise ValueError('failed rail trial lacks bound manufacturing capture')
+        _,_,board,_=inspect_project(work)
+        _,outline=region_model(board)
+        _,_,_,_,mapped=cam_capture(work,archive,policy,outline,include_nets=True)
+        edits=proof.get('removed_lines',{})
+        subset=surviving(edits,mapped)
+        if 0<len(subset)<len(edits):
+            new=folder.parent/'RailRepair'
+            new.mkdir()
+            retry=_run(index,dict(context,stage_dir=new),True,subset)
+            retry['evidence']['restored_lines']=sorted(set(edits)-subset)
+            retry['evidence']['initial_issues']=result['issues']
+            retry['evidence']['initial_rail_capture']=evidence['post_rail_capture']
+            if retry.get('diagnostic_safe') and retry['evidence'].get('rail_trial',{}).get('same_net_copper_verified'):return retry
+    except (OSError,KeyError,ValueError,RuntimeError,TypeError,zipfile.BadZipFile) as exc:
+        retry={'issues':[str(exc)]}
+    if binding(index)!=history[-1]['output_binding'] or binding(origin)!=context['source_binding']:
+        raise ValueError('protected input changed during repair')
+    fallback=_run(index,context)
+    fallback['evidence']['repair_issues']=(retry or {}).get('issues',[])
+    fallback['evidence']['rail_fallback']={'reason':result.get('issues',[]),'attempted':sorted(proof.get('removed_lines',{})),'initial_rail_capture':result.get('evidence',{}).get('post_rail_capture')}
+    return fallback

@@ -59,8 +59,22 @@ def model(index,context):
             else:g2=g
             owner[r]=g2;groups.setdefault(g2,[]).append(r)
     for r in parts.keys()-owner.keys(): owner[r]=r;groups[r]=[r]
-    links=rules.get('functional_links',{})
+    links=dict(rules.get('functional_links',{}))
     if links and rules.get('functional_links_binding')!=electrical_identity(parts,visual['footprint_bindings']):raise ValueError('functional link evidence stale binding')
+    # Bind simple branch components by unique rail incidence. No arbitrary
+    # group leader and no inference when more than one suitable peer exists.
+    for r in parts:
+        ns=set(parts[r]['pins'].values())&known
+        if r in links or len(ns)!=2 or not ns.intersection(ground):continue
+        branch=ns-set(ground)
+        if len(branch)!=1:continue
+        n=next(iter(branch))
+        if re.fullmatch(r'R\d+',r) and len(peers[n])==2:
+            candidates=[q for q in peers[n] if re.fullmatch(r'LED\d+',q)]
+        elif re.fullmatch(r'C\d+',r):
+            candidates=[q for q in peers[n] if re.fullmatch(r'D\d+',q) and any([r,str(pin)] in p.get('anchors',[]) and p['net']==n for pin in parts[r]['pins'] for p in rules.get('power_copper_plan',[]))]
+        else:continue
+        if len(candidates)==1:links[r]=dict(peer=candidates[0],net=n,evidence='unique branch peer on actual bound net')
     for r,link in links.items():
         if r not in parts or link.get('peer') not in parts or link.get('peer')==r or link.get('net') not in set(parts[r]['pins'].values())&set(parts[link['peer']]['pins'].values())&known or not link.get('evidence'):
             raise ValueError('functional link must bind same real net and peer '+r)
@@ -82,6 +96,8 @@ def model(index,context):
         if ispassive(r) and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         elif rule and rule['kind']=='side' and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         if (rules.get('rotate_components') or graph['roles'].get(r) in ('switch_controller','catch_diode','ldo')) and r not in fixed and not isport(r):allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
+        if rules.get('power_copper_plan') and re.fullmatch(r'(?:D|LED)\d+',r) and r not in fixed and not isport(r):
+            allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         choices={}
         for a in allowed:
             tr=instance_transform(dict(p,x=0,y=0,angle=a))
@@ -194,6 +210,19 @@ def pack(m,frame,style,edge,spacing):
         if len(row)==len(power):
             for r,(p,z) in row.items():pos[r]=p;bounds[r]=z
     order=sorted((r for r in m['parts'] if r not in pos),key=lambda r:(0 if m['ports'].get(r,{}).get('kind')=='side' else 1 if r in ordered else 2,ordered.index(m['owner'][r]),r))
+    # A single-edge socket shares its usable edge with every peer.
+    # Reserve distinct landing positions before greedy placement consumes the centre.
+    edge_goals={}
+    for wall in ('top','bottom','left','right'):
+        group=sorted(r for r in order if m['ports'].get(r,{}).get('kind')=='side'
+                     and m['ports'][r].get('edges')==[wall])
+        if len(group)<2:continue
+        if style%2:group.reverse()
+        axis=int(wall in ('left','right'))
+        lo,hi=frame[axis]+edge,frame[axis+2]-edge
+        for j,r in enumerate(group):
+            step=(hi-lo)/len(group)
+            edge_goals[r]=(axis,lo+(j+.5)*step-(min(.13*step,45) if style%3==2 else 0))
     for r in order:
         goal=goals[m['owner'][r]]
         target=[]
@@ -205,12 +234,18 @@ def pack(m,frame,style,edge,spacing):
                 target.extend(p['xy'] for p in realised(m,q,pos[q])[2] if p['net']==n)
         if target:
             goal=((goal[0]+2*sum(t[0] for t in target)/len(target))/3,(goal[1]+2*sum(t[1] for t in target)/len(target))/3)
+        if r in edge_goals:
+            axis,value=edge_goals[r]
+            goal=list(goal);goal[axis]=value
         best=None
         for angle,v in m['o'][r].items():
             b=v['box'];rw=b[2]-b[0];rh=b[3]-b[1]
             X={max(left+edge,min(right-edge-rw,goal[0]-rw/2)),left+edge,right-edge-rw};Y={max(bottom+edge,min(top-edge-rh,goal[1]-rh/2)),bottom+edge,top-edge-rh}
             for q in bounds.values():
                 X.update([q[0],q[0]-spacing-rw,q[2]+spacing,q[2]-rw]);Y.update([q[1],q[1]-spacing-rh,q[3]+spacing,q[3]-rh])
+            for q in corridors.values():
+                X.update([q[0]-rw-1,q[2]+1])
+                Y.update([q[1]-rh-1,q[3]+1])
             rule=m['ports'].get(r,{})
             if rule.get('kind')=='side':
                 fx,fy=rot(*rule['front_mil'],angle);dx,dy=rot(*rule['direction'],angle);over=rule.get('overhang_mil',0)
@@ -251,6 +286,62 @@ def pack(m,frame,style,edge,spacing):
         _,pos[r],bounds[r]=best
         if m['ports'].get(r,{}).get('kind')=='side':corridors[r]=tuple(side_opening(m,r,pos[r],frame,edge)['corridor'])
     return pos
+
+def branch_bank(m,pos,frame,edge,spacing,plans):
+    """Parallel DC outputs: one series diode, local capacitor, optional LED + R.
+    Require actual two-pin nets and unique peers. No inference of voltage/current.
+    """
+    ground=set(m['ground'])
+    rails={p['net'] for p in plans if p.get('layer')==1 and p.get('anchors')}
+    def nets(r):return set(m['parts'][r]['pins'].values())-{''}
+    def pointing(r,n,direction):
+        options=[]
+        for a,o in m['o'][r].items():
+            pp=o['pads']
+            if len(pp)!=2:continue
+            pad=[p for p in pp if p['net']==n]
+            if len(pad)!=1:continue
+            u=pad[0]['xy'];v=next(p['xy'] for p in pp if p['net']!=n)
+            if (u[direction[0]]-v[direction[0]])*direction[1]>0 and abs(u[1-direction[0]]-v[1-direction[0]])<2:
+                options.append((a,u,o['box']))
+        if len(options)!=1:raise ValueError('ambiguous orientation')
+        return options[0]
+    trial=dict(pos);covered=set();banks=[]
+    for r in sorted(m['ports']):
+        if m['ports'][r].get('edges')!=['bottom']:continue
+        out,=nets(r)-ground
+        if out not in rails:return None
+        peers=set(m['peers'][out])-{r}
+        diode,=[u for u in peers if re.fullmatch(r'D\d+',u) and len(nets(u)&rails)==2]
+        cap,=[u for u in peers if re.fullmatch(r'C\d+',u) and nets(u)-ground=={out}]
+        inp,=nets(diode)-{out}
+        if not any(inp in nets(p) and m['ports'][p].get('edges')==['top'] for p in m['ports']):return None
+        bb,_,pads=realised(m,r,pos[r]);xp,=[p['xy'][0] for p in pads if p['net']==out]
+        ca,cp,cb=pointing(cap,out,(0,-1))
+        da,dp,db=pointing(diode,inp,(1,1))
+        cy=bb[3]+spacing-cb[1]
+        dy=cy+cb[3]+spacing-db[1]
+        trial[cap]=(xp-cp[0],cy,ca);trial[diode]=(xp-dp[0],dy,da)
+        group={cap,diode}
+        if peers-group:
+            led,=peers-group
+            if not re.fullmatch(r'LED\d+',led):return None
+            aux,=nets(led)-{out}
+            resistor,=set(m['peers'][aux])-{led}
+            if not re.fullmatch(r'R\d+',resistor) or nets(resistor)-ground!={aux}:return None
+            la,lp,lb=pointing(led,out,(1,1));ra,rp,rb=pointing(resistor,aux,(1,1))
+            cx=trial[cap][0]+cb[2]+spacing-min(lb[0],rb[0])
+            ry=bb[3]+spacing-rb[1]
+            trial[resistor]=(cx,ry,ra);trial[led]=(cx,ry+rb[3]+spacing-lb[1],la)
+            group.update([led,resistor])
+        if group & (covered|set(m['fixed'])):return None
+        covered.update(group);banks.append(out)
+    if len(set(banks))<2:return None
+    boxes={r:realised(m,r,p)[0] for r,p in trial.items()}
+    for r in covered:
+        if not inside(boxes[r],frame,edge) or any(gap(boxes[r],b)<spacing-1e-6 for k,b in boxes.items() if k!=r):return None
+    return trial
+
 
 def refine(m,frame,pos,pairs,edge,spacing,focus=()):
     """Actual pad-offset local search. Reject overlap and electrical regressions of critical pairs."""
@@ -462,6 +553,14 @@ def assess(m,frame,pos,pairs,rules):
     bias=weights(lens)
     study_cost=sum(cost(p,{})*MM for p in verified)+sum(v*bias.get(k,1) for k,v in lens.items())
     power=PT.evaluate(m,m['power_topology'],pos,spacing,paths=paths)
+    # Penalize wide, crooked current paths, even if a short trace can route them.
+    bank_spread=0.
+    for rail in rules.get('power_copper_plan',[]):
+        wanted={tuple(k) for k in rail.get('anchors',[])}
+        xy=[p['xy'] for p in pads if p['net']==rail['net'] and (p['ref'],str(p['pin'])) in wanted]
+        if len(xy)>=3 and len(xy)==len(wanted):
+            bank_spread+=min(max(v)-min(v) for v in zip(*xy))*MM
+    power['anchor_spread_mm']=bank_spread
     ref_eval={}
     if m.get('reference_profile'):
         import topology_reference
@@ -584,7 +683,12 @@ def run(index:Path,context:dict):
             try:
                 style=j+seed
                 pos=pack(m,frame,style,edge,spacing)
-                if graph['stages']:
+                bank=None
+                if rules.get('power_copper_plan') and style%3==2:
+                    try:bank=branch_bank(m,pos,frame,edge,spacing,rules['power_copper_plan'])
+                    except (KeyError,ValueError,StopIteration):bank=None
+                if bank is not None:pos=bank
+                elif graph['stages']:
                     options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
                     legal=[pos]+[p for p in options if p is not None]
                     # Preserve feasible critical geometry while actually using

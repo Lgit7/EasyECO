@@ -125,7 +125,7 @@ def run(index, *, export_capture=None,pcb_scope=False,netlist_authority=False,or
     if len({p.parent for p in pages}) != 1:
         raise ValueError("one schematic required")
     proof=None
-    tool_before=authority_tool() if netlist_authority else None
+    tool_before=tool_after=None
     original_identity=None
     if netlist_authority and original_source is not None:
         from dot_bridge import project_binding
@@ -145,9 +145,11 @@ def run(index, *, export_capture=None,pcb_scope=False,netlist_authority=False,or
         try:
             if Path(session["path"]).resolve() != copy.resolve() or not session["headless"]:
                 raise ValueError("unexpected native session")
+            if netlist_authority:tool_before=authority_tool()
             progress("原生核对 2/3 · 等待原生检查回执")
             result = cli("invoke","--session",sid,"--timeout","120000","--args",json.dumps(args),
                          "--code",CODE)
+            if netlist_authority:tool_after=authority_tool()
         finally:
             cli("session","close","--session",sid)
         progress("原生核对 3/3 · 回读副本与比对网表")
@@ -172,7 +174,6 @@ def run(index, *, export_capture=None,pcb_scope=False,netlist_authority=False,or
             raise ValueError("native session changed design files")
         if netlist_authority:
             from native_authority import build
-            tool_after=authority_tool()
             if tool_before!=tool_after:
                 raise ValueError("native authority: CLI binary or bridge version changed during export")
             if original_source is not None and original_identity!=project_binding({"dot_source":str(original_source)},index):

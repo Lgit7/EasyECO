@@ -348,3 +348,10 @@ python diagnose.py RevA/board.eprj3 repaired/board.eprj3
 工具在新目录处理一份完整工程副本。--assets 指定有权使用的本地文档，可重复指定。仅取内容 SHA-256 与缺失引用完全一致的图片数据，不复制来源工程的电路。没有缺图时可省略。不要对未受信任的文件执行此操作。
 
 只补官方诊断明确缺失的字段：TEXT.strikeout=false、PREFERENCE.preferenceConfig 为空字符串、PRIMITIVE.display=true。缺失 SCH_PAGE 画布时按原点 (0,0)、Y 轴向上补入默认配置。不会覆盖已有值。新错误、诊断截断、缺少对应图片、已有 BLOB 容器需要合并、网络或物料变化都会阻止发布。运行前须核对上述默认显示设置是否适用。仅验证格式和已提取的设计字段，仍需人工核对实际视觉效果。
+
+
+### Rail copper and physical PTH diagnostic update
+
+- Same-net, same-layer rail-copper replacement is restricted to proven fresh routed geometry; pad entries, sensitive nets and locked/owned geometry remain protected. Candidate/re-pour evidence is bound to the exact PCB and native/CAM artifacts; unsuccessful changes are restored before a fresh re-pour and independent comparison.
+- Physical PTH clearance attribution preserves the original uncovered-return denominator. Geometry diagnostics do not establish current capacity, return impedance, thermal behavior or manufacturing acceptance.
+- The frozen local candidate passed 139 existing software tests and 29 new tests (21 portable synthetic regressions are included here; eight require private local fixtures and are not distributed). Two actual local-board copper-stage replays independently confirmed mapped pad connectivity, no mapped shorts/splits, and native DRC/ratlines zero; both remain **needs_review**, not manufacturing approval. No private reference projects, images, records or manufacturing artifacts are distributed.

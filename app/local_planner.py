@@ -355,7 +355,7 @@ def compare(candidates,policy,pairs,context,stage,feedback):
             # Only real valid routes are ranked. Hard power failures precede
             # the measured number of poorly aligned banks. This makes the
             # feedback actionable rather than burying it in total line length.
-            return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),round(screen['score']+.1*c['study_cost'],2))
+            return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),round(screen['score']+.1*c['study_cost']+8*c.get('power_quality',{}).get('anchor_spread_mm',0),2))
         failed=sum(p['status']!='geometry_trial' for p in c['trial_paths'])
         attempts=screen.get('attempts',[])
         return (1,len(c['issues']),len(c.get('power_quality',{}).get('mandatory_failures',[])),failed,min((len(a.get('unrouted',[]))+len(a.get('errors',[])) for a in attempts),default=100000),round(c['study_cost'],2))

@@ -208,7 +208,7 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
         must(receipt.get("design_files")==files and receipt.get("pcb_sha256")==file_sha(board),"制造独立证据版本错误")
         must(receipt.get("flylines")==0 and evidence.get("native_report",{}).get("summary",{}).get("clean") is True,"原生全板验证未通过")
 
-def protected_scope(key,before_board,after_board,before_index,after_index,evidence=None):
+def protected_scope(key,before_board,after_board,before_index,after_index,evidence=None,rail_policy=None,rail_context=None):
     evidence=evidence or {}
     # Only the layout stage may change component geometry or board outline.
     if key!="layout":
@@ -263,7 +263,11 @@ def protected_scope(key,before_board,after_board,before_index,after_index,eviden
     if key in ("copper","finish"):
         def paths(board):
             return sorted(canonical([t,o]) for t,i,o in records(board,"PCB") if o and t in ("LINE","ARC","VIA"))
-        must(paths(before_board)==paths(after_board),"铺铜或精修阶段改变已验收线路几何")
+        if key=='copper' and evidence.get('rail_trial'):
+            from rail_bank import verify_change
+            verify_change(before_index,after_index,evidence,rail_policy,rail_context)
+        else:
+            must(paths(before_board)==paths(after_board),"铺铜或精修阶段改变已验收线路几何")
 
 def inside(path, root):
     path=Path(path)
@@ -363,13 +367,23 @@ def measured_stage_feedback(key,result,evidence,policy,parts):
         cam=evidence.get("cam",{}).get("after",{})
         proj=cam.get("reference_projection",{})
         feedback_nets={v.get("feedback_net") for v in policy.get("power_topology",{}).get("stages",[]) if v.get("feedback_net")}
+        feedback_nets.update(policy.get("critical_nets",[]))
+        feedback_nets.difference_update(policy.get("ground_nets",[]))
         for n in sorted(feedback_nets&set(proj)):
             x=proj[n];missing=x.get("uncovered_mm")
             if type(missing) not in (int,float) or not math.isfinite(missing) or missing<=.005:continue
-            refs=sorted(r for r,p in parts.items() if n in p.get("pins",{}).values())
+            near=x.get("near_pth_mm",0);away=x.get("away_from_pth_mm",missing)
+            if type(near) not in (int,float) or not math.isfinite(near) or type(away) not in (int,float) or not math.isfinite(away) or near<0 or away<0 or abs(near+away-missing)>.008:
+                near,away=0,missing
+            # Terminal antipad clearance remains a strict engineering blocker,
+            # but cannot be solved by arbitrary whole-board rerouting.
+            if away<=.005:continue
+            anchors={q[0] for bank in policy.get("power_copper_plan",[]) if bank.get("net")==n for q in bank.get("anchors",[]) if isinstance(q,list) and len(q)==2}
+            refs=sorted(r for r,p in parts.items() if n in p.get("pins",{}).values() and (not anchors or r in anchors))
             out.append(dict(kind="retryable_geometry",source_stage=key,refs=refs,nets=[n],
-                message="同版制造铜显示反馈走线的对侧地投影缺口；重试缩短并移离开关节点/合法禁止区，不能通过撤销电感禁区填补",
-                metrics=dict(length_mm=x.get("length_mm"),uncovered_mm=missing,opposite_ground_projection_mm=x.get("opposite_ground_projection_mm"),scope="projection diagnostic, not return current proof")))
+                message="Actual opposite ground gap away from verified terminal pad relief; shorten or rearrange this exact local power/signal group without violating keepouts",
+                metrics=dict(length_mm=x.get("length_mm"),uncovered_mm=missing,near_pth_mm=near,away_from_pth_mm=away,
+                             opposite_ground_projection_mm=x.get("opposite_ground_projection_mm"),scope="projection diagnostic, not return-current proof; retain full raw gap")))
     if out:result["feedback"]=out
 
 def normalize_feedback(key,result,evidence,known_refs,known_nets):
@@ -650,7 +664,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                     prior_board=inspect_project(current)[2]
                     files,board=preserved(index,candidate,source_files,source_parts,source_bom)
                     must(saved_identity(candidate)[0]==source_saved,"阶段变更原生UID、实际封装或全部引脚网络")
-                    protected_scope(key,prior_board,board,current,candidate,evidence)
+                    protected_scope(key,prior_board,board,current,candidate,evidence,policy,context)
                     if key in ("layout","route") and candidate!=staged:
                         evidence["skill_reports"]=layout_skill.placement(stage_dir,prior_board,board,policy["ground_nets"][0])
                     unchanged()
@@ -856,3 +870,4 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
+
