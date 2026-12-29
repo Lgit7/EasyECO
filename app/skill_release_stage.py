@@ -239,10 +239,16 @@ def verified_pad_geometry(board,padmap,*,allow_slots=False):
             h=q.get('hole')
             if h:
                 if q.get('plated') is not True:raise ValueError('unplated pad cannot join layers '+str(key))
-                if h.get('dx') or h.get('dy'):raise ValueError('offset plated hole requires exact adapter '+str(key))
+                offset=bool(h.get('dx') or h.get('dy'))
+                if offset and h.get('type')!='ROUND':raise ValueError('offset shaped hole requires exact adapter '+str(key))
                 if p['layer']!=12 or q['layer']!=12 or min(h['width'],h['height'])<=0:raise ValueError('layer or hole geometry mismatch '+str(key))
                 if h.get('type')=='ROUND' and abs(h['width']-h['height'])<=.001:
-                    result[key]=dict(plated=True,hole_mm=h['width']*.0254,kind='round',center_mm=(px*.0254,py*.0254))
+                    if offset:
+                        from offset_round_drill import expected_round
+                        dx,dy,d=expected_round(q)
+                        result[key]=dict(plated=True,hole_mm=d,kind='round',center_mm=(dx,dy),offset_round=True,pad_center_mm=(px*.0254,py*.0254))
+                    else:
+                        result[key]=dict(plated=True,hole_mm=h['width']*.0254,kind='round',center_mm=(px*.0254,py*.0254))
                 elif allow_slots and h.get('type')=='SLOT' and inst['layer']==1 and abs(h['width']-h['height'])>.001:
                     small,big=sorted((h['width'],h['height']))
                     theta=math.radians(inst['angle']+q['angle']+h['relative_angle']+(90 if h['height']>h['width'] else 0))
@@ -304,6 +310,7 @@ def cam_connectivity(board,cam,padmap,root):
             copper_members=members(z,live); copper={layer:geom(z.read(n)) for layer,n in copper_members.items()}
             drills={n:drill(z.read(n)) for n in z.namelist() if n.lower().endswith('.drl')}
             if not drills:raise ValueError('missing drill data')
+            if any(len(rows)!=len(set(rows)) for rows in drills.values()):raise ValueError('duplicate drill within actual file')
             pth=[];npth=[]
             for n,data in drills.items():
                 if 'NPTH' in n.upper():npth+=data
@@ -319,7 +326,7 @@ def cam_connectivity(board,cam,padmap,root):
             return a
         def join(a,b):parent[find(a)]=find(b)
         def hits(l,p,r=0.003):return [(l,int(i)) for i in trees[l].query(p.buffer(r)) if copper[l][i].distance(p)<=r]
-        issues=defaultdict(list);anchors=[];expected_pth=[];mapped={}
+        issues=defaultdict(list);anchors=[];expected_pth=[];mapped={};offset_round={}
         for t,k,b in records(board,'PCB'):
             if t=='VIA':
                 if b.get('viaType','NORMAL')!='NORMAL' or b.get('unusedInnerLayers') or b.get('startLayer') or b.get('endLayer'):raise ValueError('blind/buried via unsupported')
@@ -330,16 +337,23 @@ def cam_connectivity(board,cam,padmap,root):
             for p in c['pads']:
                 name=c['ref']+'.'+str(p['pin']);net=p.get('net') or '';x=p['x']*.0254;y=p['y']*.0254;l=p['layer'];ls=list(copper) if l==12 else [l]
                 q=pad_geometry[c['ref'],str(p['pin'])]
-                if l==12:expected_pth.append((x,y,name,'pad',q['hole_mm']))
+                if l==12:
+                    if q.get('offset_round'):
+                        dx,dy=q['center_mm'];expected_pth.append((dx,dy,name,'pad',q['hole_mm']));offset_round[name]=q
+                    else:expected_pth.append((x,y,name,'pad',q['hole_mm']))
                 if not set(ls)<=set(copper):issues['unknown_pad_layer'].append(name);continue
                 anchors.append((name,net,x,y,ls));mapped[name]=net
         # Real drill coordinate matching; duplicate files are deduplicated only
         # when diameter and position match exactly. Distinct ambiguous hits fail.
+        from offset_round_drill import TOL_MM,complete_annulus
+        def match(a,b,c,e):
+            tol=TOL_MM if e[2] in offset_round else .003
+            return math.hypot(a-e[0],b-e[1])<=tol and abs(c-e[4])<=tol
         for x,y,name,kind,diameter in expected_pth:
-            h=[q for q in pth if math.hypot(q[0]-x,q[1]-y)<=.003 and abs(q[2]-diameter)<=.003]
+            h=[q for q in pth if match(*q,(x,y,name,kind,diameter))]
             if len(h)!=1:issues['missing_or_ambiguous_pth'].append([name,x,y,diameter,len(h)])
         for x,y,d in pth:
-            matched=[q for q in expected_pth if math.hypot(q[0]-x,q[1]-y)<=.003 and abs(q[4]-d)<=.003]
+            matched=[q for q in expected_pth if match(x,y,d,q)]
             if len(matched)!=1:
                 issues['unexpected_pth'].append([x,y,d,len(matched)])
                 continue
@@ -350,6 +364,8 @@ def cam_connectivity(board,cam,padmap,root):
                 q=hits(l,pt)
                 if len(q)!=1:
                     issues['pth_copper_missing_or_ambiguous'].append([x,y,l,len(q)]);complete=False
+                elif matched[0][2] in offset_round and (hits(l,Point(*offset_round[matched[0][2]]['pad_center_mm']))!=q or not complete_annulus(copper[l][q[0][1]],(x,y,d))):
+                    issues['offset_pth_annulus_or_pad_unproved'].append([x,y,d,l]);complete=False
                 elif not all(copper[l][q[0][1]].covers(Point(x+r*math.cos(i*math.pi/8),y+r*math.sin(i*math.pi/8))) for i in range(16)):
                     issues['pth_annulus_unproved'].append([x,y,d,l]);complete=False
                 else:ls.extend(q)
@@ -419,6 +435,7 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
     geom=verified_pad_geometry(board,padmap,allow_slots=True)
     expected_slots=[(r+'_'+p,v['ends_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='slot']
     if not expected_slots:raise ValueError('slot graph adapter requires actual source plated slot')
+    if any(v.get('offset_round') for v in geom.values()):raise ValueError('mixed slot/offset-round geometry needs separate complete profile proof')
     expected_round=[(r+'_'+p,*v['center_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='round']
     saved,_=saved_netlist(board,idx);exported={}
     for c in padmap:

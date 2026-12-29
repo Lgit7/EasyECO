@@ -318,7 +318,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             slot_proof[name]=matches[0]
             slots.remove(matches[0])
         if slots:raise ValueError("unmapped plated slot")
-        drill_matches=set()
+        drill_matches=set();offset_pad_names=set()
         def hole(x,y,d):
             match=[i for i,(a,b,c) in enumerate(holes) if math.hypot(x-a,y-b)<.004 and abs(c-d)<.004]
             if len(match)!=1:raise ValueError("plated drill/pad/via mismatch")
@@ -344,16 +344,22 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             labels[name]=net
         for name,p in seen.items():
             x,y=p["PIN_X"]*MM,p["PIN_Y"]*MM
+            offset_drill=None
             if p["PIN_TYPE"]=="DIP":
                 if name not in slot_proof:
                     native_pad=physical_pads.get(name,[])
                     if len(native_pad)!=1:raise ValueError("ambiguous native drill/pad identity "+name)
                     native_pad=native_pad[0];native_hole=native_pad.get("hole") or {}
-                    if not native_pad["plated"] or native_pad["layer"]!=12 or native_hole.get("type")!="ROUND" or native_hole.get("dx") or native_hole.get("dy"):
+                    if not native_pad["plated"] or native_pad["layer"]!=12 or native_hole.get("type")!="ROUND":
                         raise ValueError("native plated round barrel or supported offset absent: "+name)
                     if abs(p["HOLE_SIZE"]-p["HOLE_LEN"])>.001 or abs(p["HOLE_SIZE"]-native_hole["width"])>.003 or abs(p["HOLE_LEN"]-native_hole["height"])>.003:
                         raise ValueError("native/probe drill dimensions disagree "+name)
-                    hole(x,y,p["HOLE_SIZE"]*MM)
+                    if native_hole.get("dx") or native_hole.get("dy"):
+                        from offset_round_drill import unique_actual
+                        off_index,offset_drill=unique_actual(native_pad,holes,drill_matches)
+                        drill_matches.add(off_index);offset_pad_names.add(name)
+                    else:
+                        hole(x,y,p["HOLE_SIZE"]*MM)
                 else:
                     from shapely.geometry import LineString
                     a,b,d=slot_proof[name]
@@ -365,7 +371,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             # Physical pin centre is inside a flash on the copper layer. For
             # PTH an annulus exists on both layers outside the drill radius.
             keys=[hit(layer,x,y) for layer in sel]
-            if p["PIN_TYPE"]=="DIP":
+            if offset_drill is not None:
+                from offset_round_drill import complete_annulus
+                cx,cy,_=offset_drill
+                actual_keys=[hit(layer,cx,cy) for layer in sel]
+                if keys!=actual_keys or not all(complete_annulus(polygons[k[0]][k[1]],offset_drill) for k in actual_keys):
+                    raise ValueError("offset native pad/probe and actual plated annulus not on same copper: "+name)
+                keys=actual_keys
+            elif p["PIN_TYPE"]=="DIP":
                 r=(p["HOLE_SIZE"]*MM/2)+.015
                 for layer,k in zip(sel,keys):
                     if not all(polygons[k[0]][k[1]].covers(Point(x+r*math.cos(i*math.pi/4),y+r*math.sin(i*math.pi/4))) for i in range(8)):
@@ -401,7 +414,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
             # Attribute only same-revision actual plated contact clearance.
             # A geometric diagnostic never changes uncovered_mm or a gate.
             from pth_projection import regions_for_net,detail
-            regions=(regions_for_net(net,seen,known,contacts,polygons,pin_layers,ground)
+            regions=(regions_for_net(net,{n:p for n,p in seen.items() if n not in offset_pad_names},known,contacts,polygons,pin_layers,ground)
                      if not shorts and not splits and len(gnd_roots)==1 else {"1":[],"2":[]})
             projection[net].update(pth_regions_by_layer=regions,near_pth_mm=0.,away_from_pth_mm=0.,
                  path_basis="native LINE centreline; no zero-length return proof")
