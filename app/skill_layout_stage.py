@@ -140,6 +140,13 @@ def model(index,context):
                 if v.get('category') in ('body','silk','hole'):
                     bbs.append(rect(tr.map(geometry_path(v)),v.get('width',0)/2))
                     if v.get("category")=="hole":stitch_holes_supported=False
+            if visual.get('native_device_bound_errors',{}).get(fp):
+                raise ValueError('unverified native component outline: '+r)
+            # Add the local vector extent plus its full half-stroke with the
+            # SAME true orientation/mirror and coordinate translation as pads.
+            # This affects planning geometry only, never emitted copper or silk.
+            for v in visual.get('native_device_bounds',{}).get(fp,()):
+                bbs.append(rect(tr.map(geometry_path(v)),v.get('width',0)/2))
             choices[a]=dict(box=union(bbs),padbox=union(padbbs),pads=pads,stitch_drill_boxes=drill_boxes,stitch_holes_supported=stitch_holes_supported)
         orientations[r]=choices
     frame=None
@@ -717,7 +724,14 @@ def assess(m,frame,pos,pairs,rules):
         import topology_visual_reference as V
         alignment=V.alignment_score(m['visual_constraints'],pads)
         study_cost+=alignment['score']+1000*alignment['missing_groups']
-    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    # Expose the limited basis instead of declaring blanket agreement with
+    # EDA from one footprint demonstration. Never substitutes for native DRC.
+    annotations={'scope':'conservative placed-device envelope estimate; native per-board spacing remains required','native_device_spacing_verified':False,'reference_stroked_circles':0,'other_local_vectors_unverified':0}
+    for fp in m.get('visual',{}).get('footprint_bindings',{}).values():
+        for item in m['visual'].get('native_device_bounds',{}).get(fp,()):
+            k='reference_stroked_circles' if item.get('clearance_basis')=='stroked_circle_reference_example' else 'other_local_vectors_unverified'
+            annotations[k]+=1
+    return dict(native_device_envelope_evidence=annotations,power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
 
 def save_candidate(m,pos,frame,out):
     from edit import Document

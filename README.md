@@ -540,3 +540,9 @@ Run `python -B tests/test_power_witness_bank.py --app app` and `python -B tests/
 The copper stage can now add a read-only explanation when the official design net and a flying-probe export have different names. It keeps both original names and the normal blocking result. The explanation needs the same design identity, unambiguous before/after archives, all physical endpoints and their connected copper roots, plus full-width contact and trace footprints. Missing or contradictory evidence is reported instead of guessing an alias.
 
 Run `python -B tests/test_cam_probe_identity.py --app app` (17 synthetic tests). In four archived manufacturing outputs from two iterations, all four normal checks still refused a naming disagreement. The separate diagnostic located both endpoints and four trace segments on their measured copper component. It neither edits the design nor grants manufacturing approval.
+
+### Include native footprint documentation strokes in device-spacing estimates
+
+The placement estimate now includes the half-stroke width of supported local layer-13 footprint vectors using the component's actual rotation and side. The observed normal stroked circle is identified separately from other conservative vector estimates. Unrecognized or unmeasured local shapes block this estimate; board-layer objects are not treated as footprint extents. Nothing here creates copper or silk, or certifies device spacing without native checks.
+
+Run `python -B tests/test_native_device_spans.py --app app` (13 synthetic tests). In a two-candidate comparison on the same schematic, the old model predicted 0.50 mm at two pairs where the original editor measured zero. Accounting for the actual stroke reproduced the collision markers. The revised placement had approximately 0.58 mm for both pairs in the model, and rereading the saved candidate showed no native PCB violations. A schematic component-property warning remained; this is not manufacturing approval.
