@@ -434,3 +434,9 @@ Run `python -B tests/test_workflow_repeat_guard.py` and `python -B tests/test_pi
 
 - Read-only endpoint and symbol preview parsing distinguishes explicitly upward local schematic instances from embedded legacy down-axis (including unmarked) symbol geometry. Rotation, read-only mirror behavior, exact wire/NC ownership and ordinary all-unmarked callers remain protected; unsupported coordinate mixtures fail closed.
 - Verification: `python -B tests/test_legacy_symbol_axis.py --app app` (7 synthetic cases for mixed rotation/mirror, explicit and legacy axes, wire/NC and symbol preview). Two freshly captured actual local schematic fixtures provided 177 physical pin IDs and coordinates; independently recomputing every pin found zero mismatch after this correction (20 endpoint coordinate mismatches in the second fixture before it). Existing schematic identity checks and native rules remain unchanged. This demonstrates parser correction, not electrical or manufacturing approval, and no private fixtures or images are distributed.
+
+
+### Validated rotation policy reaches layout
+
+- An explicit boolean rotate_components engineering option is now forwarded to the layout stage; invalid types are rejected before native work, absent behavior remains unchanged, and no approval/execution fields are forwarded through the layout policy.
+- Verification: `python -B tests/test_rotate_pass_through.py --app app` (4 synthetic checks). Actual local same-source geometry replay on three independent boards showed the explicit flag now permits distinct legal orientation candidates. Some alternatives improve the placement proxy while others do not; this is policy correctness, not a claim of improved routing, native checks or manufacture. Private layouts are not distributed.

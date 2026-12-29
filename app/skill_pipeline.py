@@ -53,6 +53,13 @@ def file_sha(path):
 def source_identity(index, original):
     return project_binding({"dot_source":str(original)},index)
 
+def layout_rules(policy):
+    """Pass only validated engineering layout options, never execution/approval data."""
+    if "rotate_components" in policy:
+        must(type(policy["rotate_components"]) is bool,"rotate_components must be an explicit boolean")
+    return {k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","rotate_components"}}
+
+
 def policy_load(path, index, *, route_api_config_sha256=None):
     raw=Path(path).read_bytes()
     must(0<len(raw)<=2*1024*1024,"设计约束文件为空或过大")
@@ -67,6 +74,7 @@ def policy_load(path, index, *, route_api_config_sha256=None):
             for k,v in section.items():
                 must(k not in policy or policy[k]==v,"工程约束组与界面冲突 "+k)
                 policy[k]=v
+    layout_rules(policy)  # validate types before any native or geometry stages
     if "source_pcb_sha256" in policy:
         must(policy["source_pcb_sha256"].lower()==file_sha(inspect_project(index)[2]).lower(),"工程约束来自其他PCB版本，重新核对")
     # Settings are engineering data, never code or acceptance / credentials.
@@ -671,7 +679,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 progress(f"联合优化第 {iteration_index} 轮 · {count+1}/{len(STAGES)+1} {title}")
                 layout_policy=dict(policy,ground=policy.get("ground",policy["ground_nets"]))
                 context=dict(stage_dir=stage_dir,policy=json.loads(canonical(layout_policy if key=="layout" else policy)),
-                             rules={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis"}},
+                             rules=layout_rules(policy),
                              iteration_index=iteration_index,iteration_feedback=json.loads(canonical(iteration_feedback)),layout_skill=skill_version,
                              visual_reference_receipt=policy_original.get("local_reference_visual_receipt") if key=="layout" else None,
                              visual_reference_receipt_sha256=policy_original.get("local_reference_visual_receipt_sha256") if key=="layout" else None,
