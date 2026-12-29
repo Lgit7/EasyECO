@@ -498,3 +498,9 @@ Run the synthetic cases with `python tests/test_domain_copper.py --app app` (req
 A supported pad may receive a teardrop when the actual track endpoint lies strictly inside its native pad shape and the measured copper on that net and layer connects the endpoint to the pad centre. Centre-aligned contacts keep their previous priority. An edge-only contact, split copper, insufficient neck or clearance, and unsupported drill geometry do not qualify.
 
 Run `python -B tests/test_offset_endpoint.py --app app` (six synthetic tests). On one two-layer fixture, the previous planner reproduced eight measured shapes. On the same input this change retained all eight and accounted for seven additional native shapes in the exported artwork, adding 0.306067 mm² of copper in the exported files. Native shape bodies and the independently exported artwork were compared; this does not establish board acceptance, solder performance or current capacity.
+
+### Alternate teardrop profiles without replacing verified contacts
+
+When the first profile cannot form a teardrop, the planner can try a narrower shoulder while preserving the minimum attachment width and clearance. It only fills unresolved contacts. It does not replace a successful shape, reclassify an unsupported contact as passed, or count overlapping gains twice.
+
+Run `python -B tests/test_adaptive_taper.py --app app` for 15 portable tests. On the same two-layer input as the off-centre endpoint check, all 15 prior shapes remained, and nine further shapes added 0.202730 mm² to the exported copper. Both native shapes and their presence in two separate exports were verified. Remaining contact and return-path findings keep the candidate under review.

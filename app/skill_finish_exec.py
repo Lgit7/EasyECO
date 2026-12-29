@@ -24,11 +24,15 @@ def capture_binding(index,cam,proof):
 
 def endpoint(o,k): return tuple(float(o[k+a])*MM for a in ('X','Y'))
 
-def make_taper(center,other,target,width,target_kind):
+_PROFILES=((.90,.18,1.8),(.78,.08,1.5),(.66,.08,1.2),(.54,.08,.9),(.45,.08,.7))
+
+def make_taper(center,other,target,width,target_kind,variant=0):
     # Work in source mm. Require an actual wide cross section at the trace
     # endpoint. A narrow/offset/non-centre neck is a disposition, not assumed safe.
     if not isinstance(width,(int,float)) or not math.isfinite(width) or width<=0:
         raise ValueError('invalid track width')
+    if type(variant)!=int or variant not in range(len(_PROFILES)):raise ValueError('unknown neck profile')
+    shoulder_ratio,min_reach,reach_widths=_PROFILES[variant]
     d=math.dist(center,other)
     if d<width*1.2 or target.is_empty or not target.is_valid or not target.covers(Point(*center)):
         raise ValueError('short or non-centre endpoint')
@@ -45,13 +49,13 @@ def make_taper(center,other,target,width,target_kind):
         if not target.covers(LineString([pt(0,-s),pt(0,s)]).buffer(.002)):
             break
         shoulder=s
-    shoulder=w+(shoulder-w)*.90
+    shoulder=w+(shoulder-w)*shoulder_ratio
     if shoulder<1.25*w:raise ValueError('no useful shoulder width')
     # Extent of same pad/via on the outgoing line; leave a real taper
     # outside the pad but do not extend past the existing straight segment.
     cross=target.intersection(LineString([pt(0),pt(d)]))
     extent=max((Point(*center).distance(Point(*xy)) for g in ([cross] if cross.geom_type=='LineString' else getattr(cross,'geoms',[])) if g.geom_type=='LineString' for xy in g.coords),default=0.)
-    length=min(d*.85,extent+max(.18,width*1.8))
+    length=min(d*.85,extent+max(min_reach,width*reach_widths))
     if length<=extent+.04 or length<=width*.7:raise ValueError('insufficient available straight neck')
     # True additive copper polygon with wide shoulder, not a marker or
     # replacement trace; native/CAM proof is still required.
@@ -113,7 +117,7 @@ def _target_objects(board,root):
         objects.append(obj);by[('via',i)].append(obj)
     return by,objects
 
-def plan(index,cam,policy,inventory,proof):
+def _plan_profile(index,cam,policy,inventory,proof,variant=0):
     idx,files,board=capture_binding(index,cam,proof)
     model,outline=region_model(board)
     if set(model['copper_layers'])!={1,2}:raise ValueError('teardrop execution supports two copper layers; unresolved multilayer scope')
@@ -188,7 +192,7 @@ def plan(index,cam,policy,inventory,proof):
                 if math.dist(center,target['center'])>.003:
                     off=offset_endpoint_witness(c,target,center)
                     c['offset_endpoint_mm']=off;entry['offset_endpoint_mm']=off
-            g=make_taper(center,z,target['target_geometry'],w,kind)
+            g=make_taper(center,z,target['target_geometry'],w,kind,variant)
             if not outline.buffer(-.3).covers(g):raise ValueError('board edge clearance')
             if any(g.intersects(x) for x in exclusion[l]):raise ValueError('keepout / NPTH intersection')
             root=[p for p in root_polys[l] if p.covers(Point(*center))]
@@ -219,6 +223,50 @@ def plan(index,cam,policy,inventory,proof):
         except (ValueError,KeyError,TypeError,IndexError) as exc:entry['reason']=str(exc)
     if binding(idx)!=files or sha(cam)!=proof['gerber_sha256']:raise ValueError('source/cam changed during contact planning')
     return out,dict(contact_ledger=ledger,counts=dict(Counter(x['decision'] for x in ledger)),candidates_by_class=inventory['counts'],planned_by_class=dict(Counter(x['kind'] for x in out)),omitted=inventory['omitted'],before_cam=pre,scope='provisional contact-ledger; unsupported remains unresolved; no release decision')
+
+def _contact_key(c):
+    return (c['kind'],c['target'],c['track'],c['layer'],c['net'],c['contact'],tuple(c['end_mm']))
+
+def compatible_shape(q,reserved,clearance):
+    """Within a board with a clean bound graph, retain every prior gain.
+    Positive additions cannot overwrite a prior contact, even on the same net;
+    foreign new shapes must additionally preserve full design clearance.
+    """
+    if not math.isfinite(clearance) or clearance<=0:raise ValueError('invalid clearance')
+    if (not math.isfinite(q['expected_add_mm2']) or q['expected_add_mm2']<.003 or not q['net']
+        or q['layer'] not in (1,2) or q['gain'].is_empty or not q['gain'].is_valid
+        or q['geometry'].is_empty or not q['geometry'].is_valid):
+        return False
+    for old in reserved:
+        if old['id']==q['id']:return False
+        if old['layer']!=q['layer']:continue
+        if q['gain'].intersects(old['gain']):return False
+        if old['net']!=q['net'] and q['geometry'].distance(old['geometry'])<clearance:return False
+    return True
+
+def plan(index,cam,policy,inventory,proof):
+    """Never replace a previously admissible neck. Reserve the normal shape
+    first; only unresolved individual contacts may try alternate profiles.
+    All profiles traverse the same source/CAM/board/clearance vetoes. This
+    function does NOT classify a planned shape as manufactured or verified.
+    """
+    selected,first=_plan_profile(index,cam,policy,inventory,proof,0)
+    rows=first['contact_ledger'];original={_contact_key(c):c for c in rows}
+    if len(original)!=len(rows):raise ValueError('ambiguous contact inventory')
+    clearance=policy.get('clearance_mil',6)*MM;extra=[]
+    for i in range(1,len(_PROFILES)):
+        candidates,alt=_plan_profile(index,cam,policy,inventory,proof,i)
+        altrows={_contact_key(q):q for q in alt['contact_ledger']}
+        if set(altrows)!=set(original):raise ValueError('contact inventory changed between shape trials')
+        for q in candidates:
+            key=_contact_key(q['candidate_contact']);dst=original[key];src=altrows[key]
+            if (dst['decision']!='unresolved' or src.get('id')!=q['id'] or src['decision']!='planned_not_verified'
+                or not compatible_shape(q,selected,clearance)):continue
+            initial=dst['reason'];dst.update(src,initial_failure=initial,profile=i,profile_factors=list(_PROFILES[i]))
+            selected.append(q);extra.append(q['id'])
+    first.update(counts=dict(Counter(x['decision'] for x in rows)),planned_by_class=dict(Counter(x['kind'] for x in selected)),
+                 adaptive_ids=extra,profile_count=len(_PROFILES))
+    return selected,first
 
 def object_sha(obj):
     return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()).hexdigest()
