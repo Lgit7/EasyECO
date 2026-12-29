@@ -189,6 +189,9 @@ def run(index, *, export_capture=None,pcb_scope=False,netlist_authority=False,or
     report=dict(design_files=files, reopened_files=after, changed_on_open=changed,
                 documents=args, results=result, readback=readback, netlists=exports)
     if proof is not None:report["native_authority"]=proof
+    from import_changes_diagnostic import diagnose as diagnose_import_changes
+    observed=diagnose_import_changes(source,layout,result,proof)
+    if observed is not None:report["import_changes_diagnostic"]=observed
     return report
 
 
