@@ -471,10 +471,12 @@ def critical(m,policy):
             output.append(dict(net=n,**{'from':p[0],'to':p[-1]},branch_only=True))
     return output
 
-def probe(pads,frame,pairs,width,clear,keepouts,widths=None):
+def probe(pads,frame,pairs,width,clear,keepouts,widths=None,*,net_layers=None,route_layers=None,layer_keepouts=None):
     import shapely
     from shapely.geometry import box,LineString
     from grid_route import search
+    from power_corridor import allowed_layers
+    layer_keepouts=layer_keepouts or {}
     routes=[];prior=[]
     def finish(a,b,step):
         x,y=a;u,v=b;dx=u-x;dy=v-y;q=min(abs(dx),abs(dy))
@@ -482,12 +484,15 @@ def probe(pads,frame,pairs,width,clear,keepouts,widths=None):
         yield [a,(x+sx*q,y+sy*q),b]
         yield [a,(u-sx*q,v-sy*q),b]
     for pair in pairs:
-        net=pair['net'];pair_width=float((widths or {}).get(net,width));a=next((p for p in pads if [p['ref'],p['pin']]==pair['from']),None);b=next((p for p in pads if [p['ref'],p['pin']]==pair['to']),None)
-        if a is None or b is None:routes.append(dict(pair=pair,status='missing_endpoint'));continue
+        net=pair['net'];pair_width=float((widths or {}).get(net,width))
+        aa=[p for p in pads if [p['ref'],str(p['pin'])]==list(map(str,pair['from'])) and p['net']==net]
+        bb=[p for p in pads if [p['ref'],str(p['pin'])]==list(map(str,pair['to'])) and p['net']==net]
+        if len(aa)!=1 or len(bb)!=1:routes.append(dict(pair=pair,status='ambiguous_or_missing_endpoint'));continue
+        a,b=aa[0],bb[0]
         area=box(*frame).buffer(-(pair_width/2+clear))
         best=None
-        for layer in set(a['layers'])&set(b['layers']):
-            obstacles=[box(*p['box']) for p in pads if layer in p['layers'] and p['net']!=net]+[box(*k) for k in keepouts if k[0]<k[2] and k[1]<k[3]]
+        for layer in allowed_layers(a,b,net,net_layers,route_layers):
+            obstacles=[box(*p['box']) for p in pads if layer in p['layers'] and p['net']!=net]+[box(*k) for k in [*keepouts,*layer_keepouts.get(layer,[])] if k[0]<k[2] and k[1]<k[3]]
             allob=shapely.union_all(obstacles)
             # Keep prior centerlines as obstacles expanded for unequal physical widths.
             other=[g.buffer(w/2) for n,z,g,w in prior if z==layer and n!=net]
@@ -573,8 +578,10 @@ def assess(m,frame,pos,pairs,rules):
             lpdist=min((dist(p['xy'],v['xy'])*MM for p in lp for v in lq),default=None)
         else:lpdist=None
         passives[r]=dict(anchor=a,shared=sorted(shared),nearest_pin_mm=min(spans,default=None),functional_link=link,link_pin_mm=lpdist)
+    from power_corridor import layer_keepouts
+    track_keepouts=layer_keepouts(m,pos,rules)
     def try_order(order):
-        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}))
+        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts)
     paths=try_order(pairs) if not issues else []
     trials=[paths]
     if paths and any(p['status']!='geometry_trial' for p in paths):
@@ -665,6 +672,10 @@ def run(index:Path,context:dict):
     stage.mkdir(parents=True,exist_ok=True)
     before=sha(get_board(index));issues=[];evidence={};candidates=[]
     rules=dict(context.get('rules',{}));policy=dict(context.get('policy',{}))
+    # Match the effective native-route policy, including derived power rail constraints.
+    for k in ('widths','net_layers','route_layers'):
+        if k in context.get('routing_policy',{}):rules[k]=context['routing_policy'][k]
+        elif k in policy:rules[k]=policy[k]
     try:
         from skill_study_evidence import capture,unchanged,layout_reference
         study_profile=capture()
@@ -748,7 +759,7 @@ def run(index:Path,context:dict):
                     alt=refine(m,frame,pos,pairs,edge,spacing,{r for q in graph['pairs'] for r in (q['from'][0],q['to'][0])})
                     if placement_key(alt,frame)<placement_key(pos,frame):pos=alt
                 else:pos=refine(m,frame,pos,pairs,edge,spacing)
-                metrics=assess(m,frame,pos,pairs,dict(rules,widths=policy.get('widths',{})))
+                metrics=assess(m,frame,pos,pairs,rules)
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
                 metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb),frame=frame,layout_seed=style,feedback_refs=sorted(feedback_refs))
                 candidates.append(metrics)
@@ -821,7 +832,7 @@ def run(index:Path,context:dict):
                             yield pos,{pair['from'][0],pair['to'][0]}
                 for pos,focus in proposals():
                     if any(pos==old['positions'] for old in candidates):continue
-                    updated=assess(m,frame,pos,pairs,dict(rules,widths=policy.get('widths',{})))
+                    updated=assess(m,frame,pos,pairs,rules)
                     if updated['issues']:continue
                     idx,pcb=save_candidate(m,pos,frame,stage/f'feedback-{len(candidates)+1}')
                     updated.update(candidate=str(idx),pcb_sha256=sha(pcb),feedback_from=c['pcb_sha256'],
