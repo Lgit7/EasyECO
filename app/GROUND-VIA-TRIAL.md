@@ -1,0 +1,7 @@
+# Ground via neck trial (diagnostic API)
+
+Use this only for a copied two-layer common-GND design with a same-revision native PCB, actual copper layers and plated drills. `via_neck_bound.bound_trial(index, cam, capture, policy, pairs, allowed_od_mil=..., proof_margin_mm=..., clearance_margin_mm=...)` returns candidate PCB bytes plus a diagnostic, or no edit. Pairs are user-selected GND terminal names. The allowed land diameters and margins are explicit fabrication/design inputs; do not infer a universal size. The drill is not enlarged.
+
+The initial planar-width witness verifies actual mapped copper and connected plated layers, not current magnitude, thermal rise, impedance, field return or manufacturing acceptance. The new land screening is intentionally restrictive. Unknown shapes, stale sources, changed plumbing, ambiguous drills and unsupported layers block the operation. A predicted improvement must never replace re-pour, native re-open, independent repeat Gerber/drill measurement, both-side visual inspection and normal finish gates. If existing witnesses already satisfy the requested width with reserve, no new bytes are returned.
+
+Run the tests against the project's established Python/Shapely environment, with app on the import path. The optional live adapter uses EasyECO's existing skill_copper_stage, skill_finish_exec and the installed supported PCB Skill CAM parser. Synthetic tests do not access EDA, a network or any user design. This is an internal library entry point, not a change to the desktop GUI or an automatic release step.
