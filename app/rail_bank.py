@@ -171,12 +171,21 @@ def passive_return_eligible(parts,policy):
     return used==set(parts)
 
 
+def passive_topology_absent(topology):
+    # Layout now sends a normalized detection record even when there is no
+    # active regulator. Only the exact observed empty graph equals absence;
+    # any ambiguous/recognized topology, role, pair or caution is protected.
+    return topology is None or topology=={} or topology==dict(
+        status='not_recognized',stages=[],pairs=[],roles={},blockers=[],cautions=[])
+
+
 def editable(rows,proof,policy,index):
     from skill_copper_stage import read
     offers=proposals(rows,proof,protect(policy))
     plan=policy.get('copper_plan') or {}
     if (plan.get('net')!='GND' or set(plan.get('layers',[]))!={1,2}
-            or policy.get('power_topology') or 'GND' in {n.upper() for n in policy.get('critical_nets',[])}
+            or not passive_topology_absent(policy.get('power_topology')) or 'GND' in {n.upper() for n in policy.get('critical_nets',[])}
+            or any(q.get('net')=='GND' for q in policy.get('critical_pairs',[]))
             or any(t=='TEARDROP' and b for t,i,b in rows)):
         return offers
     if not passive_return_eligible(read(index)['parts'],policy):return offers
