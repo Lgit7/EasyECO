@@ -28,6 +28,23 @@ def get_board(index):
     from pcb_review import inspect_project
     return Path(inspect_project(index)[2])
 
+def vertical_connector_angles(rule,current,fixed,ref):
+    """Explicit mechanically reviewed rotation options, never inferred from connector type."""
+    if 'rotation_angles_deg' not in rule:
+        if 'vertical_edge' in rule:raise ValueError('vertical connector edge requires explicit allowed rotations '+ref)
+        return [current]
+    angles=rule['rotation_angles_deg']
+    if (not isinstance(angles,list) or not angles or any(type(a) is not int or a not in (0,90,180,270) for a in angles)
+        or len(set(angles))!=len(angles) or not isinstance(rule.get('rotation_evidence'),str) or not rule['rotation_evidence'].strip()):
+        raise ValueError('vertical connector rotations require explicit discrete evidence '+ref)
+    if 'vertical_edge' in rule and (rule['vertical_edge'] not in ('left','right','top','bottom') or not isinstance(rule.get('edge_evidence'),str) or not rule['edge_evidence'].strip()):
+        raise ValueError('vertical connector edge requires explicit mechanical evidence '+ref)
+    if fixed:
+        if current not in angles:raise ValueError('fixed connector rotation contradicts explicit policy '+ref)
+        return [current]
+    return sorted(angles)
+
+
 def electrical_identity(parts,footprints):
     return hashlib.sha256(json.dumps({r:{'pins':p['pins'],'footprint':footprints[r]} for r,p in parts.items()},sort_keys=True,ensure_ascii=False).encode('utf8')).hexdigest()
 
@@ -97,6 +114,8 @@ def model(index,context):
         allowed=[p['angle'] or 0]
         if ispassive(r) and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         elif rule and rule['kind']=='side' and r not in fixed: allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
+        elif rule and rule['kind']=='vertical':
+            allowed=vertical_connector_angles(rule,p['angle'] or 0,r in fixed,r)
         if (rules.get('rotate_components') or graph['roles'].get(r) in ('switch_controller','catch_diode','ldo')) and r not in fixed and not isport(r):allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
         if rules.get('power_copper_plan') and re.fullmatch(r'(?:D|LED)\d+',r) and r not in fixed and not isport(r):
             allowed=sorted({(p['angle']+a)%360 for a in (0,90,180,270)})
@@ -201,7 +220,7 @@ def pack(m,frame,style,edge,spacing):
     goals={g:(left+W*((i%nx)+.5)/nx,top-H*((i//nx)+.5)/ny) for i,g in enumerate(ordered)}
     # Power headers: only actual vertical connectors with all connected pins on supply/ground.
     # Preserve original pad order and orientation; group them along one edge if mechanically feasible.
-    power=[r for r in m['ports'] if r not in pos and m['ports'][r]['kind']=='vertical' and set(m['parts'][r]['pins'].values())&m['known'] and (set(m['parts'][r]['pins'].values())&m['known'])<=m['supply']]
+    power=[r for r in m['ports'] if r not in pos and m['ports'][r]['kind']=='vertical' and not m['ports'][r].get('rotation_angles_deg') and set(m['parts'][r]['pins'].values())&m['known'] and (set(m['parts'][r]['pins'].values())&m['known'])<=m['supply']]
     def power_order(r):
         ns=set(m['parts'][r]['pins'].values())&m['known']
         negative=any(n.upper() in ('VEE','VSS') or n.startswith('-') for n in ns)
@@ -219,7 +238,16 @@ def pack(m,frame,style,edge,spacing):
             row[r]=(p,z);l+=b[2]-b[0]+spacing
         if len(row)==len(power):
             for r,(p,z) in row.items():pos[r]=p;bounds[r]=z
-    order=sorted((r for r in m['parts'] if r not in pos),key=lambda r:(0 if m['ports'].get(r,{}).get('kind')=='side' else 1 if r in ordered else 2,ordered.index(m['owner'][r]),r))
+    def placement_order(r):
+        port=m['ports'].get(r,{})
+        # A long explicitly rotatable port can be impossible once free space is fragmented.
+        # Place mechanically constrained ports before group anchors and small passives.
+        if port.get('kind')=='side':return (0,0,ordered.index(m['owner'][r]),r)
+        if port.get('kind')=='vertical' and port.get('rotation_angles_deg'):
+            span=max(max(v['box'][2]-v['box'][0],v['box'][3]-v['box'][1]) for v in m['o'][r].values())
+            return (1,-span,ordered.index(m['owner'][r]),r)
+        return (2 if r in ordered else 3,0,ordered.index(m['owner'][r]),r)
+    order=sorted((r for r in m['parts'] if r not in pos),key=placement_order)
     # A single-edge socket shares its usable edge with every peer.
     # Reserve distinct landing positions before greedy placement consumes the centre.
     edge_goals={}
@@ -257,6 +285,18 @@ def pack(m,frame,style,edge,spacing):
                 X.update([q[0]-rw-1,q[2]+1])
                 Y.update([q[1]-rh-1,q[3]+1])
             rule=m['ports'].get(r,{})
+            if rule.get('kind')=='vertical' and rule.get('vertical_edge'):
+                wall=rule['vertical_edge']
+                if wall=='left':X={left+edge}
+                elif wall=='right':X={right-edge-rw}
+                elif wall=='bottom':Y={bottom+edge}
+                elif wall=='top':Y={top-edge-rh}
+                # Explore different longitudinal placement without changing the allowed wall.
+                # Shared style offsets keep opposite long headers on the same longitudinal line.
+                if wall in ('left','right'):
+                    t=bottom+edge+max(0,H-2*edge-rh)*(.5,.15,.85)[style%3];Y.add(t);goal=(goal[0],t+rh/2)
+                else:
+                    t=left+edge+max(0,W-2*edge-rw)*(.5,.15,.85)[style%3];X.add(t);goal=(t+rw/2,goal[1])
             if rule.get('kind')=='side':
                 fx,fy=rot(*rule['front_mil'],angle);dx,dy=rot(*rule['direction'],angle);over=rule.get('overhang_mil',0)
                 if dx<-0.99:X={left-over-fx+b[0]}
@@ -548,6 +588,11 @@ def assess(m,frame,pos,pairs,rules):
         if mech:mechanical[r]=mech
         elif not inside(b,frame,edge):issues.append('edge/body '+r)
         if m['ports'].get(r,{}).get('kind')=='side' and not mech:issues.append('connector opening '+r)
+        rule=m['ports'].get(r,{})
+        if rule.get('kind')=='vertical' and rule.get('vertical_edge'):
+            wall=rule['vertical_edge'];off={'left':b[0]-frame[0],'right':frame[2]-b[2],'top':frame[3]-b[3],'bottom':b[1]-frame[1]}[wall]
+            if abs(off-edge)>1e-5:issues.append('explicit vertical connector edge '+r)
+        if rule.get('rotation_angles_deg') and p[2] not in rule['rotation_angles_deg']:issues.append('explicit connector rotation '+r)
     from static_mechanical import axis_body_issue
     for r,b in bb.items():
         if axis_body_issue(m.get('mechanical_axis'),r,b):issues.append('fixed mechanical axis exclusion '+r)
