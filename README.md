@@ -428,3 +428,9 @@ Run `python -B tests/test_workflow_repeat_guard.py` and `python -B tests/test_pi
 
 - Unchanged native schematic NETOBJECTONGRID warnings may permit another **diagnostic-only** geometry round when a complete bound native/copper/finish/release trial has a real measured, targeted route detour or non-terminal ground-projection gap. This does not waive any warning, native or manufacturing gate, other engineering blocker, or source identity check. Existing distinct-candidate/no-progress protection remains active.
 - Verification: `python -B tests/test_warning_continuation.py --app app` (14 synthetic checks). A fresh actual local six-stage diagnostic run retained an unresolved native schematic-grid warning, permitted a second geometry round and detected the exact repeated bound layout/route strategy before duplicate native writes. It remained blocked for release, with no improvement or manufacturing approval claimed. Private projects and artifacts are not distributed.
+
+
+### Mixed legacy symbol coordinate axes
+
+- Read-only endpoint and symbol preview parsing distinguishes explicitly upward local schematic instances from embedded legacy down-axis (including unmarked) symbol geometry. Rotation, read-only mirror behavior, exact wire/NC ownership and ordinary all-unmarked callers remain protected; unsupported coordinate mixtures fail closed.
+- Verification: `python -B tests/test_legacy_symbol_axis.py --app app` (7 synthetic cases for mixed rotation/mirror, explicit and legacy axes, wire/NC and symbol preview). Two freshly captured actual local schematic fixtures provided 177 physical pin IDs and coordinates; independently recomputing every pin found zero mismatch after this correction (20 endpoint coordinate mismatches in the second fixture before it). Existing schematic identity checks and native rules remain unchanged. This demonstrates parser correction, not electrical or manufacturing approval, and no private fixtures or images are distributed.

@@ -42,7 +42,17 @@ def endpoint(component, pin, *, read_mirror=False):
     angle = component.get("rotation", 0)
     if (component.get("isMirror") and not read_mirror) or angle not in (0, 90, 180, 270):
         return None
-    if any(obj.get("yAxisDirection", "up") != "up" for obj in (component, pin)):
+    component_axis=component.get("yAxisDirection")
+    pin_axis=pin.get("yAxisDirection")
+    if component_axis not in (None,"up") or pin_axis not in (None,"up","down"):
+        return None
+    # Mixed eprj3 local schematic + legacy embedded symbol: absence is
+    # native screen coordinates (down), not implicitly local up. Only the
+    # explicit up component establishes the mixed normalized page context.
+    # Keep legacy all-unmarked callers unchanged; explicit other mixtures fail closed.
+    if component_axis=="up" and pin_axis in (None,"down"):
+        y=-y
+    elif pin_axis=="down":
         return None
     for _ in range(int(angle // 90)):
         x, y = -y, x

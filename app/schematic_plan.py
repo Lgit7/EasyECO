@@ -32,7 +32,7 @@ def symbol_lines(page):
         else:
             points=[(pt["x"],pt["y"]) for pt in o.get("points",[]) if "x" in pt and "y" in pt]
             if o.get("closed"):points+=points[:1]
-        shapes[symbol,o.get("partId")].append(points)
+        shapes[symbol,o.get("partId")].append((points,o.get("yAxisDirection"),tag))
     return shapes
 
 def reference(index,parts):
@@ -75,8 +75,12 @@ def reference(index,parts):
             nodes.append((r,c["x"],c["y"],r in parts))
             sym=a.get("Symbol") or sch[r].get("unit_identity",{}).get("symbol")
             if sym not in symbols:continue
-            for poly in shapes[sym,c["partId"]]:
-                pts=[endpoint(c,dict(x=x,y=y),read_mirror=True) for x,y in poly]
+            for poly,axis,tag in shapes[sym,c["partId"]]:
+                if tag=="PIN" and c.get("yAxisDirection")=="up" and axis in (None,"down"):
+                    # Pin angle describes physical rotation and is not a coordinate sign.
+                    # Keep the old all-unmarked drawing convention; only normalize mixed axes.
+                    (x,y),(u,v)=poly;poly=[(x,y),(u,2*y-v)]
+                pts=[endpoint(c,dict(x=x,y=y,yAxisDirection=axis),read_mirror=True) for x,y in poly]
                 strokes.extend((*a,*b) for a,b in zip(pts,pts[1:]) if a and b)
             pins,numbers=symbols[sym]
             for pid,pin in pins.items():
