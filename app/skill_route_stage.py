@@ -29,7 +29,7 @@ def finite(x): return isinstance(x,(int,float)) and not isinstance(x,bool) and m
 def len_track(t): return math.hypot(t['x2']-t['x1'],t['y2']-t['y1'])
 def line(t): return LineString([(t['x1'],t['y1']),(t['x2'],t['y2'])])
 
-def board_model(index):
+def board_model(index,domain_policy=None):
     idx,files,pcb,pages=inspect_project(index)
     doc=Document(pcb,'PCB')
     active_pours=any(t=='POUR' and o for _,t,i,o in doc.rows)
@@ -39,6 +39,11 @@ def board_model(index):
     from milled_layout import locked_cutouts,frame_validate
     fixed_mills,mills=locked_cutouts(raw_rows,require_frame=False)
     statics.update(fixed_mills)
+    domain=None
+    if domain_policy and len(domain_policy.get("ground_nets",[]))>1:
+        from domain_layout import bind
+        domain=bind(idx,domain_policy)
+        statics.update({(t,i):o for _,t,i,o in doc.rows if t=="REGION" and i in domain["ids"]})
     if any(geometry(t,o) and (t!='POURED' or active_pours) and (t,i) not in statics for _,t,i,o in doc.rows):
         raise ValueError('only unrouted candidate accepted; protected existing copper must not be erased')
     parts=read(pcb)['parts']; vis,libs=collect_visual(pcb,parts); g,_,_=skills()
@@ -64,6 +69,12 @@ def board_model(index):
     bounds=x,y-h,x+w,y
     statics,static_boxes=objects(raw_rows,bounds)
     frame_validate(mills,bounds)
+    if domain:
+        clear=float(domain_policy.get("clearance_mil",6))
+        for r in refs:
+            z=domain["zones"].get(domain["owners"].get(r["net"]))
+            if not z or min(r["bbox"][0]-z[0],r["bbox"][1]-z[1],z[2]-r["bbox"][2],z[3]-r["bbox"][3])<clear-1e-6:
+                raise ValueError("actual route pad crosses explicit domain "+r["des"])
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)
@@ -390,7 +401,7 @@ def layout_feedback(m,attempts,selected):
     return dict(recommended_stage='layout' if not selected else None,retry_required=bool(not selected and (hits or nets)),gap_hits=list(hits.values()),unconnected_nets=incomplete,actions=actions,maximum_additional_layout_attempts=1,selected_candidate=selected is not None,coordinate_frame='absolute native PCB mm; y negative below origin')
 
 def route_candidate(index, output_dir, raw_policy, *, native_authority_context=None,critical_only=False,full_board=False,route_api_config_sha256=None):
-    m=board_model(index)
+    m=board_model(index,(native_authority_context or {}).get("policy"))
     m['native_authority']=None
     if native_authority_context is not None:
         from native_authority import require_current,saved_identity
@@ -550,7 +561,7 @@ def run(index:Path, context:dict)->dict:
             plan=winner.get('local_plan')
             if not plan:
                 from local_planner import solve
-                m=board_model(index)
+                m=board_model(index,context.get("policy"))
                 if not ev.get('native_baseline_verified') or sha(m['pcb'])!=winner['pcb_sha256']:raise ValueError('local candidate unbound')
                 m['source_verified']=True
                 result=solve(m,policy)

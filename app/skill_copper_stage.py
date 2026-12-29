@@ -103,6 +103,11 @@ def _legacy_plan_regions(index,policy):
  rows=list(records(board,"PCB"))
  active_layers=set(m["copper_layers"])
  parts=read(index)["parts"]
+ if len(policy.get("ground_nets",[]))>1:
+  from domain_copper import build
+  domains,refs,barriers,regions,ids=build(index,policy,m,outline,geom_commands)
+  m["domain_plan"]={"ground_nets":sorted(domains),"net_reference":refs,"native_barrier_ids":ids}
+  return "create",regions,m
  if existing:
   if any(not p["net"] or p["layer"] not in active_layers or p["locked"] for p in existing):
    raise ValueError("locked/unknown native copper definition")
@@ -164,6 +169,8 @@ class PowerGeometryError(ValueError):
 def plan_regions(index,policy):
     from power_copper import resolve_keepouts,keepout_native_specs,native_keepout_violations,power_specs
     resolved=resolve_keepouts(index,policy)
+    if len(policy.get("ground_nets",[]))>1 and resolved:
+        raise ValueError("additional component keepouts require explicit separate domain review")
     action,regions,m=_legacy_plan_regions(index,policy)
     _,_,board,_=inspect_project(index)
     _,outline=region_model(board)
@@ -464,6 +471,10 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False):
         return report,copper,ground,orphan
 def cam_compare(source,candidate,pre,post,policy,power_proof=(),resolved_keepouts=()):
     from power_copper import assess_power
+    if len(policy.get("ground_nets",[]))>1:
+        if power_proof or resolved_keepouts:raise ValueError("unsupported combined domain/power/keepout CAM operation")
+        from domain_copper import replay
+        return replay(source,candidate,pre,post,policy,region_model=region_model,geom_commands=geom_commands,cam_capture=cam_capture)
     _,_,b,_=inspect_project(candidate)
     _,outline=region_model(b)
     a,c0,g0,o0,n0=cam_capture(source,pre,policy,outline,include_nets=True)
@@ -563,6 +574,7 @@ def _run(index,context,trial=False,subset=None):
   ev.update(input_binding=old,action=action,regions=regions,pre_regions=before["totals"],source_binding=context.get("source_binding"))
   from power_copper import read_created_keepouts,native_keepout_violations,write_native_keepouts
   ev["resolved_keepouts"]=before["resolved_keepouts"];ev["power_proof"]=before["power_proof"]
+  if before.get("domain_plan"):ev["domain_plan"]=before["domain_plan"]
   old_regions={i:o for t,i,o in records(board,"PCB") if t=="REGION"}
   dest=stage/"NativeWork";copy_project(idx.parent,dest,symlinks=False);candidate=dest/idx.name
   if binding(candidate)!=old:raise ValueError("copy mismatch")

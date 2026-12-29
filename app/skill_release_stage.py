@@ -604,6 +604,13 @@ def run(index:Path,context:dict)->dict:
                 except Exception as error:
                     issues.append('CAM copper/drill graph unsupported: '+str(exc))
                     issues.append('slot CAM verification unavailable: '+str(error))
+        if len(context.get("policy",{}).get("ground_nets",[]))>1:
+            try:
+                from domain_copper import current as domain_current
+                from skill_copper_stage import region_model,geom_commands,cam_capture
+                evidence["domain_graph"]=domain_current(index,cam,context["policy"],region_model=region_model,geom_commands=geom_commands,cam_capture=cam_capture)
+            except Exception as exc:
+                issues.append("independent final domain copper/zone proof unavailable: "+str(exc))
         # Must not accept a user-provided boolean/JSON as a reviewer identity.
         # Same-revision independent CAM graph (pads, plated/NPTH drill, shorts/opens,
         # islands, return paths), all four teardrop contact dispositions, actual

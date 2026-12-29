@@ -194,6 +194,10 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
         must({x["id"] for x in actual}=={x["id"] for x in pours},"未验证全部铺铜实铜")
         cam=evidence.get("cam",{}).get("after",{})
         must(cam and not cam.get("shorts") and not cam.get("splits") and cam.get("ground_root_count")==1,"独立CAM铜形/连通证据未通过")
+        if evidence.get("domain_plan"):
+            roots=cam.get("domain_reference_roots",{})
+            must(set(roots)==set(evidence["domain_plan"].get("ground_nets",[])) and all(v==1 for v in roots.values())
+                 and cam.get("domain_outside")=={} and cam.get("domain_barrier_overlap_mm2")=={},"separate physical domain graph not verified")
         op=evidence.get("native_operation",{})
         must(op.get("saved") is True and op.get("rebuilt",0)>0,"未原生重铺保存")
     elif key=="finish":
@@ -388,6 +392,10 @@ def measured_stage_feedback(key,result,evidence,policy,parts):
         feedback_nets.difference_update(policy.get("ground_nets",[]))
         for n in sorted(feedback_nets&set(proj)):
             x=proj[n];missing=x.get("uncovered_mm")
+            if x.get("reference_ground") is not None and "away_from_pth_mm" not in x:
+                # Raw same-domain projection does not independently attribute
+                # terminal relief, so don't label it a verified nonterminal defect.
+                continue
             if type(missing) not in (int,float) or not math.isfinite(missing) or missing<=.005:continue
             near=x.get("near_pth_mm",0);away=x.get("away_from_pth_mm",missing)
             if type(near) not in (int,float) or not math.isfinite(near) or type(away) not in (int,float) or not math.isfinite(away) or near<0 or away<0 or abs(near+away-missing)>.008:
@@ -472,7 +480,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

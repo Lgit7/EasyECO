@@ -416,7 +416,7 @@ def compare(candidates,policy,pairs,context,stage,feedback):
         try:
             index=Path(c['candidate'])
             print('EASYECO_PROGRESS 本地整板试布 · 方案 '+str(number),file=sys.stderr,flush=True)
-            m=board_model(index)
+            m=board_model(index,context.get("policy"))
             if sha(m['pcb'])!=c['pcb_sha256'] or saved_identity(index)[0]!=saved_identity(Path(context['baseline_index']))[0]:
                 raise ValueError('candidate pad/footprint identity changed')
             m['source_verified']=True

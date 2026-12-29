@@ -157,6 +157,11 @@ def model(index,context):
         static.update(fixed_mills)
         static_boxes=[*static_boxes,*protected_boxes(mills,frame,policy.get('mechanical_keepouts',[]),rules.get('edge_mm',3))]
     if static and not frame:raise ValueError('fixed mechanical geometry needs rectangular board')
+    domain=None
+    if len(policy.get("ground_nets",[]))>1:
+        from domain_layout import bind
+        domain=bind(index,policy)
+        static.update({(t,i):o for _,t,i,o in doc.rows if t=="REGION" and i in domain["ids"]})
     if any(geometry(t,o) and (t!='POURED' or hasp) and (t,i) not in static for _,t,i,o in doc.rows):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
@@ -165,6 +170,9 @@ def model(index,context):
     arule=rules.get('mechanical_axis')
     lockref=locked_refs([(t,i,o) for _,t,i,o in doc.rows]) if arule is not None else set()
     m['mechanical_axis']=axis_binding(arule,parts,visual['footprint_bindings'],lockref,frame)
+    if domain:
+        m["domain_layout"]=domain
+        m["domain_clear_mil"]=float(policy.get("clearance_mil",6))
     m['power_topology']=PT.infer(m)
     # Optional integrated reference module. No private source paths/records belong in public reports.
     if context.get('layout_skill',{}).get('root'):
@@ -211,6 +219,9 @@ def choose_frames(m,rules):
     return [(0,-math.ceil(math.sqrt(area/f)*1.18*MM)/MM,math.ceil(math.sqrt(area*f)*1.18*MM)/MM,0) for f in (1.3,1.65,1.05)]
 
 def pack(m,frame,style,edge,spacing):
+    if m.get("domain_layout"):
+        from domain_layout import pack as domain_pack
+        return domain_pack(m,frame,style,edge,spacing,realised,side_opening,gap,inside)
     left,bottom,right,top=frame;W=right-left;H=top-bottom
     pos=dict(m['fixed']);bounds={r:realised(m,r,p)[0] for r,p in pos.items()};bounds.update({'@'+x.get('kind','npth')+':'+x['id']:tuple(x['box']) for x in m.get('static_mechanical',[])});corridors={}
     from static_mechanical import axis_records
@@ -592,6 +603,10 @@ def assess(m,frame,pos,pairs,rules):
     bb={};pads=[];mechanical={};issues=[];edge=rules.get('edge_mm',3)/MM;spacing=rules.get('assembly_gap_mm',1.0)/MM
     for r,p in pos.items():
         b,pb,pp=realised(m,r,p);bb[r]=b;pads.extend(pp)
+        if m.get("domain_layout"):
+            from domain_layout import legal as domain_legal
+            if not domain_legal(m["domain_layout"],m["o"][r][p[2]],p,m["domain_clear_mil"]):
+                issues.append("actual pad crosses explicit domain "+r)
         mech=side_opening(m,r,p,frame,edge)
         if mech:mechanical[r]=mech
         elif not inside(b,frame,edge):issues.append('edge/body '+r)
@@ -648,6 +663,8 @@ def assess(m,frame,pos,pairs,rules):
         passives[r]=dict(anchor=a,shared=sorted(shared),nearest_pin_mm=min(spans,default=None),functional_link=link,link_pin_mm=lpdist)
     from power_corridor import layer_keepouts
     track_keepouts=layer_keepouts(m,pos,rules)
+    if m.get("domain_layout"):
+        for layer in (1,2):track_keepouts[layer]=[ *track_keepouts.get(layer,[]), *m["domain_layout"]["barriers"] ]
     def try_order(order):
         return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts)
     paths=try_order(pairs) if not issues else []
@@ -751,9 +768,9 @@ def run(index:Path,context:dict):
         study_profile=capture()
         if context.get('study_snapshot') is not None:unchanged(context['study_snapshot'])
         m=model(index,context);graph=m['power_topology']
-        channel_graph=MC.infer(m,rules);m['multichannel_graph']=channel_graph
-        star_graph=RS.infer(m,rules);m['repeated_star_graph']=star_graph
-        differential_graph=DC.infer(m,rules,policy);m['bound_bypass']=DC.bound_bypass(m,policy)
+        channel_graph=None if m.get("domain_layout") else MC.infer(m,rules);m['multichannel_graph']=channel_graph
+        star_graph=None if m.get("domain_layout") else RS.infer(m,rules);m['repeated_star_graph']=star_graph
+        differential_graph=None if m.get("domain_layout") else DC.infer(m,rules,policy);m['bound_bypass']=DC.bound_bypass(m,policy)
         base_pairs=critical(m,policy)
         # Exact pin-to-pin supply and return chains, not one arbitrary net span.
         mandatory=dict(graph,pairs=[p for p in graph['pairs'] if p['mandatory']])
@@ -831,7 +848,7 @@ def run(index:Path,context:dict):
                     bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
                 if bank is not None:pos=bank
                 else:pos=pack(m,frame,style,edge,spacing)
-                if bank is not None:pass
+                if bank is not None or m.get("domain_layout"):pass
                 elif graph['stages']:
                     options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
                     legal=[pos]+[p for p in options if p is not None]
