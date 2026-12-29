@@ -167,6 +167,69 @@ def chains(m,pairs):
                 result.append({'net':a['net'],'from':key(a),'to':key(pins[0]),'series':end[0]})
     return result
 
+def bank_anchor_evidence(m,bank_report):
+    """Use only unique pad/coordinate/layer identities from current geometry.
+    A prospective polygon is not evidence that its main route reaches anchors.
+    """
+    groups=[]
+    for rail in (bank_report or {}).get('rails',[]):
+        n,l=rail.get('net'),rail.get('layer')
+        anchors=rail.get('anchors',[])
+        group=dict(net=n,layer=l,centres=[],unbound=[])
+        seen=set()
+        for a in anchors:
+            k=(a.get('ref'),a.get('pin'))
+            rows=[r for r in m['refs'] if (r['des'],r['num'])==k and r['net']==n]
+            xy=a.get('xy_mm')
+            if (k in seen or len(rows)!=1 or l not in (1,2) or
+                LAYER[l-1] not in rows[0]['layers'] or not isinstance(xy,(list,tuple))
+                or len(xy)!=2 or math.dist(xy,rows[0]['center'])>1e-5):
+                group['unbound'].append(list(k))
+            else:
+                group['centres'].append(dict(ref=k[0],pin=k[1],xy=rows[0]['center']))
+            seen.add(k)
+        groups.append(group)
+    return groups
+
+
+def bank_layer_preferences(m,q,groups):
+    # Constrain one alternative only. Never widen or override explicit layers,
+    # even when the bank wishes for a different layer.
+    wants={}
+    for group in groups:
+        n,l=group['net'],group['layer']
+        if group['unbound'] or len(group['centres'])<2 or l not in (1,2):continue
+        pads=[r for r in m['refs'] if r['net']==n]
+        if not pads or any(LAYER[l-1] not in a['layers'] for a in pads):continue
+        if l not in q['net_layers'].get(n,[1,2]):continue
+        wants.setdefault(n,set()).add(l)
+    return {n:[next(iter(ls))] for n,ls in wants.items() if len(ls)==1}
+
+
+def bank_anchor_screen(groups,tracks):
+    """Call the same noded centreline proof as the downstream copper stage.
+    Diagnostic on compiled geometry only; not a native or CAM acceptance.
+    """
+    from shapely.geometry import LineString
+    from power_copper import main_path_lines
+    rows=[]
+    for group in groups:
+        n,l=group['net'],group['layer']; centres=group['centres']
+        row=dict(net=n,layer=l,anchor_count=len(centres),unbound=group['unbound'])
+        try:
+            if group['unbound'] or len(centres)<2 or l not in (1,2):
+                raise ValueError('bank anchor evidence unresolved')
+            lines=[LineString([(r['x1'],r['y1']),(r['x2'],r['y2'])]) for r in tracks
+                   if r['net']==n and r['layer']==LAYER[l-1]]
+            connected=main_path_lines(lines,centres)
+            row.update(status='compiled_same_layer_connected',length_mm=sum(z.length for z in connected))
+        except ValueError as exc:
+            row.update(status='unresolved',error=str(exc))
+        rows.append(row)
+    return dict(status='compiled_geometry_not_acceptance',rows=rows,
+                failure_count=sum(r['status']=='unresolved' for r in rows))
+
+
 def solve(m,policy,attempts=5,*,bank_report=None):
     pairs=[{k:a[k] for k in ('net','from','to')} for a in policy.get('critical_pairs',[])]
     targets=chains(m,pairs)
@@ -182,16 +245,28 @@ def solve(m,policy,attempts=5,*,bank_report=None):
         # unrelated short links. Sorting by net length alone starved hot loops.
         return (idx is None,idx if idx is not None else 100000,a['net'] not in priority,length,m['counts'][a['net']])
     edges.sort(key=rank)
-    log=[]
+    log=[];valid=[];restricted_tried=False
+    groups=bank_anchor_evidence(m,bank_report)
+    preferred=bank_layer_preferences(m,q,groups)
     for attempt in range(attempts):
         row={'round':attempt+1}
+        base_layers=q['net_layers']
+        # Reserve a search after the first feasible baseline for a bank-aware route retaining the
+        # baseline route, then resume ordinary attempts. More restrictive
+        # alternatives are scored against the original policy after compilation.
+        restricted=dict(base_layers,**preferred) if valid and preferred and not restricted_tried else base_layers
+        trial_policy=dict(q,net_layers=restricted)
+        if restricted!=base_layers:
+            row['trial_net_layers']=restricted;restricted_tried=True
         log.append(row)
         from task_feedback import progress
         progress(f"路径搜索 {attempt+1}/{attempts} · {len(edges)} 条连接")
-        paths,failed=grid(m,q,edges,attempt)
+        trial_edges=(sorted(edges,key=lambda e:(e[0]['net'] not in preferred,rank(e))) if restricted!=base_layers else edges)
+        paths,failed=grid(m,trial_policy,trial_edges,attempt)
         if failed:
             row['unrouted']=[(a['net'],key(a),key(b)) for a,b,_ in failed]
-            edges=failed+[e for e in edges if e not in failed]
+            if restricted==base_layers:
+                edges=failed+[e for e in edges if e not in failed]
             continue
         q['route_paths']=paths
         try:
@@ -223,13 +298,34 @@ def solve(m,policy,attempts=5,*,bank_report=None):
         critical_length=sum(z['route_length_mm'] for z in stats['critical_chains'])
         critical_vias=sum(x['net'] in priority for x in v)
         score=stats['total_length_mm']+4*critical_length+6*stats['vias']+10*critical_vias+.4*stats['layer_length_mm'].get('BottomLayer',0)+.12*stats['short_segments']
-        result=dict(paths=paths,score=score,critical_length_mm=critical_length,critical_vias=critical_vias,attempts=log)
+        contact=bank_anchor_screen(groups,t)
+        row['bank_anchor_screen']=contact
+        result=dict(paths=paths,score=score,critical_length_mm=critical_length,critical_vias=critical_vias,
+                    bank_anchor_screen=contact)
         if bank_report and bank_report.get('rails'):
             from power_bank_route_alignment import route_bank_alignment
             try:result['bank_route_alignment']=route_bank_alignment(bank_report,t,clearance_mm=float(q['clearance_mil'])*MM)
             except (ValueError,TypeError,KeyError) as exc:
                 result['bank_route_alignment']={'scope':'diagnostic_unresolved','error':str(exc),'cost_mm':1e5,'missing_route_count':len(bank_report['rails'])}
-        return result
+        align=result.get('bank_route_alignment',{})
+        objective=(contact['failure_count'],align.get('missing_route_count',0),
+                   round(score+align.get('cost_mm',0.),6))
+        row['selection_objective']=objective
+        valid.append((objective,attempt,result,row))
+        # One extra feasible alternative is enough when every bound bank has
+        # same-layer connectivity. Retain search capacity for unresolved banks.
+        # Preserve the caller's hard attempt budget, including failed searches.
+        if len(valid)>=2 and min(item[0][0] for item in valid)==0:
+            break
+    if valid:
+        _,_,winner,selected=min(valid,key=lambda v:(v[0],v[1]))
+        selected['selected']=True
+        # Existing consumers use attempts[-1] for the chosen compiled route.
+        # Record the original chronology explicitly rather than delivering the
+        # last tried (possibly failed or rejected) route's statistics.
+        winner['attempt_order']=[r['round'] for r in log]
+        winner['attempts']=[r for r in log if r is not selected]+[selected]
+        return winner
     return dict(paths=[],score=None,attempts=log)
 
 def targets_without_tags(pairs):
@@ -328,7 +424,7 @@ def compare(candidates,policy,pairs,context,stage,feedback):
                 q['mechanical_keepouts']+=derive_route_keepouts(index,policy)
             q['critical_pairs']=pairs
             q['critical_nets']=list(dict.fromkeys(q.get('critical_nets',[])+[p['net'] for p in pairs]))
-            result=solve(m,q,4,bank_report=c.get('power_bank_preflight'))
+            result=solve(m,q,5,bank_report=c.get('power_bank_preflight'))
             rows=result.pop('paths')
             if binding(index)!=m['files']:raise ValueError('layout changed during planning')
             c['route_screen']=result
@@ -364,7 +460,9 @@ def compare(candidates,policy,pairs,context,stage,feedback):
             bank=c.get('power_bank_preflight',{});channels=c.get('multichannel_layout',{});bank_alignment=screen.get('bank_route_alignment',{})
             return (0,power.get('mandatory_failures',0),defects,round(alignment.get('score',0.),3),
                     round(power.get('worst_ratio',0.),3),round(power.get('weighted_pair_mm',0.),2),
+                    screen.get('bank_anchor_screen',{}).get('failure_count',0),
                     bank.get('unresolved_count',0),bank.get('conflicts_count',0),
+                    round(c.get('repeated_star_layout',{}).get('penalty_mm',0.),3),
                     bank_alignment.get('missing_route_count',0),round(bank_alignment.get('cost_mm',0.),2),round(channels.get('penalty_mm',0.),3),round(bank.get('cost_mm',0.),2),
                     round(screen['score']+.1*c['study_cost']+8*c.get('power_quality',{}).get('anchor_spread_mm',0),2))
         failed=sum(p['status']!='geometry_trial' for p in c['trial_paths'])
@@ -379,7 +477,7 @@ def compare(candidates,policy,pairs,context,stage,feedback):
         row=dict(source=reference['pcb_sha256'],objective=prior,attempted=[])
         history.append(row)
         bank=reference.get('power_bank_preflight',{})
-        if prior[0]==0 and reference.get('power_quality',{}).get('rows') and reference.get('route_screen',{}).get('power_actual',{}).get('mandatory_failures',1)==0 and prior[2]==0 and not bank.get('unresolved_count',0) and not bank.get('conflicts_count',0):
+        if prior[0]==0 and reference.get('power_quality',{}).get('rows') and reference.get('route_screen',{}).get('power_actual',{}).get('mandatory_failures',1)==0 and prior[2]==0 and not bank.get('unresolved_count',0) and not bank.get('conflicts_count',0) and reference.get('route_screen',{}).get('bank_anchor_screen',{}).get('failure_count',0)==0:
             row['decision']='all actual mandatory power geometry chains meet local envelope screen; stop local search, remaining copper/reference/thermal/native gates required'
             save(stage/'joint-search.json',history)
             break

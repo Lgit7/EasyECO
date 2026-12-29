@@ -6,6 +6,7 @@ from collections import defaultdict
 import hashlib, json, math, re, shutil, itertools
 import power_topology as PT
 import multichannel_layout as MC
+import repeated_star_layout as RS
 from types import SimpleNamespace
 
 MM=.0254
@@ -607,6 +608,8 @@ def assess(m,frame,pos,pairs,rules):
     bank_prior=power_bank_prior(m,frame,pos,pads,rules,pairs)
     channel=MC.evaluate(m,frame,pos,rules,paths=paths,graph=m.get('multichannel_graph'))
     study_cost+=float(channel.get('penalty_mm',0.))
+    repeated=RS.measure(m,pos,m.get('repeated_star_graph'))
+    study_cost+=float(repeated.get('penalty_mm',0.))
     ref_eval={}
     if m.get('reference_profile'):
         import topology_reference
@@ -617,7 +620,7 @@ def assess(m,frame,pos,pairs,rules):
         import topology_visual_reference as V
         alignment=V.alignment_score(m['visual_constraints'],pads)
         study_cost+=alignment['score']+1000*alignment['missing_groups']
-    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    return dict(power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
 
 def save_candidate(m,pos,frame,out):
     from edit import Document
@@ -682,6 +685,7 @@ def run(index:Path,context:dict):
         if context.get('study_snapshot') is not None:unchanged(context['study_snapshot'])
         m=model(index,context);graph=m['power_topology']
         channel_graph=MC.infer(m,rules);m['multichannel_graph']=channel_graph
+        star_graph=RS.infer(m,rules);m['repeated_star_graph']=star_graph
         base_pairs=critical(m,policy)
         # Exact pin-to-pin supply and return chains, not one arbitrary net span.
         mandatory=dict(graph,pairs=[p for p in graph['pairs'] if p['mandatory']])
@@ -731,7 +735,7 @@ def run(index:Path,context:dict):
                     for rr,two in PT.aligned_bank_variants(m,frame,one,graph,edge,spacing,others,max_results=2):
                         outs.append((two,set(refs)|set(rr)))
             return outs
-        channel_cache={}
+        channel_cache={};star_cache={}
         for j,frame in enumerate(frames):
             progress(f"功能布局 · 评估板框 {j+1}/{len(frames)}")
             try:
@@ -741,6 +745,11 @@ def run(index:Path,context:dict):
                     if frame not in channel_cache:
                         channel_cache[frame]=MC.bank_variants(m,frame,edge,spacing,rules,channel_graph)
                     opts=channel_cache[frame]
+                    ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
+                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
+                if bank is None and star_graph and j<2:
+                    if frame not in star_cache:star_cache[frame]=RS.candidates(m,frame,edge,spacing,rules,star_graph)
+                    opts=star_cache[frame]
                     ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
                     bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
                 if bank is not None:pos=bank
@@ -810,6 +819,9 @@ def run(index:Path,context:dict):
                 def proposals():
                     if channel_graph:
                         for joint in MC.bank_variants(m,frame,edge,spacing,rules,channel_graph):
+                            yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
+                    if star_graph:
+                        for joint in RS.candidates(m,frame,edge,spacing,rules,star_graph):
                             yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
                     if graph['stages']:
                         # Actual prior route failures identify the exact hot
