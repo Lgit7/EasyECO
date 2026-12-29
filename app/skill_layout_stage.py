@@ -123,7 +123,7 @@ def model(index,context):
         choices={}
         for a in allowed:
             tr=instance_transform(dict(p,x=0,y=0,angle=a))
-            bbs=[];padbbs=[];pads=[]
+            bbs=[];padbbs=[];pads=[];drill_boxes=[];stitch_holes_supported=True
             for pid,pad in libs[fp].items():
                 meta=pad_meta(pid,pad,r,p)
                 shape=tr.map(pad_shape(meta))
@@ -131,13 +131,16 @@ def model(index,context):
                 hole=hole_shape(meta)
                 if not hole.isEmpty():
                     hb=rect(tr.map(hole));bbs.append(hb);padbbs.append(hb)
+                    drill_boxes.append(hb)
+                    if not meta["plated"] or meta["hole"]["type"]!="ROUND" or meta["layer"]!=12:stitch_holes_supported=False
                 q=tr.map(__import__('PyQt6.QtCore',fromlist=['QPointF']).QPointF(meta['x'],-meta['y']))
                 layers=(1,2) if meta['layer']==12 else (meta['layer'],)
                 pads.append(dict(ref=r,pin=meta['pin'],net=meta['net'],xy=(q.x(),-q.y()),box=bb,layers=layers))
             for v in visual['footprints'][fp]:
                 if v.get('category') in ('body','silk','hole'):
                     bbs.append(rect(tr.map(geometry_path(v)),v.get('width',0)/2))
-            choices[a]=dict(box=union(bbs),padbox=union(padbbs),pads=pads)
+                    if v.get("category")=="hole":stitch_holes_supported=False
+            choices[a]=dict(box=union(bbs),padbox=union(padbbs),pads=pads,stitch_drill_boxes=drill_boxes,stitch_holes_supported=stitch_holes_supported)
         orientations[r]=choices
     frame=None
     outlines=[o for _,t,i,o in doc.rows if t=='POLY' and o and o.get('polyType')=='BOARD_OUTLINE']
@@ -170,6 +173,21 @@ def model(index,context):
     arule=rules.get('mechanical_axis')
     lockref=locked_refs([(t,i,o) for _,t,i,o in doc.rows]) if arule is not None else set()
     m['mechanical_axis']=axis_binding(arule,parts,visual['footprint_bindings'],lockref,frame)
+    from region_preview import collect_regions
+    native_regions=collect_regions(raw_rows)
+    # This only certifies that offline clearance probes use the actual source
+    # pads/holes. It never substitutes for the native acceptance below.
+    layer_ok=(native_regions["copper_layers"]==[1,2] and not native_regions["omitted"] and not visual["omitted"])
+    if layer_ok and visual["device_fallback"]:
+        if rules.get("copper_plan") and not domain and not static_boxes:
+            from native_authority import saved_identity
+            try:
+                layer_ok=(saved_identity(index)[1]==visual["device_fallback"])
+            except (ValueError,KeyError,TypeError):
+                layer_ok=False
+        else:
+            layer_ok=False
+    m["stitch_layer_geometry"]=bool(layer_ok)
     if domain:
         m["domain_layout"]=domain
         m["domain_clear_mil"]=float(policy.get("clearance_mil",6))
@@ -584,19 +602,14 @@ def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
     # declared component-relative keepouts until native exact resolution.
     plans=rules.get('power_copper_plan',[])
     if not plans:return {'scope':'not_applicable','unresolved_count':0,'conflicts_count':0,'cost_mm':0.,'rails':[]}
-    keep=[]
-    for item in rules.get('keepout_plan',[]):
-        r=item['ref']
-        if r not in pos:raise ValueError('missing keepout component for bank pre-screen')
-        b=realised(m,r,pos[r])[0];margin=float(item['margin_mm'])
-        bounds=[b[0]*MM-margin,b[1]*MM-margin,b[2]*MM+margin,b[3]*MM+margin]
-        for layer in item['layers']:
-            keep.append(dict(layer=layer,flags=item['flags'],bounds_mm=bounds))
+    from layout_copper_constraints import explicit_plan,bank_constraints
+    plan=explicit_plan(rules);keep=bank_constraints(m,pos,rules,plan)
     from power_bank_preflight import evaluate_bank_geometry
     return evaluate_bank_geometry(pads,frame,plans,float(rules.get('clearance_mil',6)),
-        edge_clearance_mm=float((rules.get('copper_plan') or {}).get('edge_clearance_mm',.5)),
+        edge_clearance_mm=plan['edge_clearance_mm'] if plan else .5,
         keepouts=keep,topology=m.get('power_topology'),ground_nets=m['ground'],
-        critical_pairs=pairs,quick=quick)
+        critical_pairs=pairs,quick=quick,
+        planned_ground_layers=plan['layers'] if plan and not m.get('domain_layout') and set(m['ground'])=={plan['net']} else [])
 
 
 def assess(m,frame,pos,pairs,rules):

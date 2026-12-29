@@ -57,7 +57,10 @@ def layout_rules(policy):
     """Pass only validated engineering layout options, never execution/approval data."""
     if "rotate_components" in policy:
         must(type(policy["rotate_components"]) is bool,"rotate_components must be an explicit boolean")
-    return {k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","rotate_components"}}
+    result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","rotate_components"}}
+    from layout_copper_constraints import explicit_plan
+    if (plan:=explicit_plan(policy)) is not None:result["copper_plan"]=plan
+    return result
 
 
 def policy_load(path, index, *, route_api_config_sha256=None):
@@ -480,7 +483,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper')
+    modules=('skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
@@ -717,7 +720,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         if derived:
                             policy.update(derived)
                             context["policy"].update(derived)
-                            context["rules"].update({k:v for k,v in derived.items() if k in ("power_copper_plan","keepout_plan")})
+                            context["rules"].update(layout_rules(derived))
                             context["routing_policy"].update({k:v for k,v in derived.items() if k in ("widths","net_layers")})
                             context["diagnostic"]=True
                             diagnostic=True
@@ -996,4 +999,3 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
-

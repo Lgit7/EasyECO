@@ -95,7 +95,7 @@ def _sensitive(topology):
     if not isinstance(topology,dict):return set()
     return {n for s in topology.get('stages',[]) for k in ('switch_net','bootstrap_net','feedback_net') if (n:=s.get(k))}|set(topology.get('switch_nets',[]))
 
-def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_mm=.5,keepouts=(),topology=None,ground_nets=('GND',),critical_pairs=(),quick=False):
+def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_mm=.5,keepouts=(),topology=None,ground_nets=('GND',),critical_pairs=(),quick=False,planned_ground_layers=None):
     """Prospective ranking. Pass exact two-layer pads/frame in mil. Power rail
     policy is explicit per-net/layer min_neck/width and actual terminal tuples.
     Returned polygons are advisory: joint layout can prioritize valid banks;
@@ -207,6 +207,8 @@ def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_
                 row['status']='unsupported_or_cross_layer_or_ambiguous'
             elif aa[0]['xy']==bb[0]['xy']:
                 row['status']='coincident_endpoints'
+            elif planned_ground_layers is not None and 3-aa[0]['layers'][0] not in planned_ground_layers:
+                row['status']='opposite_plane_not_planned'
             else:
                 layer=aa[0]['layers'][0]
                 width=.254 # explicitly only a common geometry probe width
@@ -217,7 +219,8 @@ def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_
                            probe_corridor_area_mm2=corridor.area)
                 cost+=min(4.,gap/width)*(.5 if pair.get('role')!='feedback_upper' else 2.)
             windows.append(row)
-    return {'mode':'prospective_rank_not_acceptance','cost_mm':cost,'unresolved_count':sum(r['status']=='unresolved' for r in rows),
+    return {'mode':'prospective_rank_not_acceptance','edge_clearance_mm':edge_clearance_mm,
+            'planned_ground_layers':None if planned_ground_layers is None else list(planned_ground_layers),
+            'cost_mm':cost,'unresolved_count':sum(r['status']=='unresolved' for r in rows),
             'conflicts_count':len(conflicts),'rails':rows,'conflicts':conflicts,'return_windows':windows,
             'cam_verified':False,'electrical_return_verified':False,'release_authorized':False}
-

@@ -236,6 +236,8 @@ def evaluate(m,frame,pos,rules,paths=(),graph=None):
     plans={p['net']:p for p in rules['power_copper_plan']}
     clear=float(rules.get('clearance_mil',8));edge=float(rules.get('edge_mm',3))/MM
     board=sbox(*frame);corridors=[sbox(*q['corridor']) for r in m['ports'] if (q:=side_opening(m,r,pos[r],frame,edge))]
+    from layout_copper_constraints import stitching_geometry, return_opportunities
+    stitch=stitching_geometry(m,pos,pads,frame,corridors,rules,g)
     outrows=[];profiles=[];orders=[];all_paths=[];ground_span=0.;alignment=0.;overlap=0.;orientation_mismatch=0.;input_points=[];power_axis_length=0.
     supply_pad=_pad_position(m,source,vin,pos)
     for cn in graph['channels']:
@@ -262,19 +264,8 @@ def evaluate(m,frame,pos,rules,paths=(),graph=None):
         # Potential return stitching locations (not vias). Require planned
         # two-layer common ground and real same-net local ground pad. Report
         # uncommitted free radius after pad/edge/mechanical clearance only.
-        opportunities=[]
-        plan=rules.get('copper_plan') or {}
         groundpad=[p for p in pads if p['ref']==c and p['net']==g and 1 in p['layers']]
-        if plan.get('net')==g and set(plan.get('layers',[]))=={1,2} and len(groundpad)==1:
-            p=groundpad[0];z=p['box'];x,y=p['xy'];offset=max(clear,4)
-            foreign_all=[sbox(*q['box']) for q in pads if q['net']!=g and set(q['layers'])&{1,2}]
-            obs=union_all(foreign_all+corridors)
-            for pt in [(z[0]-offset,y),(z[2]+offset,y),(x,z[1]-offset),(x,z[3]+offset)]:
-                q=Point(*pt)
-                if not board.contains(q):continue
-                margin=min(q.distance(board.boundary),q.distance(obs)-clear)
-                if margin<=0:continue
-                opportunities.append(dict(xy_mm=[v*MM for v in pt],free_geometry_radius_mm=margin*MM,state='candidate_only_needs_actual_copper_and_via_rule'))
+        opportunities=return_opportunities(stitch,groundpad)
         outrows.append(dict(net=n,refs=rr,output_pad_u_mm=an[0]*MM,main_axis_deviation_mm=(abs(an[0]-bn[0])+abs(an[0]-un[0]))*MM,foreign_lane_probe_overlap_mm2=intrude,local_cap_to_terminal_ground_span_mm=gs,return_opportunities=opportunities,rail_probe_area_mm2=zone.area*MM*MM))
     spread=0.
     for role,p in profiles[0].items():
@@ -298,5 +289,3 @@ def evaluate(m,frame,pos,rules,paths=(),graph=None):
     fanout_span=sum(max(v)-min(v) for v in zip(*inputs))*MM if len(inputs)>1 else 0.
     penalty=round(2*alignment+spread+3*orientation_mismatch+4*inversions+3*overlap+.25*ground_span+detour+.5*fanout_imbalance+.35*fanout_span+.2*power_axis_length,6)
     return dict(status='geometry_prior_only',graph=graph,channels=outrows,channel_alignment_mm=alignment,repeat_spread_mm=spread,orientation_mismatch=orientation_mismatch,output_order_inversions=inversions,rail_probe_overlap_mm2=overlap,local_ground_span_mm=ground_span,critical_trial_detour_mm=detour,input_fanout_imbalance_mm=fanout_imbalance,input_fanout_span_mm=fanout_span,main_axis_length_mm=power_axis_length,penalty_mm=penalty,limitations=['Probe zone is neither generated nor actual copper.','Return opportunity does not authorize adding vias or assert impedance/ground-plane continuity.','Actual critical route, native DRC, copper, assembly and load verification remain separate.'])
-
-
