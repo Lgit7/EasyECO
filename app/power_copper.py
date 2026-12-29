@@ -239,14 +239,19 @@ def power_specs(index,policy,outline,keepouts):
         if g is None:g,strategy=envelope(route,centres,w,allowed)
         pieces=[g] if g.geom_type=='Polygon' else list(g.geoms) if g.geom_type=='MultiPolygon' else []
         if not pieces or any(p.area<.05 or p.interiors or not p.is_valid for p in pieces):fail('power corridor requires simple non-hole polygons '+net)
-        specs=[]
+        from native_region_quantization import serializable_region
+        specs=[]; generated=[]; precision=[]
+        allowed_rail=allowed.difference(guard) if strategy=='prospective_anchor_bank' else allowed
         for i,p in enumerate(pieces):
+            p,audit=serializable_region(p,allowed_rail,route,centres)
+            generated.append(p)
+            if audit:precision.append(audit)
             coords=list(p.exterior.coords)
             name='EasyECO_PWR_'+str(len(out)+1)+'_'+str(l)
             path=[coords[0][0]/MM,coords[0][1]/MM,'L']+[v/MM for pt in coords[1:] for v in pt]
             row=dict(net=net,layer=l,path=path,name=name,priority=100+len(out),lineWidth=10)
             specs.append(row);out.append(row)
-        proof.append(dict(item,anchors=centres,strategy=strategy,bank_realization=bank_evidence,boundaries_mm=[list(p.exterior.coords) for p in pieces],requested_area_mm2=g.area,
+        proof.append(dict(item,anchors=centres,strategy=strategy,bank_realization=bank_evidence,boundaries_mm=[list(p.exterior.coords) for p in generated],requested_area_mm2=sum(p.area for p in generated),native_grid_corrections=precision,
                           region_names=[s['name'] for s in specs],route_length_mm=sum(p.length for p in lines),
                           route_polylines=[list(p.coords) for p in lines],scope='geometry trial; current/copper thickness/thermal unverified'))
     return out,proof

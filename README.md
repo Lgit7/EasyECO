@@ -504,3 +504,9 @@ Run `python -B tests/test_offset_endpoint.py --app app` (six synthetic tests). O
 When the first profile cannot form a teardrop, the planner can try a narrower shoulder while preserving the minimum attachment width and clearance. It only fills unresolved contacts. It does not replace a successful shape, reclassify an unsupported contact as passed, or count overlapping gains twice.
 
 Run `python -B tests/test_adaptive_taper.py --app app` for 15 portable tests. On the same two-layer input as the off-centre endpoint check, all 15 prior shapes remained, and nine further shapes added 0.202730 mm² to the exported copper. Both native shapes and their presence in two separate exports were verified. Remaining contact and return-path findings keep the candidate under review.
+
+### Preserve power-pour outlines at native coordinate precision
+
+A valid proposed power-pour outline can acquire a tiny backtracking edge when the editor rounds its coordinates. Before writing **new** power regions, the generator rejects unrecognised topology loss. For one isolated one-grid-step backtrack, it may remove the two redundant vertices only after checking the resulting polygon, displacement, changed area, allowed copper, routed centre lines and pad anchors. Existing board or manufacturing files are never repaired by this helper.
+
+Run `python -B tests/test_native_region_quantization.py --app app` (nine synthetic tests). In one local routing fixture the affected native outline changed from 154 self-intersecting vertices to 152 valid vertices. Four other outlines were unchanged; all five were checked in the reopened file. The exported copper graph had no shorts or split nets. Native netlist exports still differed, so the independent identity check **blocked the copper stage**. This is a geometry fix, not fabrication approval.
