@@ -422,3 +422,9 @@ Run `python -B tests/test_workflow_repeat_guard.py` and `python -B tests/test_pi
 
 - The critical trial now uses the same authorized layer restrictions, per-net width and projected component-relative track keepouts as downstream routing. A POUR-only prohibition is not treated as a TRACK prohibition. Ambiguous or wrong-net endpoint atoms cannot count as a successful trial.
 - Verification: `python -B tests/test_power_corridor.py` (8 portable synthetic tests covering layer restrictions, physical widths, projected keepouts, foreign route reservation, endpoint ambiguity/mismatch and invalid policies). An independent replay of 18 historical actual local layouts under identical arguments returned the same miss counts and found no previous out-of-policy saved trial paths; the change is a correctness safeguard, not a claim of improved physical routing. No manufacturing thresholds are changed and no private designs, images or artifacts are distributed.
+
+
+### Scoped geometry refinement under a preserved source-grid warning
+
+- Unchanged native schematic NETOBJECTONGRID warnings may permit another **diagnostic-only** geometry round when a complete bound native/copper/finish/release trial has a real measured, targeted route detour or non-terminal ground-projection gap. This does not waive any warning, native or manufacturing gate, other engineering blocker, or source identity check. Existing distinct-candidate/no-progress protection remains active.
+- Verification: `python -B tests/test_warning_continuation.py --app app` (14 synthetic checks). A fresh actual local six-stage diagnostic run retained an unresolved native schematic-grid warning, permitted a second geometry round and detected the exact repeated bound layout/route strategy before duplicate native writes. It remained blocked for release, with no improvement or manufacturing approval claimed. Private projects and artifacts are not distributed.

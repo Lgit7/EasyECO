@@ -493,6 +493,50 @@ def complete_native_round(stages):
     if not rc.get("gerber_sha256") or rc.get("design_files")!=rows["release"].get("output_binding"):return False
     return True
 
+def warning_only_geometry_continuation(stages, feedback):
+    """Permit a scoped diagnostic reroute despite a verified immutable source warning.
+
+    This is selection/iteration logic, not a gate. Preflight, candidate native,
+    manufacturing, evidence and user approval gates remain unchanged.
+    """
+    blockers=[r for r in feedback if r.get("kind")=="engineering_blocker"]
+    if not blockers or any(r.get("source_stage")!="release" or
+        r.get("message")!="Native schematic findings remain; source engineering review required."
+        for r in blockers):
+        return False
+    if not complete_native_round(stages):
+        return False
+    rows={r["stage"]:r for r in stages}
+    pre=rows["preflight"].get("evidence",{}).get("baseline_errors",{})
+    report=rows["release"].get("evidence",{}).get("native_report",{})
+    summary=report.get("summary",{})
+    source=summary.get("schematic",{})
+    warnings=report.get("results",{}).get("sch")
+    if (rows["preflight"].get("status")!="passed" or
+        rows["release"].get("status")=="passed" or
+        not source or set(source)!={"warn"} or
+        type(source["warn"]) is not int or source["warn"]<=0 or
+        source!=pre.get("schematic") or
+        not isinstance(warnings,list) or len(warnings)!=source["warn"] or
+        any(not isinstance(w,dict) or w.get("type")!="warn" or w.get("rule")!="NETOBJECTONGRID" for w in warnings) or
+        summary.get("unchanged_readback") is not True or
+        report.get("netlists",{}).get("passed") is not True or
+        report.get("changed_on_open")!=[] or
+        report.get("pad_map_errors")!=[]):
+        return False
+    def positive(v):
+        return type(v) in (int,float) and math.isfinite(v) and v>.005
+    for r in feedback:
+        if r.get("kind")!="retryable_geometry" or not r.get("refs") or not r.get("nets"):
+            continue
+        m=r.get("metrics",{})
+        if r.get("source_stage")=="route" and positive(m.get("route_length_mm")) and positive(m.get("pad_center_mst_mm")) and m["route_length_mm"]>=1.8*m["pad_center_mst_mm"] and m["route_length_mm"]-m["pad_center_mst_mm"]>=2:
+            return True
+        if r.get("source_stage")=="copper" and positive(m.get("away_from_pth_mm")) and positive(m.get("uncovered_mm")) and positive(m.get("length_mm")) and m["away_from_pth_mm"]<=m["uncovered_mm"]<=m["length_mm"]:
+            return True
+    return False
+
+
 def iteration_rank(stages):
     """Rank only real candidate evidence; a strict accepted round always wins."""
     passed=sum(s["status"]=="passed" for s in stages)
@@ -605,11 +649,12 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check},pre,source_files,None,source_files)
         preflight=data["stages"][0]
         initial_diagnostic=diagnostic
+        continuation_diagnostic=False
         completed_layout_plans={}
         completed_copper_geometry_trials={}
         def run_round(iteration_index,iteration_feedback,stage_root):
             policy=json.loads(canonical(policy_original))
-            diagnostic=bool(initial_diagnostic)
+            diagnostic=bool(initial_diagnostic or continuation_diagnostic)
             data.update(state="running",diagnostic=diagnostic,stages=[preflight],candidate=None,issues=[],stopped_at=None,diagnostic_continuations=[],derived_power_policy=None,duplicate_layout=None)
             current=index
             current_binding=source_files
@@ -864,7 +909,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 reason=data["duplicate_layout"]["reason"]
             elif policy_original.get("route_engine")!="local":
                 reason="explicit route/API/traditional policy cannot authorize a changed bound layout"
-            elif any(r["kind"]=="engineering_blocker" for r in feedback) and not initial_diagnostic:
+            elif any(r["kind"]=="engineering_blocker" for r in feedback) and not initial_diagnostic and not warning_only_geometry_continuation(stages,feedback):
                 reason="engineering prerequisite blocks normal optimization"
             elif not retry:
                 reason="no executable geometry correction; engineering or evidence blocker remains"
@@ -884,6 +929,13 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             if reason:break
             # Only actionable geometry feeds the next solver. Engineering
             # and evidence blockers stay in the immutable round ledger.
+            if warning_only_geometry_continuation(stages,feedback):
+                # The immutable source warning still blocks full acceptance.
+                # Later rounds cannot become a normal/release-ready run merely
+                # because the source warning disappears from an individual report.
+                continuation_diagnostic=True
+                data["rounds"][-1]["continuation_scope"]="geometry_only_with_unresolved_native_source_grid_warning"
+                dump(manifest_path,data)
             iteration_feedback=retry
             iteration_index+=1
         if best is not None:
