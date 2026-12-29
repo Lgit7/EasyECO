@@ -708,6 +708,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         updates=layout_route_updates(updates,evidence,board)
                     for k,v in updates.items():
                         must(key=="layout" and k in {"critical_nets","critical_pairs","priority","ground","mechanical_keepouts","route_probe","power_topology"},"未经授权的派生规则更新")
+                        # Stage policy is JSON data; normalize native tuple coordinates before comparison.
+                        # This preserves exact JSON scope while still rejecting changed constraints.
+                        v=json.loads(canonical(v))
                         if k in policy_original and policy_original[k]!=v:
                             if k in ("critical_nets","priority","critical_pairs","mechanical_keepouts") and isinstance(v,list) and isinstance(policy_original[k],list):
                                 v=list({canonical(x):x for x in [*policy_original[k],*v]}.values())

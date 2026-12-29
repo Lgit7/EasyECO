@@ -101,6 +101,36 @@ class ControlFlow(unittest.TestCase):
         self.assertGreaterEqual(len(calls),2)
         self.assertLess(len(calls),8)
         self.assertGreaterEqual(len(r["rounds"]),2)
+    def test_json_equivalent_policy_coordinates_preserve_scope(self):
+        policy=json.loads(self.policy.read_text(encoding="utf8"))
+        policy["route_probe"]=[{"path_mil":[[1.0,2.0],[3.0,4.0]]}]
+        self.policy.write_text(json.dumps(policy),encoding="utf8")
+        def step(p,c,n):
+            # Native geometry points can be tuples; same JSON scope must not be rejected.
+            return dict(status="blocked",issues=["fixture remains blocked"],
+                        evidence={"mock":True},candidate_index=p,
+                        policy_updates={"route_probe":[{"path_mil":[(1.0,2.0),(3.0,4.0)]}]},
+                        feedback=[feedback("engineering_blocker")])
+        r,calls=self.execute(step)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(r["stages"][-1]["issues"],["fixture remains blocked"])
+        self.assertFalse(r["release_ready"])
+
+    def test_json_changed_policy_coordinates_still_rejected(self):
+        policy=json.loads(self.policy.read_text(encoding="utf8"))
+        policy["route_probe"]=[{"path_mil":[[1.0,2.0],[3.0,4.0]]}]
+        self.policy.write_text(json.dumps(policy),encoding="utf8")
+        def step(p,c,n):
+            return dict(status="blocked",issues=["fixture remains blocked"],
+                        evidence={"mock":True},candidate_index=p,
+                        policy_updates={"route_probe":[{"path_mil":[(1.0,2.0),(5.0,4.0)]}]},
+                        feedback=[feedback("engineering_blocker")])
+        r,calls=self.execute(step)
+        self.assertEqual(len(calls),1)
+        self.assertIn("route_probe",str(r["stages"][-1]["issues"]))
+        self.assertNotEqual(r["stages"][-1]["issues"],["fixture remains blocked"])
+        self.assertFalse(r["release_ready"])
+
     def test_geometry_signature_content_not_path(self):
         import skill_pipeline as sp
         b=self.dir/"copy";shutil.copytree(self.source,b)
