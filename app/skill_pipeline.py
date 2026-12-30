@@ -111,6 +111,8 @@ def policy_load(path, index, *, route_api_config_sha256=None):
         must(type(nets)==list and nets and set(nets)<=known & {'+5V','VEE'},'泪滴仅支持工程中的 +5V 和 VEE')
         count=policy.get('teardrop_trial_count',2)
         must(type(count)==int and 1<=count<=3,'泪滴试验限制 1 至 3 处')
+    if 'actual_cam_silk_only' in policy:
+        must(type(policy['actual_cam_silk_only']) is bool,'actual_cam_silk_only must be boolean')
     if 'ground_via_rework' in policy:
         from via_neck_stage import validate
         validate(policy,index)
@@ -266,6 +268,8 @@ def protected_scope(key,before_board,after_board,before_index,after_index,eviden
         else:
             must(shapes(before_board)==shapes(after_board),"阶段修改板框、规则、层或禁止区域")
     if key=="finish":
+        if rail_policy and rail_policy.get('actual_cam_silk_only') is True:
+            must(binding(before_index)==binding(after_index),'actual CAM silk planning is read-only; verified native writer not enabled')
         old={i:o for t,i,o in records(before_board,"PCB") if t=="TEARDROP" and o}
         new={i:o for t,i,o in records(after_board,"PCB") if t=="TEARDROP" and o}
         created=evidence.get("teardrop_created",[])

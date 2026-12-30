@@ -295,6 +295,17 @@ def run(index:Path,context:dict)->dict:
         def fb(kind,message,refs=(),nets=(),metrics=None):
             feedback.append(dict(kind=kind,source_stage='finish',message=message,refs=list(refs),nets=list(nets),metrics=metrics or {}))
         auth=context.get('authorization',{})
+        # Explicit optional planning only. Until the independently verified
+        # Windows-native transaction exists, never fall through to the older
+        # approximate writer when this mode is requested.
+        option=context.get('policy',{}).get('actual_cam_silk_only',False)
+        if type(option) is not bool:raise ValueError('actual_cam_silk_only must be boolean')
+        if option:
+            from cam_silk_rework import plan_from_prior
+            evidence['actual_cam_silk_only']=plan_from_prior(index,context)
+            issues.append('actual CAM unassigned text-section diagnostic only; literal glyph/primitive authority unavailable; no movement or Windows-native writer')
+            if binding(index)!=files:raise ValueError('read-only finish plan changed input')
+            return dict(status='needs_review',issues=issues,evidence=evidence,index=str(index),diagnostic_safe=False,feedback=[])
         if auth.get('operate_copies') is True and auth.get('native') is True and auth.get('native_offline') is True and auth.get('publish') is False and context.get('stage_dir'):
             try:
                 from skill_finish_exec import capture_binding,plan,verify_delta,rebuild_teardrop_copper
