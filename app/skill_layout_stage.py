@@ -947,6 +947,11 @@ def run(index:Path,context:dict):
                 frame=c['frame']
                 # Exhaust independent endpoint moves if a joint move fails.
                 def proposals():
+                    # Local candidate hypotheses only; use explicit, truly
+                    # bound pairs and the same standard layout/route gates.
+                    from single_driver_fanout import variants as single_driver_variants, stage_rules as driver_stage_rules
+                    for joint in single_driver_variants(m,frame,driver_stage_rules(rules,policy)):
+                        yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
                     if channel_graph:
                         for joint in MC.bank_variants(m,frame,edge,spacing,rules,channel_graph):
                             yield joint,{r for r in joint if joint[r]!=c['positions'][r]}
