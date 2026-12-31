@@ -55,7 +55,9 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
     if m.get("reference_profile"):
         from topology_reference import public_summary
         prior=public_summary(m["reference_profile"])
-    return bridge._normal(dict(reference_role_summary=prior,visual_role_constraints=m.get("visual_constraints",{}),
+    from power_pin_contract import contract as pin_contract
+    pin=pin_contract(m,rules)
+    return bridge._normal(dict(**({"power_pin_contract":pin} if pin else {}),reference_role_summary=prior,visual_role_constraints=m.get("visual_constraints",{}),
         pcb_sha256=sha(m["pcb"]),layout_binding_sha256=bridge._digest(files),
         coordinate_frame="native absolute mil, x right/y up; pose is instance anchor, angle is native degrees; orientation box/pads are local offsets",
         components=components,frames=list(frames),critical_pairs=pairs,rules=rules,
@@ -268,6 +270,9 @@ class FullSkillDot:
                      engineering_constraints={k:context["policy"][k] for k in
                          ("power_copper_plan","copper_plan","keepout_plan","mechanical_axis","external_module_envelope",
                           "board_mm","ground_nets","connectors") if k in context["policy"]})
+        from power_trial_guides import selected_guides
+        hints=selected_guides(selected[0],route,evidence['critical_pairs'],layout['report_sha256']) if selected[0].get('power_pin_geometry') else None
+        if hints:payload['selected_power_trial_guides']=hints
         result,receipt=self.request("review",payload,review_schema(route),
             "Independently review the actual selected saved layout and trials. If genuinely infeasible, "
             "return revise=true, precise reason and no paths. Otherwise return explicit full-board route_paths "

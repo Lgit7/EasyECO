@@ -720,6 +720,8 @@ def assess(m,frame,pos,pairs,rules):
             bank_spread+=min(max(v)-min(v) for v in zip(*xy))*MM
     power['anchor_spread_mm']=bank_spread
     bank_prior=power_bank_prior(m,frame,pos,pads,rules,pairs)
+    from power_pin_contract import contract as pin_contract, geometry as pin_geometry
+    pin_metrics=pin_geometry(pin_contract(m,rules),pos,pads)
     channel=MC.evaluate(m,frame,pos,rules,paths=paths,graph=m.get('multichannel_graph'))
     study_cost+=float(channel.get('penalty_mm',0.))
     repeated=RS.measure(m,pos,m.get('repeated_star_graph'))
@@ -741,7 +743,7 @@ def assess(m,frame,pos,pairs,rules):
         for item in m['visual'].get('native_device_bounds',{}).get(fp,()):
             k='reference_stroked_circles' if item.get('clearance_basis')=='stroked_circle_reference_example' else 'other_local_vectors_unverified'
             annotations[k]+=1
-    return dict(native_device_envelope_evidence=annotations,power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    return dict(**({'power_pin_geometry':pin_metrics} if pin_metrics else {}),native_device_envelope_evidence=annotations,power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
 
 def save_candidate(m,pos,frame,out):
     from edit import Document
@@ -924,7 +926,8 @@ def run(index:Path,context:dict):
         if len(candidates)!=3 or len({json.dumps(c['positions'],sort_keys=True) for c in candidates})!=3:issues.append('three distinct feasible candidates not established')
         if dot_plans is not None and sum(not c['issues'] and bool(c['trial_paths']) and all(p['status']=='geometry_trial' for p in c['trial_paths']) for c in candidates)!=3:
             issues.append('Dot did not establish three independently feasible layouts and critical trials')
-        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
+        from power_pin_contract import rank_prefix as pin_rank
+        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c),c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
         if benchmark_index and best:
