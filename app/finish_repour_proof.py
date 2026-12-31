@@ -173,15 +173,23 @@ def prove(layer,local,items,aobj,policy,model,outline,source,target,before,after
     exact_bound=min(exact_edge_lower(ao,edge_old,outline),exact_edge_lower(bo,edge_new,outline)); require(exact_bound>=dec(edge),'actual exact manufacturing edge clearance')
     roots=hard_graph(c,anchors,clear,edge,outline,exact_edge=float(exact_bound))
     ca=Counter(k for s,k in ao if s=='Copper');cb=Counter(k for s,k in bo if s=='Copper')
+    ground_only=True
     for i,diff in [(1,ca-cb),(3,cb-ca)]:
         gps=[g for key,g in roots[i].items() if next(iter(key))[1]==net[0]]
         require(len(gps)==1,'no unique anchored ground support'); ground=gps[0]; ground_guard=ground.buffer(EPS*2,quad_segs=1)
         from shapely import prepare
         prepare(ground_guard)
-        # Each changed pour atom in BOTH images must be exclusively contained
-        # in this exact ground component (all other changed atoms are declared tears).
         for k in diff:
-            _,hi=shape(k); require(ground_guard.covers(hi),'changed non-ground or not-anchored pour')
+            _,hi=shape(k)
+            if not ground_guard.covers(hi):ground_only=False
+    power_binding=None
+    if not ground_only:
+        # Only an actual, explicitly planned same-ID power native cache can
+        # justify a prior non-ground rejection. Ground-only legacy behavior
+        # and both-direction strict remote displacement below are unchanged.
+        from power_repour_binding import bind_changed_power
+        power_binding=bind_changed_power(source,target,aobj,policy,outline,layer,roots,ao,bo,local,items,objects,net[0],step)
+        require(bool(power_binding['power_corridor_proof']),'no proved authorized power corridor')
     # An additional one-coordinate drift veto, NOT a substitute for the area,
     # clearance, feature, graph or source tests. Finite sagitta and annulus
     # uncertainty are INCLUDED in these before/after outer and inner envelopes.
@@ -189,4 +197,4 @@ def prove(layer,local,items,aobj,policy,model,outline,source,target,before,after
         require(after_hi.difference(local).difference(before_lo.buffer(step*.999,quad_segs=16)).is_empty,'real remote edge moved beyond 1 Gerber step')
     require(sha(raw_before)==pre['gerber_sha256'] and sha(raw_after)==post['gerber_sha256'],'raw capture changed during proof')
     if derivatives:require([sha(before),sha(after)]==[d['derived_gerber_sha256'] for d in derivatives],'derived capture changed during proof')
-    return dict(**metrics,roundoff_reserve_mm2=5e-7,coordinate_step_mm=step,derivatives=derivatives,required_copper_clearance_mm=clear,required_edge_clearance_mm=edge,exact_edge_lower_mm=str(exact_bound),net_roots=len(roots[0]),owned_anchors=len(anchors),level='precision-bounded finish CAM delta only; not manufacturing acceptance')
+    return dict(**metrics,roundoff_reserve_mm2=5e-7,coordinate_step_mm=step,derivatives=derivatives,required_copper_clearance_mm=clear,required_edge_clearance_mm=edge,exact_edge_lower_mm=str(exact_bound),net_roots=len(roots[0]),owned_anchors=len(anchors),power_repour_binding=power_binding,level='precision-bounded finish CAM delta only; not manufacturing acceptance')
