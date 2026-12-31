@@ -179,6 +179,11 @@ def produce(index,legacy,legacy_proof,folder,payload46,tool,policy,*,opened_copy
         result.update(status='complete',physical=physical)
     except Exception as e:result['hold_reason']=str(e)
     write_new(folder/'precision-cam-evidence.json',result)
+    if result['status']=='complete':
+        from local_stage_progress import checkpoint
+        checkpoint('native-precise',(result['raw_receipt'],result['raw_receipt_sha256']),
+                   (result['review_archive'],result['derived_archive_sha256']),
+                   (folder/'precision-cam-evidence.json',fsha(folder/'precision-cam-evidence.json')))
     return result
 def pair_side(meta):
     r=bound47(meta)

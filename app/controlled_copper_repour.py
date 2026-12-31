@@ -359,6 +359,8 @@ def prove_stability(a,b,policy):
         require(owned_cam(q['index'],q['legacy'],q['receipt'],raw,r,rr,m['derived_dir'],m['derivation_receipt_sha256'],policy,require_same_session=True)==m['physical'],
                 'actual same-revision dual CAM evidence changed')
         side.append(m)
+        from local_stage_progress import checkpoint
+        checkpoint('controlled-side',(rr,m['raw_receipt_sha256']),(m['review_archive'],m['derived_archive_sha256']))
     require(a['index']!=b['index'] and a['folder']!=b['folder'],'controlled rebuild cannot reuse an actual capture')
     board0=inspect_project(a['index'])[2];board1=inspect_project(b['index'])[2]
     fa,ia,ha=snapshot(board0);fb,ib,hb=snapshot(board1)
@@ -429,6 +431,7 @@ def prove_stability(a,b,policy):
                                 required_foreign_clearance_mm=clear,protected_loss_mm2=loss,root_count=len(roots[0]),physical_anchors=len(anchors),
                                 native_geometry_pairing=pairing,all_actual_changed_atoms=len(change),
                                 changed_owners=dict(Counter(k[1] for k in change)),power=power)
+            checkpoint('controlled-layer-'+str(l),*((m['review_archive'],m['derived_archive_sha256']) for m in side))
     require(all(binding(q['index'])==q['files'] and sha(m['review_archive'])==m['derived_archive_sha256'] for q,m in zip((a,b),side)),'controlled evidence changed')
     return dict(proof_kind='controlled genuine same-ID saved-state repour; NOT exact/idempotent manufacturing artwork',
                 raw_legacy_command_comparison=legacy,derived_fs46_command_comparison=precise,independent_actual_layers=report,

@@ -272,6 +272,9 @@ def run(index:Path,context:dict)->dict:
         for name in ('teardrop_review','silk_review','board_preflight','composition','opening_view'):
             args=('--ref','GND','--layer','2','--signal','1') if name=='composition' else ()
             evidence[name]=script(root,name,board,*args)
+            if isinstance(evidence[name].get('result'),dict):
+                from local_stage_progress import checkpoint
+                checkpoint('finish-script-'+name,(board,evidence['pcb_sha256']))
             if 'error' in evidence[name]:issues.append(name+': '+evidence[name]['error'])
             elif evidence[name]['exit']!=0:issues.append(name+' has review findings or unsupported scope')
         inv=inventory(board,root);evidence['teardrop_candidates']=inv
@@ -343,6 +346,8 @@ def run(index:Path,context:dict)->dict:
                 silk['mask_sha256']=sha(cam)
                 evidence['silk_candidate']=silk
                 silk_index=Path(silk['candidate_index'])
+                from local_stage_progress import checkpoint,active
+                if active():checkpoint('native-silk-candidate',(inspect_project(silk_index)[2],silk['candidate_pcb_sha256']))
                 evidence['teardrop_attempts']=[]
                 class NativeTearFailure(ValueError):
                     def __init__(self,message,ids=()):
@@ -388,6 +393,9 @@ def run(index:Path,context:dict)->dict:
                     if tears.get('exit')!=0 or tears.get('result',{}).get('cam_checked',0)<len(items):
                         raise ValueError('native TEARDROP actual manufacturing coverage not demonstrated')
                     attempt['verified_physical_subset']=True
+                    from local_stage_progress import checkpoint,active
+                    if active():checkpoint('finish-physical-legend',(ac,receipt['gerber_sha256']),
+                                           (artifact/'capture-receipt.json',sha(artifact/'capture-receipt.json')))
                     return w,wb,wboard,receipt,artifact,comparison,after,tears
                 selected=None;remaining=list(planned)
                 if planned:

@@ -148,6 +148,9 @@ def native_export(index,files,board,pages,stage,*,precision_policy=None):
     receipt=dict(start_utc=start,end_utc=utc(),design_files=files,pcb_sha256=sha(board),gerber_sha256=sha(cam),netlists_sha256=sha(root/'native-netlists.json'),drc_sha256=sha(root/'native-drc.json'),pad_map_sha256=sha(root/'native-component-pad-map.json'),component_count=len(padmap),pad_count=sum(len(q['pads']) for q in padmap),flylines=nfly,gerber_members=names,scope='fresh offline native export, no independent release decision')
     write_new(root/'capture-receipt.json',receipt)
     if precision_policy is not None:
+        from local_stage_progress import checkpoint
+        checkpoint('native-capture',(cam,receipt['gerber_sha256']),
+                   (root/'capture-receipt.json',sha(root/'capture-receipt.json')))
         from full_skill_precision_cam import produce
         report['precision_cam']=produce(index,cam,receipt,root,payload46,tool,precision_policy,opened_copy=copy,official_doc=root/'official-getGerberFile-doc.json')
     return cam,report,receipt,root
@@ -704,6 +707,8 @@ def run(index:Path,context:dict)->dict:
                     from full_skill_precision_cam import bound47
                     bound47(precision)
                     evidence['fs46_physical_faces']=faces
+                    from local_stage_progress import checkpoint,active
+                    if active():checkpoint('release-fs46-faces',*((row['path'],row['sha256']) for row in faces.values()))
                 except Exception as err:issues.append('fresh precise physical face evidence incomplete: '+str(err))
         if not report['summary']['clean'] or report['flylines']!=0 or report['pad_map_errors']:issues.append('detailed native ERC/DRC, reopen or full dual netlist check not clean')
         names=receipt['gerber_members']; ext={Path(n).suffix.upper() for n in names}
@@ -715,6 +720,9 @@ def run(index:Path,context:dict)->dict:
         if not drills:issues.append('drill data not identified')
         for name,args in [('teardrop_review',(board,cam)),('board_preflight',(board,'--gerber',cam)),('silk_review',(board,'--cam',cam))]:
             evidence[name]=script(root,name,*args)
+            if isinstance(evidence[name].get('result'),dict):
+                from local_stage_progress import checkpoint,active
+                if active():checkpoint('release-script-'+name,(board,receipt['pcb_sha256']),(cam,receipt['gerber_sha256']))
             if evidence[name].get('exit')!=0:issues.append(name+' reports candidates or unsupported geometry')
         try:
             evidence['both_side_legend']=both_side_legend(cam,root)
@@ -724,10 +732,17 @@ def run(index:Path,context:dict)->dict:
             ml=milled_legend(board,cam,root)
             if ml:evidence['milled_legend']=ml
         except Exception as exc:issues.append('actual milled-opening legend review unresolved: '+str(exc))
-        try:evidence['gerber_physical_faces']=cam_face_preview(cam,root,evidence_dir)
+        try:
+            evidence['gerber_physical_faces']=cam_face_preview(cam,root,evidence_dir)
+            if set(evidence['gerber_physical_faces'])=={'top','bottom'}:
+                from local_stage_progress import checkpoint,active
+                if active():checkpoint('release-legacy-faces',*((row['path'],row['sha256']) for row in evidence['gerber_physical_faces'].values()))
         except Exception as exc:issues.append('actual Gerber face preview blocked: '+str(exc))
         try:
             evidence['cam_connectivity']=cam_connectivity(board,cam,json.loads((evidence_dir/'native-component-pad-map.json').read_text('utf8')),root)
+            from local_stage_progress import checkpoint,active
+            if active():checkpoint('release-physical-graph',(cam,receipt['gerber_sha256']),
+                                   (evidence_dir/'native-component-pad-map.json',receipt['pad_map_sha256']))
             if evidence['cam_connectivity']['issues']:issues.append('actual CAM copper/drill graph findings')
         except Exception as exc:
             if 'G85' not in str(exc):

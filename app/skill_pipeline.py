@@ -523,7 +523,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof')
+    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','local_stage_progress','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
@@ -869,7 +869,12 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                     try:
                         for k in env_keys:os.environ[k]=str(scratch)
                         tempfile.tempdir=str(scratch)
-                        result=importlib.import_module(module).run(staged,context)
+                        if dot is not None and key in ('copper','finish','release') and precision_scope['status']=='selected':
+                            from local_stage_progress import owner_scope
+                            with owner_scope(dot,key,'stage',stage_dir,staged,current_binding,precision_scope,context['precision_cam_stage_binding']):
+                                result=importlib.import_module(module).run(staged,context)
+                        else:
+                            result=importlib.import_module(module).run(staged,context)
                     finally:
                         tempfile.tempdir=old_temp
                         for k,v in old_env.items():
@@ -911,9 +916,15 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                     unchanged()
                     must(binding(current)==current_binding,"阶段改写前序候选")
                     if status=="passed" or ((diagnostic or policy.get("route_engine")=="local" or dot is not None) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
-                        evidence_gate(key,evidence,candidate,board,files,current_binding,
-                                      precision_scope=precision_scope if key=="copper" else None,
-                                      precision_stage_binding=context.get("precision_cam_stage_binding") if key=="copper" else None)
+                        if dot is not None and key=='copper' and precision_scope['status']=='selected':
+                            from local_stage_progress import owner_scope
+                            with owner_scope(dot,key,'evidence',stage_dir,staged,current_binding,precision_scope,context['precision_cam_stage_binding']):
+                                evidence_gate(key,evidence,candidate,board,files,current_binding,
+                                              precision_scope=precision_scope,precision_stage_binding=context['precision_cam_stage_binding'])
+                        else:
+                            evidence_gate(key,evidence,candidate,board,files,current_binding,
+                                          precision_scope=precision_scope if key=="copper" else None,
+                                          precision_stage_binding=context.get("precision_cam_stage_binding") if key=="copper" else None)
                     if status=="passed":
                         if key=="route":
                             must(any(t=="LINE" and o and o.get("netName") for t,i,o in records(board,"PCB")),"全局布线没有实际LINE")
@@ -929,14 +940,22 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                             must(pours and active==pours,"铺铜定义与渲染缓存需逐ID关联，孤立旧缓存不能通过")
                         elif key=="release":
                             # Independent final strict native gate; no cached authority receipt.
-                            final=native_run(candidate,pcb_scope=True,netlist_authority=True)
-                            proof=require_pair(index,candidate,baseline,final,original_source=original)
-                            checks=require_candidate_drc(final)
-                            must(validate(board)["passed"],"最终原生格式验证失败")
-                            unchanged()
-                            must(binding(candidate)==files,"最终候选在制造验收后改变")
-                            dump(stage_dir/"native-final.json",final)
-                            evidence=dict(evidence,native_final=str(stage_dir/"native-final.json"),native_checks=checks)
+                            from contextlib import nullcontext
+                            owner=nullcontext()
+                            if dot is not None and precision_scope['status']=='selected':
+                                from local_stage_progress import owner_scope
+                                owner=owner_scope(dot,key,'final-native',stage_dir,staged,current_binding,precision_scope,context['precision_cam_stage_binding'])
+                            with owner:
+                                final=native_run(candidate,pcb_scope=True,netlist_authority=True)
+                                proof=require_pair(index,candidate,baseline,final,original_source=original)
+                                checks=require_candidate_drc(final)
+                                must(validate(board)["passed"],"最终原生格式验证失败")
+                                unchanged()
+                                must(binding(candidate)==files,"最终候选在制造验收后改变")
+                                dump(stage_dir/"native-final.json",final)
+                                evidence=dict(evidence,native_final=str(stage_dir/"native-final.json"),native_checks=checks)
+                                from local_stage_progress import checkpoint,active
+                                if active():checkpoint('release-native-final',(stage_dir/"native-final.json",file_sha(stage_dir/"native-final.json")))
                         if key=="release":
                             # Digital manufacturing evidence is not first-article / user signoff.
                             must(not issues,"独立制造验收存在未解决问题")

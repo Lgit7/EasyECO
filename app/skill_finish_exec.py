@@ -435,6 +435,11 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
             if missing>.01 or gain<.001 or abs(gain-it['expected_add_mm2'])>.003:
                 raise ValueError('native/cam teardrop mismatch '+it['id'])
             out.append(dict(id=it['id'],body=it['body'],actual_added_mm2=gain,candidate_contact=it['candidate_contact'],uncovered_fraction=missing))
+        from local_stage_progress import checkpoint,active
+        if active():
+            capture_binding(target,after_cam,after_proof)
+            receipt_path=Path(after_cam).parent/'capture-receipt.json'
+            checkpoint('finish-layer-'+str(l),(after_cam,after_proof['gerber_sha256']),(receipt_path,sha(receipt_path)))
     if len(out)!=len(items):raise ValueError('manufacturing contact coverage mismatch')
     # Do not label data obtained from a previously bound snapshot with a
     # different final archive SHA if either archive or project has changed.

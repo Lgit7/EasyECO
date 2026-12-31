@@ -158,6 +158,8 @@ def capture_side(index,stage,policy,capability,row):
          "fresh same-revision dual capture authority changed")
     capture_binding(idx,raw,raw_receipt)
     need(binding(idx)==files,"candidate changed during export")
+    from local_stage_progress import checkpoint,active
+    if active():checkpoint('reopened-side',(cam,receipt['gerber_sha256']),(meta['raw_receipt'],meta['raw_receipt_sha256']))
     netlists=json.loads((Path(folder)/'native-netlists.json').read_bytes())
     return dict(index=idx,files=files,board=board,legacy=Path(cam),raw=raw,receipt=receipt,raw_receipt=raw_receipt,
                 meta=meta,report=report,layout_netlist=netlists['layout'],folder=Path(folder))
@@ -172,6 +174,11 @@ def prove_against_routed(side,origin,baseline_cam,baseline_binding,policy,power_
         row[field]=result
         check_graph(result)
         need(len(result['after'].get('power_regions',[]))==len(power_proof),"missing actual power proof")
+        from local_stage_progress import checkpoint,active
+        if active():
+            need(binding(side['index'])==side['files'] and binding(origin)==baseline_binding['design_files'],"routed evidence changed")
+            checkpoint('routed-legacy' if field=='legacy_graph' else 'routed-precise',
+                       (cam,receipt['gerber_sha256']),(Path(cam).parent/'capture-receipt.json',fsha(Path(cam).parent/'capture-receipt.json')))
     need(binding(origin)==baseline_binding['design_files'],"routed design changed during CAM checks")
 
 def stabilize(first,stage,policy,capability,origin,baseline_cam,baseline_binding,
@@ -213,6 +220,8 @@ def stabilize(first,stage,policy,capability,origin,baseline_cam,baseline_binding
          "official repour changed definitions, route, rules, board, terminal or non-cache objects")
     record.update(native_defined_pours=len(ids),first_cache_sha256=cache_hash,second_cache_sha256=cache_hash2,
                   native_cache_records_equal=cache_hash==cache_hash2,protected_noncache_records_equal=True)
+    from local_stage_progress import checkpoint,active
+    if active():checkpoint('native-rebuild-saved',(board,fsha(board)))
     b=capture_side(target,stage,policy,capability,post)
     need(b['files']==files and a['folder']!=b['folder'],"second actual capture is not independent")
     prove_against_routed(b,origin,baseline_cam,baseline_binding,policy,power_proof,keepouts,post)
@@ -248,6 +257,8 @@ def stabilize(first,stage,policy,capability,origin,baseline_cam,baseline_binding
     record.update(status='complete',physical_cam_equivalent=exact,exact_legacy_and_precise_manufacturing_equivalence=exact,
                   final_candidate_binding=files,final_legacy_alias=final,manufacturing_approval=False)
     if not exact:record['controlled_same_root_repour_verified']=True
+    if active():checkpoint('stable-candidate',(stage/'after-copper.zip',final['sha256']),
+                           (b['meta']['raw_receipt'],b['meta']['raw_receipt_sha256']))
     return target,files,final,post['legacy_graph'],b['report'],b['layout_netlist']
 
 
@@ -370,7 +381,12 @@ def verify_evidence(evidence,candidate,files,*,stage_directory=None):
          st.get('manufacturing_approval') is False and st.get('final_candidate_binding')==files and
          st.get('protected_noncache_records_equal') is True,"missing one-time actual stable evidence")
     a=verify_side(st['first'],stage/'CopperCandidate'/idx.name,stage)
+    from local_stage_progress import checkpoint,active
+    if active():checkpoint('saved-side-a',(a['legacy'],a['receipt']['gerber_sha256']),
+                           (a['meta']['raw_receipt'],a['meta']['raw_receipt_sha256']))
     b=verify_side(st['second'],idx,stage)
+    if active():checkpoint('saved-side-b',(b['legacy'],b['receipt']['gerber_sha256']),
+                           (b['meta']['raw_receipt'],b['meta']['raw_receipt_sha256']))
     need(a['folder']!=b['folder'] and a['index']!=b['index'] and b['files']==files and b['receipt']['design_files']==files,
          "first/second actual captures reused or different final revision")
     first_receipt=st.get('first_creation_legacy',{})
@@ -442,4 +458,6 @@ def verify_evidence(evidence,candidate,files,*,stage_directory=None):
          "selected second native DRC/flyline/netlist receipt differs")
     need(binding(a['index'])==a['files'] and binding(idx)==files and fsha(final)==b['receipt']['gerber_sha256'],
          "saved first/final authority changed during recheck")
+    if active():checkpoint('stable-recheck',(final,b['receipt']['gerber_sha256']),
+                           (b['meta']['raw_receipt'],b['meta']['raw_receipt_sha256']))
     return True

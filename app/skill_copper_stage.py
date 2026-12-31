@@ -925,6 +925,8 @@ def _run(index,context,trial=False,subset=None):
   if selected_precision:
    if not diagnostic_safe or empty_pending is not None or not isinstance(b.get("rats"),dict) or b["rats"].get("total")!=0 or b["rats"].get("items")!=[] or b["rats"].get("hasMore") is not False:
     raise ValueError("selected precision initial create has no clean native graph/DRC/flyline evidence for one rebuild")
+   from local_stage_progress import checkpoint
+   checkpoint('initial-cam',(post_cam,ev["post_gerber"]["sha256"]),(baseline_cam,ev["pre_gerber"]["sha256"]))
    from copper_initial_stability import stabilize
    stable=ev["initial_copper_stability"]=dict(first_creation_native_drc=ev["post_drc"],
        first_creation_native_netlist=ev["post_native_netlist"],first_creation_ratlines=ev["post_ratlines"],
