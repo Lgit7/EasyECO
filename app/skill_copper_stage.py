@@ -53,6 +53,17 @@ if(__CLI__.args.action!=='inspect'){
 return {before,after:before,manufacture:await format(),drc:await eda.pcb_Drc.checkDetailed({includeGroups:true}),rats:await doc.getRatlines(),netlist:await eda.pcb_Net.getNetlist('JLCEDA')};
 """
 def sha(b):return hashlib.sha256(b).hexdigest()
+def _invoke_copper(sid, a):
+ # Only this package's fixed typed EDA program is executable. The payload remains
+ # JSON data even if a name contains quotes, escapes or JavaScript-like text.
+ payload=json.dumps(a,allow_nan=False)
+ def overflow_source():
+  data="const __easyeco_copper_args = JSON.parse("+json.dumps(payload,ensure_ascii=True)+");\n"
+  return data+JS.replace("__CLI__.args","__easyeco_copper_args")
+ return cli("invoke","--session",sid,"--timeout","120000","--args",payload,"--code",JS,
+            overflow_source=overflow_source)
+
+
 def invoke(index,action,regions=(),keepouts=()):
  idx,_,board,_=inspect_project(index)
  s=cli("open","--path",str(idx),"--mode","offline","--headless")
@@ -62,7 +73,7 @@ def invoke(index,action,regions=(),keepouts=()):
    raise ValueError("unexpected native session")
   a=dict(board=uuid(board,"PCB"),action=action,regions=regions,keepouts=keepouts)
   # use native typed API in the isolated offline opened copy, no GUI and no debug JS
-  return cli("invoke","--session",sid,"--timeout","120000","--args",json.dumps(a),"--code",JS)
+  return _invoke_copper(sid,a)
  finally:cli("session","close","--session",sid)
 
 def geom_commands(cmds,*,board_outline=False):

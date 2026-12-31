@@ -5,6 +5,7 @@ from pathlib import Path
 from output_paths import copy_project
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from native import decode, read
@@ -34,12 +35,29 @@ return {sch,pcb,source,layout};
 """
 
 
-def cli(*args):
+def _win_command_units(cmd):
+    # CreateProcessW counts UTF-16 code units including the final NUL.
+    return len(subprocess.list2cmdline(cmd).encode("utf-16-le")) // 2 + 1
+
+
+def cli(*args, overflow_source=None):
     exe = shutil.which("lceda-pro")
     if not exe:
         raise OSError("lceda-pro missing")
+    cmd = [exe, *args]
+    options = {}
+    if (overflow_source is not None and sys.platform == "win32"
+            and _win_command_units(cmd) > 32767):
+        if (len(args) < 5 or args[0] != "invoke" or args[-4] != "--args"
+                or args[-2] != "--code"):
+            raise ValueError("unexpected native stdin invocation")
+        # One native invocation, never retry a timed-out or partially executed edit.
+        cmd = [*cmd[:-4], "--code-file", "-"]
+        if _win_command_units(cmd) > 32767:
+            raise ValueError("native invocation still exceeds the Windows command limit")
+        options["input"] = overflow_source().encode("utf-8")
     try:
-        proc = subprocess.run([exe, *args], capture_output=True, timeout=150)
+        proc = subprocess.run(cmd, capture_output=True, timeout=150, **options)
     except subprocess.TimeoutExpired as exc:
         raise OSError("native check timeout") from exc
     response = json.loads(proc.stdout)
