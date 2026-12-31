@@ -33,44 +33,87 @@ def infer(m):
         key=(n,tuple(sorted(((a,aa),(b,bb)))))
         if key in seen:return
         seen.add(key);pairs.append(dict(net=n,**{'from':[a,aa],'to':[b,bb]},role=role,weight=weight,mandatory=mandatory))
+    from power_device_roles import PROFILE,is_supported,synchronous_pin_roles
     for u in sorted(parts):
         un=ns(u); ug=sorted(un&grounds)
         pins=parts[u]['pins']
-        # Structural candidate requires an IC-like multi-terminal vertex and ground.
-        if not re.fullmatch(r'(U|IC)\d+',u,re.I) or len(pins)<5 or len(un)<4 or len(ug)!=1:continue
-        g=ug[0]
-        opts=[]
-        for l in sorted(r for r in parts if ind(r)):
-            for sw in sorted(ns(l)&un-grounds):
+        # For the manufacturer's exact verified family, never fall through
+        # to the asynchronous guess if the source terminal role / graph fails.
+        entries=circuit.get(u,[])
+        synchronous=any(is_supported(e.get('attributes',{}).get('Manufacturer Part')) for e in entries)
+        rolepins=None
+        if synchronous:
+            proof=synchronous_pin_roles(entries,pins,grounds,known)
+            def blocked(why,count=0):
+                blockers.append(dict(kind='engineering_blocker',message='synchronous buck graph: '+why,refs=[u],nets=sorted(un),matches=count))
+            if not proof:
+                blocked('missing or contradictory manufacturer pin-role / declared return evidence');continue
+            rolepins,nn=proof
+            g,vin,sw,bs,fb,en=[nn[r] for r in ('GND','IN','LX','BS','FB','EN')]
+            def two(r,a,b):
+                pp=parts[r]['pins'];return len(pp)==2 and a!=b and set(pp.values())=={a,b}
+            ic=[c for c in caps if two(c,vin,g)]
+            boots=[c for c in caps if two(c,sw,bs)]
+            inds=[];lx_inductors=[r for r in parts if ind(r) and sw in ns(r)]
+            for l in sorted(lx_inductors):
+                if sw not in ns(l):continue
                 out=next(iter(ns(l)-{sw}),None)
-                oc=[c for c in caps if connects(c,out,g)]
-                if not oc or out in grounds or out in un:continue
-                diode=[r for r in parts if r not in (u,l) and not cap(r) and not res(r) and connects(r,sw,g) and len(parts[r]['pins'])==2 and (r.upper().startswith('D') or re.search(r'^(SS|MBR|B|SR)\d',mpn(r),re.I))]
-                boot=[(c,b) for c in caps for b in sorted(ns(c)-{sw}) if b in un and b not in grounds and b!=sw and connects(c,sw,b)]
-                vin=[(n,[c for c in caps if connects(c,n,g)]) for n in sorted(un-{sw,out,g})]
-                vin=[(n,cs) for n,cs in vin if cs]
-                fb=[]
-                for n in sorted(un-{sw,out,g}):
-                    for hi in resistors:
-                        if not connects(hi,n,out):continue
-                        for lo in resistors:
-                            if connects(lo,n,g):fb.append((n,hi,lo))
-                if len(diode)==len(boot)==len(vin)==len(fb)==1:opts.append((l,sw,out,g,oc,diode[0],boot[0],vin[0],fb[0]))
-        looks_switch=any(ind(r) and bool(ns(r)&un-grounds) for r in parts)
-        if len(opts)!=1:
-            if looks_switch and (opts or re.search(r'TPS5450|LM2596|LM267|MP15|XL15',mpn(u),re.I)):
-                blockers.append({'kind':'engineering_blocker','message':'ambiguous/incomplete buck graph; do not guess switch, feedback or capacitor role','refs':[u],'nets':sorted(un),'matches':len(opts)})
-            continue
+                if out is not None and out not in un and out not in grounds and two(l,sw,out):
+                    oc=[c for c in caps if two(c,out,g)]
+                    hi=[r for r in resistors if two(r,fb,out)]
+                    lo=[r for r in resistors if two(r,fb,g)]
+                    if oc and len(hi)==len(lo)==1:inds.append((l,out,oc,hi[0],lo[0]))
+            # An unexplained extra SW-to-ground two-terminal device is not
+            # assumed to be a safe optional rectifier/TVS/snubber.
+            conflicting=[r for r in parts if r!=u and two(r,sw,g)]
+            if not ic or len(boots)!=1 or len(lx_inductors)!=1 or len(inds)!=1 or conflicting:
+                blocked('incomplete or ambiguous exact input/bootstrap/inductor/feedback/return graph',len(inds));continue
+            l,out,oc,hi,lo=inds[0]
+            # Scope: one internal synchronous controller, one bootstrap
+            # capacitor and one inductor. Do not hide an extra switched or
+            # bootstrap load behind an otherwise valid pair.
+            fb_extras=[r for r in parts if fb in ns(r) and r not in (u,hi,lo) and not (cap(r) and two(r,fb,out))]
+            if ({r for r in parts if sw in ns(r)}!={u,l,boots[0]} or
+                {r for r in parts if bs in ns(r)}!={u,boots[0]} or fb_extras):
+                blocked('unbound extra switching/bootstrap/feedback terminal');continue
+            opts=[(l,sw,out,g,oc,None,(boots[0],bs),(vin,ic),(fb,hi,lo))]
+        else:
+            # Structural candidate requires an IC-like multi-terminal vertex and ground.
+            if not re.fullmatch(r'(U|IC)\d+',u,re.I) or len(pins)<5 or len(un)<4 or len(ug)!=1:continue
+            g=ug[0]
+            opts=[]
+            for l in sorted(r for r in parts if ind(r)):
+                for sw in sorted(ns(l)&un-grounds):
+                    out=next(iter(ns(l)-{sw}),None)
+                    oc=[c for c in caps if connects(c,out,g)]
+                    if not oc or out in grounds or out in un:continue
+                    diode=[r for r in parts if r not in (u,l) and not cap(r) and not res(r) and connects(r,sw,g) and len(parts[r]['pins'])==2 and (r.upper().startswith('D') or re.search(r'^(SS|MBR|B|SR)\d',mpn(r),re.I))]
+                    boot=[(c,b) for c in caps for b in sorted(ns(c)-{sw}) if b in un and b not in grounds and b!=sw and connects(c,sw,b)]
+                    vin=[(n,[c for c in caps if connects(c,n,g)]) for n in sorted(un-{sw,out,g})]
+                    vin=[(n,cs) for n,cs in vin if cs]
+                    fb=[]
+                    for n in sorted(un-{sw,out,g}):
+                        for hi in resistors:
+                            if not connects(hi,n,out):continue
+                            for lo in resistors:
+                                if connects(lo,n,g):fb.append((n,hi,lo))
+                    if len(diode)==len(boot)==len(vin)==len(fb)==1:opts.append((l,sw,out,g,oc,diode[0],boot[0],vin[0],fb[0]))
+            looks_switch=any(ind(r) and bool(ns(r)&un-grounds) for r in parts)
+            if len(opts)!=1:
+                if looks_switch and (opts or re.search(r'TPS5450|LM2596|LM267|MP15|XL15',mpn(u),re.I)):
+                    blockers.append({'kind':'engineering_blocker','message':'ambiguous/incomplete buck graph; do not guess switch, feedback or capacitor role','refs':[u],'nets':sorted(un),'matches':len(opts)})
+                continue
         l,sw,out,g,oc,d,(boot,bs),(vin,ic),(fb,hi,lo)=opts[0]
         ic=sorted(ic,key=lambda r:(size(r),r));oc=sorted(oc,key=lambda r:(size(r),r))
         # For the HF loop use the smallest physical input capacitor as a geometry
         # candidate only, not proof of its effective capacitance/ESR.
         hf=ic[0];of=oc[0]
         pair(u,hf,vin,'input_hf_supply',12);pair(u,hf,g,'input_hf_return',12)
-        pair(u,d,sw,'switch_catch',12);pair(u,d,g,'catch_return',12)
+        if not synchronous:
+            pair(u,d,sw,'switch_catch',12);pair(u,d,g,'catch_return',12)
         pair(u,boot,bs,'bootstrap',12);pair(u,boot,sw,'bootstrap_switch',12)
         pair(u,l,sw,'switch_inductor',10)
-        pair(l,of,out,'output_hf_supply',8);pair(d,of,g,'output_hf_return',8)
+        pair(l,of,out,'output_hf_supply',8);pair(u if synchronous else d,of,g,'output_hf_return',8)
         pair(u,hi,fb,'feedback_upper',10);pair(hi,lo,fb,'feedback_divider',10);pair(u,lo,g,'feedback_return',9)
         pair(hi,of,out,'feedback_pickoff',6,False)
         for c in ic[1:]:
@@ -84,11 +127,20 @@ def infer(m):
             n=next(iter(ns(r)-{vin}),None)
             if n and n not in grounds and any(q.upper().startswith(('CN','DC','J','CON')) and n in ns(q) for q in parts):
                 upstream.append(r);pair(r,hf,vin,'input_protection_to_filter',4,False)
-        refs=[u,hf,d,boot,l,of,hi,lo]+ic[1:]+oc[1:]+upstream
+        enable=[]
+        if synchronous and en!=vin:
+            enable=[r for r in resistors if two(r,en,vin) or two(r,en,g)]
+            for r in enable:pair(u,r,en,'enable_bias',4,False)
+        refs=[u,hf]+([] if synchronous else [d])+[boot,l,of,hi,lo]+ic[1:]+oc[1:]+upstream+enable
         refs=list(dict.fromkeys(refs));power_refs.update(refs)
-        stage=dict(kind='buck_graph',controller=u,controller_mpn=mpn(u),inductor=l,inductor_mpn=mpn(l),catch_diode=d,catch_mpn=mpn(d),input_net=vin,switch_net=sw,bootstrap_net=bs,output_net=out,feedback_net=fb,ground_net=g,input_caps=ic,input_hf_candidate=hf,output_caps=oc,output_hf_candidate=of,bootstrap=boot,feedback_resistors=[hi,lo],input_protection=upstream,refs=refs,role_evidence='actual shared PCB pins and matching circuit graph; electrical device details remain to be verified')
+        stage=dict(kind='buck_graph',controller=u,controller_mpn=mpn(u),inductor=l,inductor_mpn=mpn(l),catch_diode=d,catch_mpn=None if synchronous else mpn(d),input_net=vin,switch_net=sw,bootstrap_net=bs,output_net=out,feedback_net=fb,ground_net=g,input_caps=ic,input_hf_candidate=hf,output_caps=oc,output_hf_candidate=of,bootstrap=boot,feedback_resistors=[hi,lo],input_protection=upstream,refs=refs,role_evidence='actual shared PCB pins and matching circuit graph; electrical device details remain to be verified')
+        if synchronous:
+            stage.update(rectifier_mode='synchronous_internal',controller_pin_roles=rolepins,enable_net=en,
+                         enable_bias=enable,manufacturer_pinout_evidence={k:PROFILE[k] for k in
+                         ('manufacturer_product','manufacturer_datasheet','pinout_locator')},
+                         role_evidence='exact device identity, native source-unit pin labels, manufacturer pin table and actual shared PCB topology; no operating rating claimed')
         stages.append(stage)
-        roles.update({u:'switch_controller',l:'power_inductor',d:'catch_diode',boot:'bootstrap',hi:'feedback_upper',lo:'feedback_lower',**{r:'input_cap' for r in ic},**{r:'output_cap' for r in oc}})
+        roles.update({u:'switch_controller',l:'power_inductor',**({d:'catch_diode'} if not synchronous else {}),boot:'bootstrap',hi:'feedback_upper',lo:'feedback_lower',**{r:'input_cap' for r in ic},**{r:'output_cap' for r in oc}})
         # No arbitrary net merger: independent rails remain separate.
         if not mpn(l) or re.fullmatch(r'[\d.]+\s*[uµm]?H',mpn(l),re.I):caution.append({'kind':'evidence_blocker','message':'inductor exact MPN/shielding/keepout evidence missing; do not assert magnetic clearance','refs':[l],'nets':[sw,out]})
     for u in sorted(parts):
@@ -111,7 +163,16 @@ def infer(m):
         for c in oc:
             pair(u,c,out,'ldo_output_supply',6);pair(u,c,g,'ldo_output_return',6)
         stages.append(dict(kind='ldo_graph',controller=u,controller_mpn=mpn(u),input_net=vin,output_net=out,ground_net=g,input_caps=ic,output_caps=oc,refs=[u]+ic+oc,role_evidence='same actual input/output/ground nets with repeated output pin; not datasheet validation'))
-        roles[u]='ldo';roles.update({r:'ldo_input_cap' for r in ic});roles.update({r:'ldo_output_cap' for r in oc})
+        # A known synchronous upstream output and downstream input on the
+        # exact same net/return can share a physical capacitor bank. Do not
+        # invent separate electrical domains or waive any existing loop test.
+        shared=[b for b in stages if b.get('rectifier_mode')=='synchronous_internal' and b['output_net']==vin and b['ground_net']==g]
+        shared_caps=set()
+        if len(shared)==1:
+            b=shared[0];shared_caps=set(b['output_caps'])&set(ic)
+            if shared_caps:
+                stages[-1]['shared_upstream_supply']={'controller':b['controller'],'net':vin,'ground':g,'refs':sorted(shared_caps)}
+        roles[u]='ldo';roles.update({r:'ldo_input_cap' for r in ic if r not in shared_caps});roles.update({r:'ldo_output_cap' for r in oc})
     for b in [s for s in stages if s['kind']=='buck_graph']:
         for l in [s for s in stages if s['kind']=='ldo_graph']:
             if b['output_net']!=l['input_net']:

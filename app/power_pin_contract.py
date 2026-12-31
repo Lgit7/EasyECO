@@ -28,6 +28,16 @@ def contract(m,rules):
     for s in ss:
         for key in ('input_caps','output_caps'):
             for r in s.get(key,()):own[r].add((s.get('controller'),key))
+    # Exact synchronous output-to-LDO input sharing is one rail and one
+    # capacitor bank, not ambiguous independent owners or a made-up net join.
+    shared={}
+    for s in ss:
+        if s.get('kind')!='ldo_graph' or not s.get('shared_upstream_supply'):continue
+        x=s['shared_upstream_supply'];up=[z for z in ss if z.get('rectifier_mode')=='synchronous_internal' and z.get('controller')==x['controller']]
+        if len(up)!=1 or up[0].get('output_net')!=x['net'] or s.get('input_net')!=x['net'] or up[0].get('ground_net')!=s.get('ground_net') or x['ground']!=s.get('ground_net'):continue
+        for r in sorted(set(x['refs'])&set(up[0]['output_caps'])&set(s['input_caps'])):
+            if own[r]=={(x['controller'],'output_caps'),(s['controller'],'input_caps')}:
+                shared[r]=(x['controller'],s['controller'],'output_caps')
     groups=[]
     for s in ss:
         if s.get('kind') not in ('buck_graph','ldo_graph') or not s.get('controller'):continue
@@ -40,7 +50,8 @@ def contract(m,rules):
             bins=defaultdict(list)
             for r in sorted(set(s.get(key,()))):
                 pins=parts.get(r,{}).get('pins',{})
-                if len(own[r])!=1 or not fp.get(r) or len(pins)!=2 or set(pins.values())!={net,ground}:continue
+                valid_owner=len(own[r])==1 or r in shared and (s['controller'],key)==(shared[r][0],shared[r][2])
+                if not valid_owner or not fp.get(r) or len(pins)!=2 or set(pins.values())!={net,ground}:continue
                 p=next(str(i) for i,n in pins.items() if n==net);ret=next(str(i) for i,n in pins.items() if n==ground)
                 if (r,p) not in anchors or not m.get('o',{}).get(r):continue
                 axes=[]
@@ -53,7 +64,11 @@ def contract(m,rules):
                 else:
                     bins[fp[r]].append(dict(ref=r,rail_pin=p,return_pin=ret,orientations=axes))
             for rr in bins.values():
-                if 2<=len(rr)<=6:groups.append(dict(owner=s['controller'],function=key,rail=net,ground=ground,layer=layer,members=rr))
+                if 2<=len(rr)<=6:
+                    group=dict(owner=s['controller'],function=key,rail=net,ground=ground,layer=layer,members=rr)
+                    peers=sorted({shared[v['ref']][1] for v in rr if v['ref'] in shared})
+                    if peers:group['shared_supply_consumers']=peers
+                    groups.append(group)
     if not groups:return None
     chains=[{k:p[k] for k in ('from','to','net','role','mandatory')} for p in g.get('pairs',()) if all(k in p for k in ('from','to','net','role','mandatory'))]
     return dict(scope='same-source pin and layer evidence; orientation advice is not an electrical or manufacturing verdict',

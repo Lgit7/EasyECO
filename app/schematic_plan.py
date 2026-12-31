@@ -75,6 +75,15 @@ def reference(index,parts):
             nodes.append((r,c["x"],c["y"],r in parts))
             sym=a.get("Symbol") or sch[r].get("unit_identity",{}).get("symbol")
             if sym not in symbols:continue
+            # Exact family pin roles are read from the native embedded source unit,
+            # never guessed from PCB coordinates, names of nets or a generic package.
+            from power_device_roles import is_supported,symbol_pin_names
+            if is_supported(a.get("Manufacturer Part")):
+                uid=sch[r].get("unit_identity",{})
+                if (uid.get("uid") and uid["uid"]==a.get("Unique ID") and uid.get("device") and
+                    uid["device"]==a.get("Device") and uid.get("symbol")==sym and uid.get("part")==c.get("partId")):
+                    labels=symbol_pin_names(page,sym,c["partId"])
+                    if labels is not None:circuit[r][-1]["native_symbol_pin_names"]=labels
             for poly,axis,tag in shapes[sym,c["partId"]]:
                 if tag=="PIN" and c.get("yAxisDirection")=="up" and axis in (None,"down"):
                     # Pin angle describes physical rotation and is not a coordinate sign.
