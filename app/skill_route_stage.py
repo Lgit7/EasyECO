@@ -14,7 +14,7 @@ from skill_plan import skills
 from pcb_visual import collect_visual
 from schematic_plan import reference
 from skill_router import engine
-from trace_finish import corners,chamfer
+from trace_finish import corners,chamfer,bind_pth_corner,_pad_at_xy
 sys.path.insert(0,str(APP.parent/'skills'/'pcb'/'scripts'/'routing'))
 import dsn_rewrite,ses_import,route_accept
 from shapely.geometry import Point,LineString,Polygon,box
@@ -69,6 +69,9 @@ def board_model(index,domain_policy=None):
                 physical_pin=atom["physical_pin"]
             ref=dict(net=n,des=r,num=physical_pin,layers=ls,pad_shape=shape,poly=[(a*MM,b*MM),(c*MM,b*MM),(c*MM,e*MM),(a*MM,e*MM)],center=(x*MM,y*MM),bbox=(a,b,c,e))
             if atom:ref.update(logical_num=logical_pin,physical_pad_uuid=pid,physical_atom_receipt=atom)
+            if not vis['omitted']:
+                proof=bind_pth_corner(ref,vis['footprint_bindings'][r],pid,pad)
+                if proof is not None:ref['pth_corner']=proof
             refs.append(ref)
     outlines=[o for _,t,i,o in doc.rows if t=='POLY' and o and o.get('polyType')=='BOARD_OUTLINE']
     if len(outlines)!=1 or outlines[0].get('layerId')!=11: raise ValueError('one rectangular outline required')
@@ -372,7 +375,7 @@ def metrics(m,p,tracks,vias,selected):
             region=box(*r['rect_mm'])
             if r['kind']=='keepout' and shape.intersects(region):bad_regions.append(dict(net=v['net'],kind='via',region=r))
             if r['kind']=='allowed_zone' and v['net'] in r['nets'] and not region.buffer(.00001).covers(shape):bad_regions.append(dict(net=v['net'],kind='via',region=r))
-    rangles=list(corners(tracks,vias));chain=[]
+    terminal_hits=[];rangles=list(corners(tracks,vias,pads,terminal_hits));chain=[]
     for pair in p['critical_pairs']:
         if pair['net'] in selected:chain.append(dict(pair,route_length_mm=pair_distance(tracks,vias,pads,pair['net'],pair['from'],pair['to'])))
     critical=[n for n in p['critical_nets'] if n in selected];critlen=sum(lengths[n] for n in critical);critvias=sum(counts[n] for n in critical)
@@ -391,17 +394,20 @@ def metrics(m,p,tracks,vias,selected):
     if 'max_detour_ratio' in p and any(a['length_over_mst'] is not None and a['length_over_mst']>p['max_detour_ratio'] for a in netstats.values()):errors.append('detour budget exceeded')
     if 'max_critical_length_mm' in p and critlen>p['max_critical_length_mm']:errors.append('critical length budget exceeded')
     if 'max_critical_vias' in p and critvias>p['max_critical_vias']:errors.append('critical via budget exceeded')
-    return dict(errors=errors,selected=selected,unconnected=fail,netstats=netstats,total_length_mm=sum(lengths.values()),critical_length_mm=critlen,critical_vias=critvias,critical_chains=chain,segments=len(tracks),vias=len(vias),short_segments=sum(short.values()),short_threshold_mm=.10,non45_segments=non45,right_angles=len(rangles),right_angle_records=rangles,gap_violations=gaps,clearance_violations=viol,min_clearance_mm=worst[0][0] if worst else None,worst_clearance_pairs=worst,edge_violations=bad_edges,layer_length_mm=dict(layerlength),layer_violations=bad_layers,region_violations=bad_regions,reference_plane='not created, not proven; bottom length is proxy only',pad_model='bounding rectangles; use native and CAM for actual geometry',connectivity=con)
+    return dict(errors=errors,selected=selected,unconnected=fail,netstats=netstats,total_length_mm=sum(lengths.values()),critical_length_mm=critlen,critical_vias=critvias,critical_chains=chain,segments=len(tracks),vias=len(vias),short_segments=sum(short.values()),short_threshold_mm=.10,non45_segments=non45,right_angles=len(rangles),right_angle_records=rangles,pth_terminal_turns=terminal_hits,gap_violations=gaps,clearance_violations=viol,min_clearance_mm=worst[0][0] if worst else None,worst_clearance_pairs=worst,edge_violations=bad_edges,layer_length_mm=dict(layerlength),layer_violations=bad_layers,region_violations=bad_regions,reference_plane='not created, not proven; bottom length is proxy only',pad_model='bounding rectangles; use native and CAM for actual geometry',connectivity=con)
 
-def collapse_micro_stubs(tracks,vias,protected=()):
+def collapse_micro_stubs(tracks,vias,protected=(),pads=()):
     """Remove only a numerically tiny right-angle stub; retain all contacts and revalidate."""
     protected=set(protected);fixes=[]
     for _ in range(50):
-        choice=next(((site,a,b) for site,a,b in corners(tracks,vias) if site[0] not in protected and min(a[4],b[4])<.001),None)
+        choice=next(((site,a,b) for site,a,b in corners(tracks,vias,pads) if site[0] not in protected and min(a[4],b[4])<.001),None)
         if choice is None:break
         (net,layer,_,_),a,b=choice;short=min((a,b),key=lambda r:r[4]);i=short[0];t=tracks[i]
         pa=(t['x1'],t['y1']);pb=(t['x2'],t['y2']);dist=math.dist(pa,pb)
         if not 0<dist<.001:break
+        # Never relocate or erase a physical pad endpoint at either end of
+        # a micro-stub. This conservative mutation guard grants no exemption.
+        if any(_pad_at_xy(pad,q) for pad in pads for q in (pa,pb)):break
         via_sites=[q for q in (pa,pb) if any(v['net']==net and math.dist(q,(v['x'],v['y']))<1e-6 for v in vias)]
         if len(via_sites)>1:break
         def degree(q):return sum(math.dist(q,(u[f'x{k}'],u[f'y{k}']))<1e-6 for j,u in enumerate(tracks) if j!=i and u['net']==net and u['layer']==layer for k in (1,2))
@@ -591,7 +597,7 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
                 tracks=tc+[t for t in combined if t['net'] not in crit];vias=vc+vv
             else:
                 tracks,vias=solver(m,p,ordered,folder);chamfer(tracks,vias,m['refs'],p['clearance_mil']*MM)
-            micro_fixes=collapse_micro_stubs(tracks,vias,crit if name.startswith('critical-first') else ())
+            micro_fixes=collapse_micro_stubs(tracks,vias,crit if name.startswith('critical-first') else (),m['refs'])
             if dot_authorized and (binding(m["idx"])!=m["files"] or sha(m["pcb"])!=dot_evidence["pcb_sha256"]):
                 raise ValueError("actual layout changed while executing Dot paths")
             idx,t,v=append_candidate(m,folder,tracks,vias)
