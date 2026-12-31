@@ -26,7 +26,7 @@ def endpoint(o,k): return tuple(float(o[k+a])*MM for a in ('X','Y'))
 
 _PROFILES=((.90,.18,1.8),(.78,.08,1.5),(.66,.08,1.2),(.54,.08,.9),(.45,.08,.7))
 
-def make_taper(center,other,target,width,target_kind,variant=0):
+def make_taper(center,other,target,width,target_kind,variant=0,*,max_length_mm=None):
     # Work in source mm. Require an actual wide cross section at the trace
     # endpoint. A narrow/offset/non-centre neck is a disposition, not assumed safe.
     if not isinstance(width,(int,float)) or not math.isfinite(width) or width<=0:
@@ -56,6 +56,9 @@ def make_taper(center,other,target,width,target_kind,variant=0):
     cross=target.intersection(LineString([pt(0),pt(d)]))
     extent=max((Point(*center).distance(Point(*xy)) for g in ([cross] if cross.geom_type=='LineString' else getattr(cross,'geoms',[])) if g.geom_type=='LineString' for xy in g.coords),default=0.)
     length=min(d*.85,extent+max(min_reach,width*reach_widths))
+    if max_length_mm is not None:
+        if type(max_length_mm) not in (int,float) or not 0<max_length_mm<d/2 or not math.isfinite(max_length_mm):raise ValueError("invalid paired-end cap")
+        length=min(length,max_length_mm)
     if length<=extent+.04 or length<=width*.7:raise ValueError('insufficient available straight neck')
     # True additive copper polygon with wide shoulder, not a marker or
     # replacement trace; native/CAM proof is still required.
@@ -117,7 +120,7 @@ def _target_objects(board,root):
         objects.append(obj);by[('via',i)].append(obj)
     return by,objects
 
-def _plan_profile(index,cam,policy,inventory,proof,variant=0):
+def _plan_profile(index,cam,policy,inventory,proof,variant=0,*,pair_caps=None):
     idx,files,board=capture_binding(index,cam,proof)
     model,outline=region_model(board)
     if set(model['copper_layers'])!={1,2}:raise ValueError('teardrop execution supports two copper layers; unresolved multilayer scope')
@@ -193,7 +196,13 @@ def _plan_profile(index,cam,policy,inventory,proof,variant=0):
                 if math.dist(center,target['center'])>.003:
                     off=offset_endpoint_witness(c,target,center)
                     c['offset_endpoint_mm']=off;entry['offset_endpoint_mm']=off
-            g=make_taper(center,z,target['target_geometry'],w,kind,variant)
+            cap=(pair_caps or {}).get(c['track'])
+            if cap is not None:
+                if kind!='PTH' or not target.get('supported') or math.dist(center,target['center'])>1e-8:
+                    raise ValueError('paired-end recovery requires exact PTH center')
+                others=[q for q in inventory['candidates'] if q.get('track')==c['track'] and q.get('target')!=c['target']]
+                if len(others)!=1 or math.dist(z,tuple(others[0]['end_mm']))>1e-8:raise ValueError('other planned contact is not actual opposite endpoint')
+            g=make_taper(center,z,target['target_geometry'],w,kind,variant,max_length_mm=cap)
             if not outline.buffer(-.3).covers(g):raise ValueError('board edge clearance')
             if any(g.intersects(x) for x in exclusion[l]):raise ValueError('keepout / NPTH intersection')
             root=[p for p in root_polys[l] if p.covers(Point(*center))]
@@ -265,6 +274,9 @@ def plan(index,cam,policy,inventory,proof):
                 or not compatible_shape(q,selected,clearance)):continue
             initial=dst['reason'];dst.update(src,initial_failure=initial,profile=i,profile_factors=list(_PROFILES[i]))
             selected.append(q);extra.append(q['id'])
+    from finish_paired_endpoint import recover
+    pair_audit=recover(index,cam,policy,inventory,proof,selected,first,_plan_profile,compatible_shape,_contact_key)
+    if pair_audit:first['opposing_end_joint_plans']=pair_audit
     first.update(counts=dict(Counter(x['decision'] for x in rows)),planned_by_class=dict(Counter(x['kind'] for x in selected)),
                  adaptive_ids=extra,profile_count=len(_PROFILES))
     return selected,first
