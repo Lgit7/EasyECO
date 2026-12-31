@@ -315,7 +315,7 @@ class FullSkillDot:
             "preflight":("matched_pins","baseline_errors","precision_cam_scope"),
             "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt","effective_power_width_policy","effective_copper_generation_guard"),
             "route":("attempts","selected","route_plan","layout_feedback","dot_review","effective_power_width_policy","effective_copper_generation_guard"),
-            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
+            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","ground_generation_grid","precision_cam_scope","precision_cam_stage_binding","precision_cam_required","initial_copper_stability","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
             "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight","precision_cam_required","precision_cam_before","precision_cam","precision_cam_scope","precision_cam_stage_binding","reference_projection_capture"),
             "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
         from precision_cam_scope import validate as validate_precision_scope,MODE
@@ -377,10 +377,25 @@ class FullSkillDot:
             evidence=release["evidence"];capture=evidence.get("native_capture",{})
             cam=evidence.get("cam_connectivity",{})
             if selected_precision:
+                copper=next((s for s in stages if s["stage"]=="copper"),None)
                 finish=next((s for s in stages if s["stage"]=="finish"),None)
+                ce=copper["evidence"] if copper else {}
+                st=ce.get("initial_copper_stability",{})
+                require(ce.get("precision_cam_scope")==precision_scope and ce.get("precision_cam_required")==MODE and
+                        bool(ce.get("ground_generation_grid")) and st.get("status")=="complete" and
+                        st.get("native_rebuild_attempts")==1 and
+                        ((st.get("physical_cam_equivalent") is True and st.get("exact_legacy_and_precise_manufacturing_equivalence") is True and not st.get("controlled_same_root_repour_verified")) or
+                         (st.get("physical_cam_equivalent") is False and st.get("exact_legacy_and_precise_manufacturing_equivalence") is False and st.get("controlled_same_root_repour_verified") is True)) and
+                        st.get("final_candidate_binding")==copper["output_binding"]==ce.get("candidate_binding") and
+                        st.get("final_legacy_alias")==ce.get("post_gerber") and
+                        all(st.get(which,{}).get("precision_cam",{}).get("physical",{}).get("capture_pair_authority")=="fresh same-session official dual export" for which in ("first","second")),
+                        "Dot audit cannot accept without exact one-time initial copper stability")
+                from copper_initial_stability import verify_evidence as verify_initial_copper_stability
+                verify_initial_copper_stability(ce,Path(copper["candidate"]),copper["output_binding"],
+                                                stage_directory=Path(stage_root)/"03-copper")
                 fe=finish["evidence"] if finish else {}
                 from precision_cam_scope import digest as precision_digest
-                for stage in (finish,release):
+                for stage in (copper,finish,release):
                     sb=stage["evidence"].get("precision_cam_stage_binding",{})
                     require(sb.get("scope_sha256")==precision_scope["scope_sha256"] and sb.get("effective_policy_sha256")==precision_scope["effective_policy_sha256"] and sb.get("candidate_binding_sha256")==precision_digest(stage["input_binding"]) and isinstance(sb.get("stage_policy_sha256"),str) and len(sb["stage_policy_sha256"])==64,"precision CAM stage policy or candidate binding changed")
                 require(fe.get("precision_cam_scope")==precision_scope==evidence.get("precision_cam_scope") and fe.get("precision_cam_required")==MODE==evidence.get("precision_cam_required") and fe.get("precision_cam_before",{}).get("status")=="complete" and fe.get("precision_cam",{}).get("status")=="complete" and fe.get("precision_cam_before",{}).get("physical",{}).get("capture_pair_authority")=="fresh same-session official dual export" and fe.get("precision_cam",{}).get("physical",{}).get("capture_pair_authority")=="fresh same-session official dual export" and fe.get("precision_cam_before",{}).get("physical",{}).get("same_revision_design_files")==finish["input_binding"] and fe.get("precision_cam",{}).get("physical",{}).get("same_revision_design_files")==finish["output_binding"],"Dot audit cannot accept selected precision scope fallback or stale finish capture")

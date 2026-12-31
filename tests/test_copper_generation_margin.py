@@ -130,8 +130,14 @@ class BoundGuard(unittest.TestCase):
         geom={r["layer"]:copper.geom_commands(path_commands(r["path"])) for r in regions}
         for layer in (1,2):
             expected=guard if layer==1 else guard.difference(box(-1,-5,2,-3))
-            self.assertLess(geom[layer].symmetric_difference(expected).area,1e-10)
-            self.assertAlmostEqual(geom[layer].distance(outer.boundary),.51,places=8)
+            if layer==1:
+                self.assertTrue(expected.covers(geom[layer]))
+                self.assertLess(expected.area-geom[layer].area,.001)
+                self.assertGreaterEqual(geom[layer].distance(outer.boundary),.51)
+            else:
+                self.assertLess(geom[layer].symmetric_difference(expected).area,1e-10)
+                self.assertAlmostEqual(geom[layer].distance(outer.boundary),.51,places=8)
+        self.assertEqual([v["layer"] for v in model["ground_generation_grid"]],[1])
     def test_fixed_existing_definition_is_never_moved_to_gain_margin(self):
         p=policy();outer=box(0,0,10,6)
         for edge,locked in ((.5,False),(.6,True),(.52,False)):

@@ -185,7 +185,7 @@ def layout_route_updates(updates,evidence,board):
         updates["critical_pairs"]=rows
     return updates
 
-def evidence_gate(key,evidence,candidate,board,files,prior=None):
+def evidence_gate(key,evidence,candidate,board,files,prior=None,*,precision_scope=None,precision_stage_binding=None):
     """Bind each trusted stage's technical evidence to the actual chosen file."""
     if key=="layout":
         selected=evidence.get("selected")
@@ -220,6 +220,21 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None):
                  and cam.get("domain_outside")=={} and cam.get("domain_barrier_overlap_mm2")=={},"separate physical domain graph not verified")
         op=evidence.get("native_operation",{})
         must(op.get("saved") is True and op.get("rebuilt",0)>0,"未原生重铺保存")
+        from precision_cam_scope import validate as validate_precision,MODE,digest as scope_digest
+        selected=precision_scope is not None and validate_precision(precision_scope)["status"]=="selected"
+        if selected:
+            must(evidence.get("precision_cam_scope")==precision_scope and evidence.get("precision_cam_required")==MODE
+                 and isinstance(precision_stage_binding,dict) and evidence.get("precision_cam_stage_binding")==precision_stage_binding
+                 and precision_stage_binding.get("scope_sha256")==precision_scope["scope_sha256"]
+                 and precision_stage_binding.get("effective_policy_sha256")==precision_scope["effective_policy_sha256"]
+                 and precision_stage_binding.get("candidate_binding_sha256")==scope_digest(prior),
+                 "selected precision copper stage missing exact trusted input/scope binding")
+            from copper_initial_stability import verify_evidence
+            verify_evidence(evidence,candidate,files)
+        else:
+            must(not evidence.get("precision_cam_required") and not evidence.get("initial_copper_stability")
+                 and evidence.get("precision_cam_scope",{}).get("status")!="selected",
+                 "unbound selected copper stability evidence")
     elif key=="finish":
         silk=evidence.get("silk_candidate")
         combined=evidence.get("finish_candidate")
@@ -508,7 +523,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
+    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
@@ -789,7 +804,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                                  "route_engine","route_paths","route_paths_pcb_sha256","critical_nets","critical_pairs","priority","widths","width_mil","clearance_mil","route_layers",
                                  "ground","ground_nets","zones","reserved_corridors","mechanical_keepouts","net_layers","route_probe",
                                  "edge_mil","max_short_segments","max_detour_ratio","max_critical_length_mm","max_critical_vias","defer_ground"}})
-                if key in ('finish','release'):
+                if key in ('copper','finish','release'):
                     # Immutable internal preflight selection. Unsupported source
                     # workflows retain legacy gates, with explicit no-FS46 scope.
                     context['precision_cam_scope']=json.loads(canonical(precision_scope))
@@ -896,7 +911,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                     unchanged()
                     must(binding(current)==current_binding,"阶段改写前序候选")
                     if status=="passed" or ((diagnostic or policy.get("route_engine")=="local" or dot is not None) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
-                        evidence_gate(key,evidence,candidate,board,files,current_binding)
+                        evidence_gate(key,evidence,candidate,board,files,current_binding,
+                                      precision_scope=precision_scope if key=="copper" else None,
+                                      precision_stage_binding=context.get("precision_cam_stage_binding") if key=="copper" else None)
                     if status=="passed":
                         if key=="route":
                             must(any(t=="LINE" and o and o.get("netName") for t,i,o in records(board,"PCB")),"全局布线没有实际LINE")

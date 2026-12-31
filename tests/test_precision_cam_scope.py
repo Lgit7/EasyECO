@@ -29,6 +29,17 @@ class Scope(unittest.TestCase):
  def test_unsupported_before_selection(self):
     for why in ('via','SMD','unknown native rules','multiple layers','unsupported region'):
         r=choose(error=ValueError(why));self.assertEqual(r['status'],'not_selected');self.assertIn(why,r['reason']);self.assertIn('no FS46 claim',r['reason']);self.assertFalse(s.enabled(context(r)))
+ def test_existing_native_pour_or_cache_nonselected_at_real_source_gate(self):
+    for tag,ident,body in [('POUR','old',{'layerId':1}),('POURED','["POURED","old"]',{'pourFill':[]}),
+                           ('POURED','unresolved',{'pourFill':[{}]})]:
+        with self.subTest(tag=tag,ident=ident),patch('transaction.binding',return_value=files),patch('pcb_review.inspect_project',return_value=(Path('x'),files,Path('y'),[])),patch('native.records',return_value=[(tag,ident,body)]):
+            p=s.choose('fixture',files,policy,41,explicit_dot=True,session_id='s',auth=auth)
+            self.assertEqual(p['status'],'not_selected')
+            self.assertIn('new-pours-only',p['reason']);self.assertFalse(s.enabled(context(p,session_id='s')))
+ def test_old_selected_receipt_without_new_creation_scope_cannot_dispatch(self):
+    p=choose();self.assertEqual(p['initial_stability_scope'],'new_pours_only')
+    old=dict(p);old.pop('initial_stability_scope');old.pop('scope_sha256');old['scope_sha256']=s.digest(old)
+    with self.assertRaises(ValueError):s.validate(old)
  def test_authority_mismatch_is_hold(self):
     with self.assertRaises(ValueError):choose(count=40)
     with self.assertRaises(ValueError):choose(authz=dict(auth,publish=True))

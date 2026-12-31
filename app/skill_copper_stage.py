@@ -179,9 +179,20 @@ def _legacy_plan_regions(index,policy):
    geoms=[q for g in geoms for q in (split_hole_polygon(g,rects) if g.interiors else [g])]
   for k,g in enumerate(geoms):
    if g.area<4 or g.interiors:raise ValueError("hole/tiny region needs explicit complex polygon review")
-   coords=list(g.exterior.coords)
-   path=[coords[0][0]/MM,coords[0][1]/MM,"L"]+[v/MM for pt in coords[1:] for v in pt]
-   result.append(dict(net=net,layer=layer,path=path,name=f"EasyECO_GND_{layer}_{k+1}",priority=k+1,lineWidth=10))
+   name=f"EasyECO_GND_{layer}_{k+1}"
+   if not rects and not m.get("milled_cutouts") and g.equals(region):
+    # The observed saved POUR definitions use four decimal places in
+    # native mil. Send exactly those inward-grid corners before the
+    # first native create/rebuild, rather than rounding on later save.
+    from ground_generation_grid import generate
+    path,grid_proof=generate(m["outlines"][0]["commands"],outline,g,policy)
+    m.setdefault("ground_generation_grid",[]).append(dict(grid_proof,name=name,layer=layer,net=net))
+   else:
+    # Preserve existing complex/exclusion geometry; this narrow native
+    # grid proof does not apply and says nothing about cache stability.
+    coords=list(g.exterior.coords)
+    path=[coords[0][0]/MM,coords[0][1]/MM,"L"]+[v/MM for pt in coords[1:] for v in pt]
+   result.append(dict(net=net,layer=layer,path=path,name=name,priority=k+1,lineWidth=10))
  if not result:raise ValueError("empty copper")
  return "create",result,m
 
@@ -719,6 +730,12 @@ def _run(index,context,trial=False,subset=None):
   auth=context.get("authorization",{})
   if auth.get("operate_copies") is not True or auth.get("native_offline") is not True or auth.get("external_ai") is not False or auth.get("publish") is not False:raise ValueError("copper stage lacks bounded local authorization")
   idx,old,board,pages=inspect_project(index);stage=Path(context["stage_dir"]).resolve(strict=True)
+  from precision_cam_scope import enabled as precision_enabled,MODE as PRECISION_MODE
+  selected_precision=precision_enabled(context,idx)
+  if context.get("precision_cam_scope") is not None:ev["precision_cam_scope"]=context["precision_cam_scope"]
+  if context.get("precision_cam_stage_binding") is not None:ev["precision_cam_stage_binding"]=context["precision_cam_stage_binding"]
+  if selected_precision:ev["precision_cam_required"]=PRECISION_MODE
+  post_cam=stage/("after-copper-initial.zip" if selected_precision else "after-copper.zip")
   if not context.get('source_binding'):raise ValueError('missing workflow source binding')
   ev['source_binding']=context['source_binding']
   plain(stage)
@@ -729,11 +746,19 @@ def _run(index,context,trial=False,subset=None):
    if "explicit local design policy" in str(exc):
     ev["plan_draft"]={"net":"GND","layers":[1,2],"edge_clearance_mm":.4,"excluded_regions_mm":[],"rationale":"草案，须核对真实叠层、共地/分地、器件禁布和敏感节点，确认后由本地工程政策提交；不自动执行"}
    raise
+  if selected_precision:
+   grid=before.get("ground_generation_grid",[])
+   expected={(q["net"],q["layer"],q["name"]) for q in regions if q["net"]=="GND"}
+   if (action!="create" or trial or policy.get("teardrop_allowed_nets") or policy.get("ground_via_rework") or
+       before.get("resolved_keepouts") or {q["layer"] for q in grid}!={1,2} or
+       len(grid)!=len(expected) or {(q["net"],q["layer"],q["name"]) for q in grid}!=expected):
+    raise ValueError("selected precision copper stability requires new exact two-layer GND grid, unchanged routing and no optional rail/via/keepout edit")
   ev["native_copper_rules"]=[dict(id=i,value=o) for t,i,o in records(board,"PCB") if t=="RULE" and isinstance(i,str) and decode(i)[1] in ("COPPER","PLANE","SAFE")]
   ev.update(input_binding=old,action=action,regions=regions,pre_regions=before["totals"],source_binding=context.get("source_binding"))
   from power_copper import read_created_keepouts,native_keepout_violations,write_native_keepouts
   ev["resolved_keepouts"]=before["resolved_keepouts"];ev["power_proof"]=before["power_proof"]
   if before.get("copper_generation_guard"):ev["copper_generation_guard"]=before["copper_generation_guard"]
+  if before.get("ground_generation_grid"):ev["ground_generation_grid"]=before["ground_generation_grid"]
   if before.get("domain_plan"):ev["domain_plan"]=before["domain_plan"]
   old_regions={i:o for t,i,o in records(board,"PCB") if t=="REGION"}
   dest=stage/"NativeWork";copy_project(idx.parent,dest,symlinks=False);candidate=dest/idx.name
@@ -774,7 +799,7 @@ def _run(index,context,trial=False,subset=None):
   candidate,ev["index_isolation"]=isolate_native_save(copper_base,candidate,stage/"CopperCandidate")
   _,after,cb,cp=inspect_project(candidate)
   checked_board=inspect_project(copper_base)[2]
-  b=invoke(candidate,"inspect");ev["post_gerber"]=save_gerber(b.pop("manufacture"),stage/"after-copper.zip")
+  b=invoke(candidate,"inspect");ev["post_gerber"]=save_gerber(b.pop("manufacture"),post_cam)
   ev['post_ratlines']=b.get('rats')
   ev["post_drc"]=b["drc"];ev["post_native_netlist"]=sha(json.dumps(decode(b["netlist"]),sort_keys=True).encode())
   # Bind the actual failed trial before refusing it. Its CAM may identify a
@@ -807,7 +832,7 @@ def _run(index,context,trial=False,subset=None):
    from empty_net_normalization import begin
    empty_pending=begin(idx,candidate,old_noncopper,new_noncopper,native_operation=result,
        pre_native=a,post_native=b,pre_gerber=ev["pre_gerber"],post_gerber=ev["post_gerber"],
-       pre_path=baseline_cam,post_path=stage/"after-copper.zip",started_ms=began_ms)
+       pre_path=baseline_cam,post_path=post_cam,started_ms=began_ms)
    ev["native_empty_net_normalization"]=empty_pending.facts
   if any(old[k]!=after.get(k) for k in old if k.startswith("sch/")):raise ValueError("schematic changed")
   try:post,_=region_model(cb)
@@ -837,6 +862,14 @@ def _run(index,context,trial=False,subset=None):
     q=match[0]
     actual=geom_commands(p["groups"][0]["paths"][0]);requested=geom_commands(path_commands(q["path"]))
     if actual.symmetric_difference(requested).area>.001 or actual.hausdorff_distance(requested)>.00002:raise ValueError("created pour polygon changed beyond native coordinate rounding")
+    # Any new rectangular GND native-grid receipt must match the actual
+    # saved definition exactly, not just the old tolerant preview check.
+    grid_matches=[v for v in before.get("ground_generation_grid",[]) if (v["name"],v["layer"],v["net"])==(q["name"],q["layer"],q["net"])]
+    if grid_matches:
+     from ground_generation_grid import verify_saved
+     if len(grid_matches)!=1 or p["ignored_paths"] or len(p["groups"])!=1 or len(p["groups"][0]["paths"])!=1:
+      raise ValueError("ambiguous or multiple-contour generated GND native-grid receipt")
+     verify_saved(p["groups"][0]["paths"][0],grid_matches[0])
     from power_witness_bank import verify_saved_witness
     verify_saved_witness(before['power_proof'],q,p,actual)
    for p in defs:
@@ -852,7 +885,7 @@ def _run(index,context,trial=False,subset=None):
    if empty_pending is not None:
     from empty_net_normalization import finish
     ev["native_empty_net_normalization"],ev["cam"]=finish(empty_pending,policy=context.get("policy",{}),power_proof=before["power_proof"],resolved_keepouts=before["resolved_keepouts"])
-   else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"],
+   else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,post_cam,context.get("policy",{}),before["power_proof"],before["resolved_keepouts"],
                                projection_bindings=(pre_projection_binding,post_projection_binding))
   except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
    if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM") from exc
@@ -884,11 +917,44 @@ def _run(index,context,trial=False,subset=None):
    # and keep removed routes in the projection denominator.
    from shapely.geometry import LineString
    _,outline=region_model(cb)
-   _,_,ground,_,mapped=cam_capture(candidate,stage/"after-copper.zip",policy,outline,include_nets=True,
+   _,_,ground,_,mapped=cam_capture(candidate,post_cam,policy,outline,include_nets=True,
                                      projection_binding=post_projection_binding)
    from rail_bank import project_removed_paths
    project_removed_paths(cr["reference_projection"],removed,mapped,ground)
    ev['rail_trial']['same_net_copper_verified']=True
+  if selected_precision:
+   if not diagnostic_safe or empty_pending is not None or not isinstance(b.get("rats"),dict) or b["rats"].get("total")!=0 or b["rats"].get("items")!=[] or b["rats"].get("hasMore") is not False:
+    raise ValueError("selected precision initial create has no clean native graph/DRC/flyline evidence for one rebuild")
+   from copper_initial_stability import stabilize
+   stable=ev["initial_copper_stability"]=dict(first_creation_native_drc=ev["post_drc"],
+       first_creation_native_netlist=ev["post_native_netlist"],first_creation_ratlines=ev["post_ratlines"],
+       first_creation_legacy=ev["post_gerber"],first_creation_graph=ev["cam"],
+       first_creation_index_isolation=ev["index_isolation"],first_creation_session_identity_proof=ev.get("session_identity_proof"),
+       first_creation_post_regions=ev["post_regions"],first_creation_post_drawn=ev["post_drawn"],
+       first_creation_saved_pours=ev["saved_pours"],first_creation_actual_copper=ev["actual_copper"])
+   candidate,after,entry,comparison,report,layout_netlist=stabilize(
+       candidate,stage,policy,context["precision_cam_scope"]["capability"],idx,baseline_cam,pre_projection_binding,
+       post_cam,ev["post_gerber"]["sha256"],before["power_proof"],before["resolved_keepouts"],stable)
+   post_cam=Path(entry["path"])
+   b=dict(drc=report["results"]["pcb"],rats=report["raw_flylines"],netlist=layout_netlist)
+   ev.update(candidate_binding=after,post_gerber=entry,cam=comparison,post_drc=b["drc"],post_ratlines=b["rats"],
+             post_native_netlist=sha(json.dumps(decode(layout_netlist),sort_keys=True).encode()))
+   ev.pop("session_identity_proof",None)
+   if ev["pre_native_netlist"]!=ev["post_native_netlist"]:
+    from skill_teardrop_stage import compare_official
+    ev["session_identity_proof"]=compare_official(idx,candidate,a["netlist"],layout_netlist)
+   _,_,cb,_=inspect_project(candidate)
+   post,_=region_model(cb)
+   defs=[p for p in post["objects"] if p["category"]=="pour"]
+   caches=[p for p in post["objects"] if p["category"]=="cached"]
+   ev.update(post_regions=post["totals"],post_drawn=post["drawn"],
+       saved_pours=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs],
+       actual_copper=[{"id":p["parent_id"],"layer":p["layer"],"net":p["net"],"path_count":p["paths_count"]} for p in caches])
+   from copper_initial_stability import verify_grid
+   verify_grid(cb,ev["ground_generation_grid"])
+   if binding(idx)!=old or binding(candidate)!=after:raise ValueError("source or stable candidate changed")
+   post_projection_binding={"design_files":after,"gerber_sha256":entry["sha256"]}
+   cr=ev["cam"]["after"]
   if diagnostic_safe:
    projection=ev["cam"]["after"]["reference_projection"]
    gaps={k:row["uncovered_mm"] for k,row in projection.items() if row["uncovered_mm"]>.005 or not row["length_mm"]}
@@ -896,7 +962,7 @@ def _run(index,context,trial=False,subset=None):
    if policy.get("power_copper_plan"):
     try:
      from pour_return_diagnostic import audit as pour_return_audit
-     ev["pour_return_diagnostic"]=pour_return_audit(candidate,stage/"after-copper.zip",policy,after,ev["post_gerber"]["sha256"])
+     ev["pour_return_diagnostic"]=pour_return_audit(candidate,post_cam,policy,after,ev["post_gerber"]["sha256"])
     except (ValueError,TypeError,KeyError,OSError,RuntimeError,ImportError,zipfile.BadZipFile) as exc:
      ev["pour_return_diagnostic"]=dict(status="blocked",electrical_return_verified=False,release_authorized=False,reason=str(exc),
       feedback=[dict(kind="evidence_blocker",source_stage="copper",message="Power copper terminal/return diagnostic unavailable: "+str(exc),refs=[],nets=[],metrics={})])
@@ -972,6 +1038,21 @@ def _normal_copper(index,context):
 def run(index,context):
     """The standard copper stage; optional explicitly authorized GND ECO."""
     policy=context.get('policy',{})
+    from precision_cam_scope import enabled as precision_enabled
+    try:
+        selected=precision_enabled(context,index)
+    except (ValueError,TypeError,OSError,KeyError,RuntimeError) as exc:
+        return dict(status="blocked",diagnostic_safe=False,issues=[str(exc)],evidence={},
+                    feedback=[dict(kind="evidence_blocker",source_stage="copper",message=str(exc),refs=[],nets=[],metrics={})])
+    if selected:
+        # Selected precision cannot enter optional route-deleting/ground
+        # via repair and then silently fall back to an old copper candidate.
+        from rail_bank import eligible
+        if policy.get("route_engine")=="local" and eligible(index,context):
+            reason="selected precision initial stability does not authorize optional rail-trial route removal"
+            return dict(status="blocked",diagnostic_safe=False,issues=[reason],evidence={},
+                        feedback=[dict(kind="evidence_blocker",source_stage="copper",message=reason,refs=[],nets=[],metrics={})])
+        return _run(index,context)
     if 'ground_via_rework' not in policy:
         return _normal_copper(index,context)
     from via_neck_stage import rework,validate

@@ -77,4 +77,27 @@ class RepeatCapture(unittest.TestCase):
         self.assertIsNotNone(first); self.assertIsNotNone(second); self.assertNotEqual(first,second)
         with patch.object(importlib.util,'find_spec',side_effect=missing_spec),patch.object(sp,'file_sha',side_effect=hash_version):
             self.assertIsNone(sp.copper_repeat_engine_sha256())
+    def test_power_repour_dependency_content_changes_repeat_fingerprint(self):
+        import skill_pipeline as sp, importlib.util
+        from types import SimpleNamespace
+        source=Path(__file__).resolve().parents[1]/'app'/'power_repour_binding.py'
+        # Real byte-content hashing on an isolated temporary copy; never
+        # change the checked-out helper or pretend to run an EDA engine.
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'.artifacts') as directory:
+            fixture=Path(directory)/source.name
+            fixture.write_bytes(source.read_bytes())
+            def fake_spec(name):
+                return SimpleNamespace(origin=str(fixture if name=='power_repour_binding' else Path('synthetic')/(name+'.py')))
+            def hash_version(path):
+                return sha_bytes(path.read_bytes()) if path==fixture else sha_bytes(path.name.encode())
+            with patch.object(importlib.util,'find_spec',side_effect=fake_spec),patch.object(sp,'file_sha',side_effect=hash_version):
+                first=sp.copper_repeat_engine_sha256()
+                fixture.write_bytes(fixture.read_bytes()+b"\n# synthetic dependency revision\n")
+                second=sp.copper_repeat_engine_sha256()
+            self.assertIsNotNone(first);self.assertIsNotNone(second);self.assertNotEqual(first,second)
+            self.assertEqual(source.read_bytes(),fixture.read_bytes().split(b"\n# synthetic dependency revision\n")[0])
+            def missing_spec(name):
+                return None if name=='power_repour_binding' else fake_spec(name)
+            with patch.object(importlib.util,'find_spec',side_effect=missing_spec),patch.object(sp,'file_sha',side_effect=hash_version):
+                self.assertIsNone(sp.copper_repeat_engine_sha256())
 if __name__=="__main__":unittest.main(verbosity=2)

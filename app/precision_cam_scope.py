@@ -24,6 +24,12 @@ def source_shape(index,files,policy,*,candidate):
     need(binding==files,'source/candidate design binding differs')
     rows=list(records(board,'PCB'));o={(t,i):b for t,i,b in rows}
     need(len(o)==len(rows),'ambiguous native record identity')
+    # The strict one-time creation-stability capability is only defined
+    # for sources with no saved copper definitions or cached copper. Do
+    # not select an existing fixed-pour process and later fall back.
+    if not candidate:
+        need(not any(t in ('POUR','POURED') for t,i in o),
+             'existing native copper definition/cache; new-pours-only initial stability unsupported')
     m=collect_regions(rows)
     need(m.get('copper_layers')==[1,2] and not m.get('omitted') and not m.get('excluded') and not m.get('missing_cache'),'unsupported stack, unresolved region/cache or keepout scope')
     need(not any(t=='VIA' for t,i in o),'actual vias are outside current precision adapter')
@@ -60,7 +66,7 @@ def choose(index,files,policy,matched_pins,*,explicit_dot,session_id,auth):
             row.update(status='not_selected',reason='precision adapter currently unsupported: '+str(exc)[:400]+'; existing legacy gates remain; no FS46 claim')
         else:
             need(type(matched_pins) is int and matched_pins==shape['anchor_count'],'actual native preflight authority differs from physical terminal inventory')
-            row.update(status='selected',reason='authorized FullSkillDot and verified supported two-layer all-PTH physical/native-rule scope',capability=shape)
+            row.update(status='selected',reason='authorized FullSkillDot and verified supported two-layer all-PTH physical/native-rule scope without existing native pours/cache',capability=shape,initial_stability_scope='new_pours_only')
         need(binding(index)==files,'changed source during capability selection')
     row['scope_sha256']=digest(row)
     return row
@@ -68,7 +74,7 @@ def validate(receipt):
     need(isinstance(receipt,dict),'missing native capability record')
     p=dict(receipt);h=p.pop('scope_sha256',None)
     need(p.get('schema')==SCHEMA and p.get('status') in ('selected','not_selected') and h==digest(p),'invalid capability receipt identity')
-    if p['status']=='selected':need(p.get('origin')=='explicit_full_skill_dot' and isinstance(p.get('capability'),dict),'scope not authorized')
+    if p['status']=='selected':need(p.get('origin')=='explicit_full_skill_dot' and isinstance(p.get('capability'),dict) and p.get('initial_stability_scope')=='new_pours_only','scope not authorized for new-pours-only initial stability')
     return receipt
 def enabled(context,index=None):
     marker=context.get('native_cam_evidence_mode')
