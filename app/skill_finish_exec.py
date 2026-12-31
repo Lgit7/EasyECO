@@ -359,7 +359,7 @@ def repour_locality_radius(board,policy):
     if not 0<radius<=.75:raise ValueError('native repour locality envelope unsupported')
     return dict(radius_mm=radius,max_clearance_native_mil=max(safe),max_thermal_gap_native_mil=max(gap),max_thermal_spoke_width_native_mil=max(spoke),basis='max active clearance or thermal gap plus half spoke width and 0.025mm geometry tolerance; not spacing acceptance')
 
-def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,after_proof,*,silk_index=None,repour=()):
+def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,after_proof,*,silk_index=None,repour=(),derived_pair=None):
     _,a_files,a=capture_binding(source,before_cam,before_proof)
     _,b_files,b=capture_binding(target,after_cam,after_proof)
     _,outline=region_model(a)
@@ -419,7 +419,15 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
         lost_outside=lost.difference(local).area if repour and shapes else lost.area
         protected_loss=lost.intersection(union_all(protected[l])).area if repour else 0.
         layers[str(l)]=dict(added_mm2=gained.area,removed_mm2=lost.area,unexpected_mm2=outside,removed_outside_local_mm2=lost_outside,removed_trace_pad_via_mm2=protected_loss)
-        if lost_outside>.0005 or outside>.0005 or protected_loss>.0005:raise ValueError('unexpected copper change outside taper clearance or existing pad/trace/via')
+        if (derived_pair is not None and repour and shapes) or lost_outside>.0005 or outside>.0005 or protected_loss>.0005:
+            if not (repour and shapes and protected_loss==0.):
+                raise ValueError('unexpected copper change outside taper clearance or existing pad/trace/via')
+            from finish_repour_proof import prove
+            model,frame=region_model(a)
+            # Keep original parser/delta for diagnosis. Only a separately
+            # conservative upper bound below the ORIGINAL area gate may restate
+            # this one layer's exception; every existing per-taper test still runs.
+            layers[str(l)]['interval_recheck']=prove(l,local,[it for it in items if it['layer']==l],aobj,policy,model,frame,source,target,before_cam,after_cam,before_proof,after_proof,objects,p,q,derived_pair=derived_pair)
         for it in items:
             if it['layer']!=l:continue
             g=it['geometry'];missing=g.difference(c1[l]).area/g.area

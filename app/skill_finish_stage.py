@@ -313,6 +313,11 @@ def run(index:Path,context:dict)->dict:
                 from skill_teardrop_stage import write_candidate
                 import uuid
                 stage=Path(context['stage_dir']).resolve(strict=True);policy=context.get('policy',{})
+                from full_skill_precision_cam import enabled,MODE,pair_inputs
+                if context.get('precision_cam_scope') is not None:evidence['precision_cam_scope']=context['precision_cam_scope']
+                if context.get('precision_cam_stage_binding') is not None:evidence['precision_cam_stage_binding']=context['precision_cam_stage_binding']
+                use_precise=enabled(context,index);precision_before=None
+                if use_precise:evidence['precision_cam_required']=MODE
                 prior=context.get('previous',[])
                 prev=prior[-1] if prior else None
                 cam=None;proof=None
@@ -320,12 +325,15 @@ def run(index:Path,context:dict)->dict:
                     pe=prev.get('evidence',{});pc=pe.get('post_gerber',{})
                     if prev.get('output_binding')!=files or pe.get('candidate_binding')!=files:
                         raise ValueError('stale preceding copper candidate')
-                    if pc.get('path') and pc.get('sha256'):
+                    if not use_precise and pc.get('path') and pc.get('sha256'):
                         cam=Path(pc['path']).resolve(strict=True)
                         proof=dict(design_files=files,pcb_sha256=sha(board),gerber_sha256=pc['sha256'])
                         capture_binding(index,cam,proof)
                 if cam is None:
-                    cam,br,proof,brdir=native_export(index,files,board,pages,stage)
+                    cam,br,proof,brdir=native_export(index,files,board,pages,stage,**({'precision_policy':policy} if use_precise else {}))
+                    if use_precise:
+                        precision_before=br.get('precision_cam',{});evidence['precision_cam_before']=precision_before
+                        if precision_before.get('status')!='complete':raise ValueError('fresh precise baseline CAM HOLD: '+str(precision_before.get('hold_reason','missing')))
                     capture_binding(index,cam,proof)
                 evidence['finish_input_capture']=proof
                 evidence['before_legend']=both_side_legend(cam,root)
@@ -341,9 +349,10 @@ def run(index:Path,context:dict)->dict:
                         super().__init__(message);self.ids=set(ids)
                 def verify(working,items,repour=()):
                     w,wb,wboard,wpages=inspect_project(working)
-                    ac,report,receipt,artifact=native_export(w,wb,wboard,wpages,stage)
+                    ac,report,receipt,artifact=native_export(w,wb,wboard,wpages,stage,**({'precision_policy':policy} if use_precise else {}))
                     actual=report.get('results',{}).get('pcb',{})
                     attempt=dict(candidate=str(w),artifact_dir=str(artifact),planned=len(items),native_drc=actual,flylines=report.get('flylines'),capture=receipt,cache_changes=repour)
+                    if use_precise:attempt['precision_cam']=report.get('precision_cam',{})
                     evidence['teardrop_attempts'].append(attempt)
                     if actual.get('state')!='passed' or actual.get('failedItems')!=0 or actual.get('totalCount')!=0 or actual.get('violations')!=[]:
                         # Only real violations identifying planned new tears can
@@ -359,7 +368,17 @@ def run(index:Path,context:dict)->dict:
                         raise NativeTearFailure('fresh native PCB DRC not clean',bad)
                     if report.get('flylines')!=0 or report.get('pad_map_errors') or not report.get('summary',{}).get('unchanged_readback'):
                         raise ValueError('fresh native netlist/geometry readback not clean')
-                    comparison=verify_delta(index,w,cam,ac,items,policy,proof,receipt,silk_index=silk_index,repour=repour)
+                    if use_precise:
+                        precision_after=attempt['precision_cam']
+                        if precision_after.get('status')!='complete':raise ValueError('fresh precise finish CAM HOLD: '+str(precision_after.get('hold_reason','missing')))
+                        ba,bb,pa,pb,pair=pair_inputs(precision_before,precision_after)
+                        comparison=verify_delta(index,w,ba,bb,items,policy,pa,pb,silk_index=silk_index,repour=repour,**({'derived_pair':pair} if repour else {}))
+                        comparison['precision_captures']={'before':precision_before,'after':precision_after}
+                        hl0=both_side_legend(Path(precision_before['review_archive']),root);hl1=both_side_legend(Path(precision_after['review_archive']),root)
+                        if any(hl1[k]['overlap_mm2']>hl0[k]['overlap_mm2']+1e-7 for k in hl1):raise ValueError('precise FS46 silk candidate worsens real intersections')
+                        attempt['precise_finish_legend']=hl1
+                    else:
+                        comparison=verify_delta(index,w,cam,ac,items,policy,proof,receipt,silk_index=silk_index,repour=repour)
                     after=both_side_legend(ac,root)
                     legend_cutout=milled_legend(wboard,ac,root)
                     if legend_cutout:attempt['actual_milled_legend']=legend_cutout
@@ -412,6 +431,8 @@ def run(index:Path,context:dict)->dict:
                 evidence['post_finish_legend']=after
                 evidence['post_finish_teardrop_review']=tears
                 candidate=dict(candidate_index=str(w),candidate_pcb_sha256=sha(wboard),input_pcb_sha256=sha(board),candidate_binding=wb,native_capture=receipt,artifact_dir=str(artifact))
+                if use_precise:
+                    candidate['precision_cam']=comparison['precision_captures']['after'];evidence['precision_cam']=candidate['precision_cam']
                 evidence['finish_candidate']=candidate
                 if ledger['counts'].get('unresolved',0):
                     issues.append('unresolved teardrop contacts: '+str(ledger['counts']['unresolved']))
@@ -433,6 +454,8 @@ def run(index:Path,context:dict)->dict:
             fb('evidence_blocker','Need authorized private native copy/readback for physical finish.')
         pre=evidence['board_preflight'].get('result',{})
         safe=bool(pre and not pre.get('other_net_in_gap') and not pre.get('skipped') and not inv['omitted'] and not native.get('issues'))
+        if context.get('native_cam_evidence_mode'):
+            safe=bool(safe and candidate and evidence.get('precision_cam',{}).get('status')=='complete')
         if binding(index)!=files:raise ValueError('input changed during finish execution')
         return dict(status='needs_review',issues=issues,evidence=evidence,index=str(index),diagnostic_safe=safe,feedback=feedback,**({'candidate_index':candidate['candidate_index']} if candidate else {}))
     except Exception as e: return dict(status='blocked',issues=issues+[str(e)],evidence=evidence)

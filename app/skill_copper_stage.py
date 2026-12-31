@@ -250,10 +250,44 @@ def cam_parser():
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
     return mod,sha(path.read_bytes())
 
+def _drill_points46(raw):
+    """Observed official FS46 plated through-hole grammar, no inferred units.
+    Decimal coordinate words carry up to six fractional digits; explicit
+    decimal notation is unambiguous despite the header's omitted-zero mode.
+    FS46 slots are not supported by this narrow adapter.
+    """
+    import re
+    from decimal import Decimal
+    lines=raw.decode('ascii').splitlines()
+    if not lines or lines[0]!=';TYPE=PLATED' or lines[-1]!='M30':raise ValueError('invalid FS46 plated drill container')
+    commands=[x for x in lines if x and not x.startswith(';')]
+    if commands[:2]!=['M48','METRIC,LZ,0000.000000'] or commands.count('%')!=1 or commands.count('M30')!=1:
+        raise ValueError('ambiguous FS46 drill format')
+    split=commands.index('%'); tools={}
+    if commands[split+1:split+3]!=['G05','G90']:raise ValueError('missing FS46 absolute drill mode')
+    for ln in commands[2:split]:
+        m=re.fullmatch(r'T(0[1-9]|[1-9][0-9])C(\d{1,4}\.\d{1,6})',ln)
+        if not m or m[1] in tools or not Decimal(0)<Decimal(m[2])<=Decimal(10):raise ValueError('invalid or repeated FS46 drill tool')
+        tools[m[1]]=Decimal(m[2])
+    active=None; seen=set();out=[]
+    for ln in commands[split+3:-1]:
+        m=re.fullmatch(r'T(0[1-9]|[1-9][0-9])',ln)
+        if m:
+            if m[1] not in tools:raise ValueError('unknown FS46 tool')
+            active=m[1];continue
+        m=re.fullmatch(r'X(-?\d{1,4}\.\d{1,6})Y(-?\d{1,4}\.\d{1,6})',ln)
+        if not m or active is None:raise ValueError('unsupported FS46 hole (requires explicit decimal words)')
+        xy=tuple(Decimal(s) for s in m.groups())
+        if xy in seen:raise ValueError('ambiguous or repeated actual FS46 hole')
+        seen.add(xy);out.append((*map(float,xy),float(tools[active])))
+    if not out:raise ValueError('empty FS46 plated drill')
+    return out
+
 def drill_points(raw,slots=None):
     """Strict observed metric absolute Excellon subset; G85 slots require explicit geometry matching."""
     import re
     lines=raw.decode("ascii").splitlines()
+    if "METRIC,LZ,0000.000000" in lines:return _drill_points46(raw)
     if not lines or lines[0]!=";TYPE=PLATED" or "METRIC,LZ,0000.00000" not in lines or "G90" not in lines:
         raise ValueError("unknown plated drill grammar")
     apertures={};active=None;pts=[];header=True

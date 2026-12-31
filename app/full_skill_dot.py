@@ -126,7 +126,7 @@ def audit_schema(payload):
 
 class FullSkillDot:
     def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
-                 effective_policy_sha256=None):
+                 effective_policy_sha256=None,precision_cam_scope_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
@@ -139,6 +139,10 @@ class FullSkillDot:
             from full_route_intent import hex_sha
             require(hex_sha(effective_policy_sha256),"Invalid effective local policy digest")
             scope["effective_policy_sha256"]=effective_policy_sha256
+        if precision_cam_scope_sha256 is not None:
+            from full_route_intent import hex_sha
+            require(hex_sha(precision_cam_scope_sha256),'Invalid trusted precision CAM selection digest')
+            scope['precision_cam_scope_sha256']=precision_cam_scope_sha256
         self.receipts=[]
         self.layout_plans=[]
         self.last_plan=None
@@ -308,12 +312,23 @@ class FullSkillDot:
         # Keep only this board's direct design and measured stage evidence.
         # In particular don't relay private study files or full local tool logs.
         keys={
-            "preflight":("matched_pins","baseline_errors"),
-            "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt"),
-            "route":("attempts","selected","route_plan","layout_feedback","dot_review"),
-            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan"),
-            "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight"),
-            "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces")}
+            "preflight":("matched_pins","baseline_errors","precision_cam_scope"),
+            "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt","effective_power_width_policy","effective_copper_generation_guard"),
+            "route":("attempts","selected","route_plan","layout_feedback","dot_review","effective_power_width_policy","effective_copper_generation_guard"),
+            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
+            "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight","precision_cam_required","precision_cam_before","precision_cam","precision_cam_scope","precision_cam_stage_binding","reference_projection_capture"),
+            "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
+        from precision_cam_scope import validate as validate_precision_scope,MODE
+        pre=next((s for s in stages if s["stage"]=="preflight"),None)
+        precision_scope=pre["evidence"].get("precision_cam_scope") if pre is not None else None
+        selected_precision=False
+        trusted_scope=self.flow.scope.get("precision_cam_scope_sha256")
+        if precision_scope is not None or trusted_scope is not None:
+            precision_scope=validate_precision_scope(precision_scope)
+            require(precision_scope["scope_sha256"]==trusted_scope and precision_scope["session_id"]==self.flow.scope.get("pipeline_session_id"),"Precision CAM selection does not match the authorized full Skill workflow")
+            selected_precision=precision_scope["status"]=="selected"
+            if selected_precision:
+                require(precision_scope["effective_policy_sha256"]==self.flow.scope.get("effective_policy_sha256"),"Selected precision CAM effective policy differs from workflow")
         proofs=[]
         for s in stages:
             ev={k:s["evidence"][k] for k in keys[s["stage"]] if k in s["evidence"]}
@@ -329,7 +344,12 @@ class FullSkillDot:
         release=next((s for s in stages if s["stage"]=="release"),None)
         if release:
             release_dir=Path(stage_root)/"05-release"
-            for side,row in release["evidence"].get("gerber_physical_faces",{}).items():
+            re=release["evidence"];precision=re.get("precision_cam",{})
+            if re.get("precision_cam_required") and precision.get("status")=="complete":
+                rows=re.get("fs46_physical_faces",{});expected_cam=precision["derived_archive_sha256"]
+            else:
+                rows=re.get("gerber_physical_faces",{});expected_cam=re["native_capture"]["gerber_sha256"]
+            for side,row in rows.items():
                 require(side in ("top","bottom"),"Unknown CAM face")
                 path=Path(row["path"]).resolve(strict=True)
                 rel=path.relative_to(release_dir.resolve()).as_posix()
@@ -337,7 +357,7 @@ class FullSkillDot:
                 raw=path.read_bytes()
                 actual=hashlib.sha256(raw).hexdigest()
                 require(len(raw)<=4*1024*1024 and row["sha256"]==actual==release["artifacts"].get(rel) and
-                        row["gerber_sha256"]==release["evidence"]["native_capture"]["gerber_sha256"],
+                        row["gerber_sha256"]==expected_cam,
                         "Actual CAM face does not match same-revision release evidence")
                 faces[side]=dict(sha256=actual,scope=row["scope"],direction=row["direction"],svg=raw.decode("utf8"))
         payload=bridge._normal(dict(candidate_pcb_sha256=sha(board),candidate_binding_sha256=bridge._digest(facts),
@@ -356,6 +376,17 @@ class FullSkillDot:
                     "Dot audit cannot accept incomplete or failed objective gates/faces")
             evidence=release["evidence"];capture=evidence.get("native_capture",{})
             cam=evidence.get("cam_connectivity",{})
+            if selected_precision:
+                finish=next((s for s in stages if s["stage"]=="finish"),None)
+                fe=finish["evidence"] if finish else {}
+                from precision_cam_scope import digest as precision_digest
+                for stage in (finish,release):
+                    sb=stage["evidence"].get("precision_cam_stage_binding",{})
+                    require(sb.get("scope_sha256")==precision_scope["scope_sha256"] and sb.get("effective_policy_sha256")==precision_scope["effective_policy_sha256"] and sb.get("candidate_binding_sha256")==precision_digest(stage["input_binding"]) and isinstance(sb.get("stage_policy_sha256"),str) and len(sb["stage_policy_sha256"])==64,"precision CAM stage policy or candidate binding changed")
+                require(fe.get("precision_cam_scope")==precision_scope==evidence.get("precision_cam_scope") and fe.get("precision_cam_required")==MODE==evidence.get("precision_cam_required") and fe.get("precision_cam_before",{}).get("status")=="complete" and fe.get("precision_cam",{}).get("status")=="complete" and fe.get("precision_cam_before",{}).get("physical",{}).get("capture_pair_authority")=="fresh same-session official dual export" and fe.get("precision_cam",{}).get("physical",{}).get("capture_pair_authority")=="fresh same-session official dual export" and fe.get("precision_cam_before",{}).get("physical",{}).get("same_revision_design_files")==finish["input_binding"] and fe.get("precision_cam",{}).get("physical",{}).get("same_revision_design_files")==finish["output_binding"],"Dot audit cannot accept selected precision scope fallback or stale finish capture")
+            if evidence.get("precision_cam_required"):
+                pc=evidence.get("precision_cam",{});physical=pc.get("physical",{})
+                require(pc.get("status")=="complete" and physical.get("capture_pair_authority")=="fresh same-session official dual export" and physical.get("same_revision_design_files")==facts and physical.get("legacy_gerber_sha256")==capture.get("gerber_sha256") and physical.get("derived_fs46_sha256")==pc.get("derived_archive_sha256") and set(physical.get("strict_graph",{}))=={"1","2"} and set(evidence.get("fs46_physical_faces",{}))=={"top","bottom"},"Dot audit cannot accept missing fresh precise derived evidence")
             require(capture.get("pcb_sha256")==sha(board) and capture.get("design_files")==facts and
                     type(capture.get("flylines")) is int and capture["flylines"]==0 and evidence.get("native_report",{}).get("summary",{}).get("clean") is True and
                     cam.get("pcb_sha256")==capture.get("pcb_sha256") and cam.get("gerber_sha256")==capture.get("gerber_sha256")

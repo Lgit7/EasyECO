@@ -65,7 +65,7 @@ def coverage_differences(layout,saved):
         return differences
     except Exception as e:return [dict(field='parse',error=str(e))]
 
-def native_export(index,files,board,pages,stage):
+def native_export(index,files,board,pages,stage,*,precision_policy=None):
     # Unique stage-local copy. No user session, no C-drive temporary project.
     root=stage/('native-evidence-'+uuid.uuid4().hex);root.mkdir()
     copy=root/'copy'/index.name;copy_project(index.parent,copy.parent)
@@ -78,7 +78,21 @@ def native_export(index,files,board,pages,stage):
         r=json.loads(proc.stdout)
         if proc.returncode or r.get('ok') is not True:raise ValueError(str(r.get('error'))[:900])
         return r['value']
-    code=root/'native-export.js';code.write_text(GERBER_CODE,encoding='utf-8')
+    text=GERBER_CODE;tool=None
+    if precision_policy is not None:
+        doc=call('doc','api','--class-name','PCB_ManufactureData','--method-name','getGerberFile')
+        if 'integerNumber: 4, decimalNumber: 6' not in doc.get('example','') or '4:5' not in doc.get('remarks',''):
+            raise ValueError('official native 4:6 export capability not documented')
+        doctor=call('doctor')
+        if doctor.get('connected') is not True or doctor.get('versionMatch') is not True or doctor.get('bridgeVersion')!='4.1.148.7025a4ca':
+            raise ValueError('unverified official precision export authority')
+        tool=dict(verified=True,bridge_version=doctor['bridgeVersion'],cli_sha256=sha(exe))
+        write_new(root/'official-getGerberFile-doc.json',doc)
+        needle="return {sch,pcb,source,layout,gerber,size:bytes.length,padmap,flylines};"
+        if text.count(needle)!=1:raise ValueError('unrecognized native exporter body')
+        additional="const file46=await eda.pcb_ManufactureData.getGerberFile('EasyECO-stage-evidence-4-6', false, 'mm', {integerNumber:4, decimalNumber:6});\nif(!file46 || typeof file46.arrayBuffer !== 'function') throw Error('official 4:6 Gerber unavailable');\nconst bytes46=new Uint8Array(await file46.arrayBuffer());\nif(!bytes46.length || bytes46.length>32*1024*1024) throw Error('invalid 4:6 archive');\nlet gerber46='';\nfor(let i=0;i<bytes46.length;i+=3){const a=bytes46[i],b=bytes46[i+1]||0,c=bytes46[i+2]||0;\n const v=(a<<16)|(b<<8)|c;gerber46+=abc[(v>>18)&63]+abc[(v>>12)&63]+(i+1<bytes46.length?abc[(v>>6)&63]:'=')+(i+2<bytes46.length?abc[v&63]:'=');}\nif ((await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid!==board) throw Error('board changed in paired native export');\nreturn {sch,pcb,source,layout,gerber,size:bytes.length,padmap,flylines,gerber46,size46:bytes46.length};"
+        text=text.replace(needle,additional)
+    code=root/'native-export.js';code.write_text(text,encoding='utf-8')
     if binding(copy)!=files:raise ValueError('native evidence copy mismatch')
     args=dict(board=doc_uuid(board,'PCB'),pages=[doc_uuid(p,'SCH_PAGE') for p in pages]);start=utc()
     session=call('open','--path',str(copy),'--mode','offline','--headless');sid=str(session['sessionId'])
@@ -113,6 +127,10 @@ def native_export(index,files,board,pages,stage):
             if pins!={str(k):v or '' for k,v in part['pins'].items()}:pad_errors.append('native pin map differs: '+ref)
     nfly=flylines.get('total') if isinstance(flylines,dict) else len(flylines) if isinstance(flylines,list) else None
     if type(nfly) is not int or nfly<0:pad_errors.append('unknown native flyline count')
+    payload46=None
+    if precision_policy is not None:
+        payload46=base64.b64decode(raw.pop('gerber46'),validate=True)
+        if raw.pop('size46')!=len(payload46):raise ValueError('4:6 Gerber byte length mismatch')
     data=base64.b64decode(raw.pop('gerber'),validate=True)
     if raw.pop('size')!=len(data):raise ValueError('Gerber byte length mismatch')
     cam=root/'native-gerber.zip'
@@ -129,6 +147,9 @@ def native_export(index,files,board,pages,stage):
     write_new(root/'native-drc.json',report)
     receipt=dict(start_utc=start,end_utc=utc(),design_files=files,pcb_sha256=sha(board),gerber_sha256=sha(cam),netlists_sha256=sha(root/'native-netlists.json'),drc_sha256=sha(root/'native-drc.json'),pad_map_sha256=sha(root/'native-component-pad-map.json'),component_count=len(padmap),pad_count=sum(len(q['pads']) for q in padmap),flylines=nfly,gerber_members=names,scope='fresh offline native export, no independent release decision')
     write_new(root/'capture-receipt.json',receipt)
+    if precision_policy is not None:
+        from full_skill_precision_cam import produce
+        report['precision_cam']=produce(index,cam,receipt,root,payload46,tool,precision_policy,opened_copy=copy,official_doc=root/'official-getGerberFile-doc.json')
     return cam,report,receipt,root
 
 
@@ -659,8 +680,31 @@ def run(index:Path,context:dict)->dict:
             return dict(status='blocked',issues=['native offline copy/export not authorized'],evidence=evidence)
         stage=Path(context['stage_dir']).resolve(strict=True)
         if stage==index.parent or index.parent in stage.parents:raise ValueError('stage cannot be within the input project directory')
-        cam,report,receipt,evidence_dir=native_export(index,files,board,pages,stage)
+        from full_skill_precision_cam import enabled,MODE
+        if context.get('precision_cam_scope') is not None:evidence['precision_cam_scope']=context['precision_cam_scope']
+        if context.get('precision_cam_stage_binding') is not None:evidence['precision_cam_stage_binding']=context['precision_cam_stage_binding']
+        use_precise=enabled(context,index)
+        cam,report,receipt,evidence_dir=native_export(index,files,board,pages,stage,**({'precision_policy':context['policy']} if use_precise else {}))
         evidence.update(native_capture=receipt,native_report=report,artifact_dir=str(evidence_dir),gerber=str(cam))
+        if use_precise:
+            precision=report.get('precision_cam',{})
+            evidence['precision_cam_required']=MODE
+            evidence['precision_cam']=precision
+            if precision.get('status')!='complete':issues.append('fresh precise CAM evidence blocked: '+str(precision.get('hold_reason','missing')))
+            if precision.get('status')=='complete':
+                try:
+                    path=Path(precision['review_archive'])
+                    evidence['fs46_both_side_legend']=both_side_legend(path,root)
+                    if any(x['overlap_mm2']>1e-8 for x in evidence['fs46_both_side_legend'].values()):issues.append('precise FS46 actual silk/mask intersections')
+                    dest=evidence_dir/'derived-physical-faces';dest.mkdir()
+                    faces=cam_face_preview(path,root,dest)
+                    if set(faces)!={'top','bottom'}:raise ValueError('both real derived faces required')
+                    for row in faces.values():
+                        if row['gerber_sha256']!=precision['derived_archive_sha256']:raise ValueError('derived face hash mismatch')
+                    from full_skill_precision_cam import bound47
+                    bound47(precision)
+                    evidence['fs46_physical_faces']=faces
+                except Exception as err:issues.append('fresh precise physical face evidence incomplete: '+str(err))
         if not report['summary']['clean'] or report['flylines']!=0 or report['pad_map_errors']:issues.append('detailed native ERC/DRC, reopen or full dual netlist check not clean')
         names=receipt['gerber_members']; ext={Path(n).suffix.upper() for n in names}
         needed={'.GTL','.GBL','.GTS','.GBS','.GTO','.GBO','.GKO'}
@@ -726,6 +770,7 @@ def run(index:Path,context:dict)->dict:
                    'independent blind reviewer decision required; automated export is not approval']
         if binding(index)!=files or sha(cam)!=receipt['gerber_sha256']:raise ValueError('evidence changed during review')
         hard=bool(not report['summary']['clean'] or report['flylines']!=0 or report['pad_map_errors'])
+        if use_precise:hard=bool(hard or evidence.get('precision_cam',{}).get('status')!='complete' or set(evidence.get('fs46_physical_faces',{}))!={'top','bottom'})
         feedback=[]
         def fb(kind,message,metrics=None):feedback.append(dict(kind=kind,source_stage='release',message=message,refs=[],nets=[],metrics=metrics or {}))
         if report.get('results',{}).get('sch'):fb('engineering_blocker','Native schematic findings remain; source engineering review required.')
@@ -736,6 +781,7 @@ def run(index:Path,context:dict)->dict:
             fb('evidence_blocker','Independent final same-revision reference projection unavailable; earlier geometry cannot prove the final CAM.')
         rem={k:v['overlap_mm2'] for k,v in evidence.get('both_side_legend',{}).items() if v['overlap_mm2']>1e-8}
         if rem:fb('retryable_geometry','Actual Gerber silk/mask intersections remain.',rem)
+        if use_precise and hard:fb('evidence_blocker','Fresh high precision official CAM evidence must satisfy strict derivation, dual native identity, edge, clearance and two-sided physical face review; '+str(evidence.get('precision_cam',{}).get('hold_reason','')))
         fb('evidence_blocker','Independent visual/assembly, four contact classes and blind manufacturing reviewer remain necessary.')
         return dict(status='blocked' if hard else 'needs_review',issues=issues,evidence=evidence,index=str(index),feedback=feedback)
     except Exception as e:return dict(status='blocked',issues=issues+[str(e)],evidence=evidence)

@@ -730,13 +730,22 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         must(not check["schematic"].get("fatalError") and not check["schematic"].get("error"),"原生原理图存在错误")
         must(set(check["pcb"])<= {"No Connection"},"原生未布线基线存在非开路违规")
         unchanged()
-        save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check},pre,source_files,None,source_files)
+        from precision_cam_scope import choose as choose_cam_scope
+        precision_scope=choose_cam_scope(index,source_files,effective_policy_base,authority["matched_pins"],explicit_dot=bool(dot_requested and not route_api_config_sha256),session_id=data["session_id"],auth=AUTH)
+        data["precision_cam_scope"]=precision_scope
+        save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check,"precision_cam_scope":precision_scope},pre,source_files,None,source_files)
         preflight=data["stages"][0]
         if dot_requested:
             from full_skill_dot import FullSkillDot
             scope_width=({"effective_policy_sha256":digest(effective_policy_base)}
                          if power_width_receipt is not None or copper_generation_receipt is not None else {})
-            dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,**scope_width)
+            if precision_scope['status']=='selected':
+                # Existing width/edge effective scope is authoritative and must
+                # equal the exact source policy selected for precision CAM.
+                effective=precision_scope['effective_policy_sha256']
+                must(scope_width.get("effective_policy_sha256",effective)==effective,"precision selection effective local policy changed")
+                scope_width["effective_policy_sha256"]=effective
+            dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,precision_cam_scope_sha256=precision_scope['scope_sha256'],**scope_width)
             data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
                                         origin="explicit_full_skill_dot",manufacturing_approval=False)
             dump(manifest_path,data)
@@ -780,6 +789,14 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                                  "route_engine","route_paths","route_paths_pcb_sha256","critical_nets","critical_pairs","priority","widths","width_mil","clearance_mil","route_layers",
                                  "ground","ground_nets","zones","reserved_corridors","mechanical_keepouts","net_layers","route_probe",
                                  "edge_mil","max_short_segments","max_detour_ratio","max_critical_length_mm","max_critical_vias","defer_ground"}})
+                if key in ('finish','release'):
+                    # Immutable internal preflight selection. Unsupported source
+                    # workflows retain legacy gates, with explicit no-FS46 scope.
+                    context['precision_cam_scope']=json.loads(canonical(precision_scope))
+                    context['precision_cam_stage_binding']=dict(scope_sha256=precision_scope['scope_sha256'],effective_policy_sha256=digest(effective_policy_base),stage_policy_sha256=digest(context['policy']),candidate_binding_sha256=digest(current_binding))
+                    if precision_scope['status']=='selected':
+                        from precision_cam_scope import MODE
+                        context['native_cam_evidence_mode']=MODE
                 result=None
                 try:
                     derived={}
