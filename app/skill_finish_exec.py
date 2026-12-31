@@ -359,7 +359,7 @@ def repour_locality_radius(board,policy):
     if not 0<radius<=.75:raise ValueError('native repour locality envelope unsupported')
     return dict(radius_mm=radius,max_clearance_native_mil=max(safe),max_thermal_gap_native_mil=max(gap),max_thermal_spoke_width_native_mil=max(spoke),basis='max active clearance or thermal gap plus half spoke width and 0.025mm geometry tolerance; not spacing acceptance')
 
-def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,after_proof,*,silk_index=None,repour=(),derived_pair=None):
+def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,after_proof,*,silk_index=None,repour=(),derived_pair=None,stable_finish_scope=None):
     _,a_files,a=capture_binding(source,before_cam,before_proof)
     _,b_files,b=capture_binding(target,after_cam,after_proof)
     _,outline=region_model(a)
@@ -392,6 +392,7 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
     if {k:v for k,v in bobj.items() if k not in aobj}!=expected or any(bobj.get(k)!=v for k,v in aobj.items() if not (k[0]=='POURED' and k[1] in cache_changes)):
         raise ValueError('non-teardrop native object changed')
     out=[];layers={}
+    common_progress_seen=set()
     locality=repour_locality_radius(a,policy) if repour else None
     protected=defaultdict(list)
     if repour:
@@ -427,7 +428,8 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
             # Keep original parser/delta for diagnosis. Only a separately
             # conservative upper bound below the ORIGINAL area gate may restate
             # this one layer's exception; every existing per-taper test still runs.
-            layers[str(l)]['interval_recheck']=prove(l,local,[it for it in items if it['layer']==l],aobj,policy,model,frame,source,target,before_cam,after_cam,before_proof,after_proof,objects,p,q,derived_pair=derived_pair)
+            layers[str(l)]['interval_recheck']=prove(l,local,[it for it in items if it['layer']==l],aobj,policy,model,frame,source,target,before_cam,after_cam,before_proof,after_proof,objects,p,q,derived_pair=derived_pair,
+                                                      **({'stable_finish_scope':stable_finish_scope,'all_items':items,'common_progress_seen':common_progress_seen} if stable_finish_scope is not None else {}))
         for it in items:
             if it['layer']!=l:continue
             g=it['geometry'];missing=g.difference(c1[l]).area/g.area

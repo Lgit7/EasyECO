@@ -339,6 +339,10 @@ def run(index:Path,context:dict)->dict:
                         if precision_before.get('status')!='complete':raise ValueError('fresh precise baseline CAM HOLD: '+str(precision_before.get('hold_reason','missing')))
                     capture_binding(index,cam,proof)
                 evidence['finish_input_capture']=proof
+                common_scope=None
+                if use_precise:
+                    from finish_common_material import stable_scope
+                    common_scope=stable_scope(index,files,stage,context,prev)
                 evidence['before_legend']=both_side_legend(cam,root)
                 planned,ledger=plan(index,cam,policy,inv,proof)
                 evidence['contact_dispositions']=ledger
@@ -377,7 +381,8 @@ def run(index:Path,context:dict)->dict:
                         precision_after=attempt['precision_cam']
                         if precision_after.get('status')!='complete':raise ValueError('fresh precise finish CAM HOLD: '+str(precision_after.get('hold_reason','missing')))
                         ba,bb,pa,pb,pair=pair_inputs(precision_before,precision_after)
-                        comparison=verify_delta(index,w,ba,bb,items,policy,pa,pb,silk_index=silk_index,repour=repour,**({'derived_pair':pair} if repour else {}))
+                        comparison=verify_delta(index,w,ba,bb,items,policy,pa,pb,silk_index=silk_index,repour=repour,
+                                                **({'derived_pair':pair,'stable_finish_scope':common_scope} if repour else {}))
                         comparison['precision_captures']={'before':precision_before,'after':precision_after}
                         hl0=both_side_legend(Path(precision_before['review_archive']),root);hl1=both_side_legend(Path(precision_after['review_archive']),root)
                         if any(hl1[k]['overlap_mm2']>hl0[k]['overlap_mm2']+1e-7 for k in hl1):raise ValueError('precise FS46 silk candidate worsens real intersections')

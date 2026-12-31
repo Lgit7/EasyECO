@@ -22,7 +22,7 @@ _ALLOWED={
                      'stable-candidate','saved-side-a','saved-side-b','stable-recheck'}),
  'finish':frozenset({'finish-script-teardrop_review','finish-script-silk_review','finish-script-board_preflight',
                      'finish-script-composition','finish-script-opening_view','native-capture','native-precise',
-                     'native-silk-candidate','finish-layer-1','finish-layer-2','finish-physical-legend'}),
+                     'native-silk-candidate','finish-layer-1','finish-layer-2','finish-physical-legend','finish-common-dual','finish-common-ownership-1','finish-common-ownership-2'}),
  'release':frozenset({'native-capture','native-precise','release-fs46-faces','release-script-teardrop_review',
                       'release-script-board_preflight','release-script-silk_review','release-legacy-faces',
                       'release-physical-graph','release-native-final'}),
@@ -69,13 +69,13 @@ def _artifact_role(kind,stage,files):
              m.get('physical',{}).get('capture_pair_authority')=='fresh same-session official dual export',
              'derived CAM detached from actual verified native capture')
         return root,raw,e
-    if kind in {'native-capture','routed-legacy','routed-precise','finish-layer-1','finish-layer-2','finish-physical-legend'}:
+    if kind in {'native-capture','routed-legacy','routed-precise','finish-layer-1','finish-layer-2','finish-physical-legend','finish-common-ownership-1','finish-common-ownership-2'}:
         raw_pair(paths)
-    elif kind in {'native-precise','controlled-side'}:
+    elif kind in {'native-precise','controlled-side','finish-common-dual'}:
         z=[p for p in paths if p.name=='derived-gerber-FS46.zip']
         need(len(z)==1,'missing derived CAM checkpoint')
         root,raw,e=precise(z[0])
-        need(set(paths)==({z[0],raw,e} if kind=='native-precise' else {z[0],raw}),'wrong derived receipt/artifact set')
+        need(set(paths)==({z[0],raw,e} if kind in ('native-precise','finish-common-dual') else {z[0],raw}),'wrong derived receipt/artifact set')
     elif kind.startswith('controlled-layer-'):
         need(len(paths)==2,'missing both controlled manufactured layers')
         need(precise(paths[0])[0]!=precise(paths[1])[0],'reused actual controlled capture')

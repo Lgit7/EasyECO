@@ -114,7 +114,7 @@ def check_tear_ops(tops,items,coordinate_step=.00001):
     for t in tops:
         q=vertices(t);matches=[i for i,v in enumerate(cand) if len(v)==4 and matched(q,v)]
         require(len(matches)==1 and matches[0] not in seen,'tear not matched 1:1 to planned native corners');seen.add(matches[0])
-def prove(layer,local,items,aobj,policy,model,outline,source,target,before,after,pre,post,objects,baseline_report,result_report,*,derived_pair=None):
+def prove(layer,local,items,aobj,policy,model,outline,source,target,before,after,pre,post,objects,baseline_report,result_report,*,derived_pair=None,stable_finish_scope=None,all_items=None,common_progress_seen=None):
     from skill_finish_exec import capture_binding
     capture_binding(source,before,pre);capture_binding(target,after,post)
     raw_before,raw_after=before,after
@@ -193,8 +193,19 @@ def prove(layer,local,items,aobj,policy,model,outline,source,target,before,after
     # An additional one-coordinate drift veto, NOT a substitute for the area,
     # clearance, feature, graph or source tests. Finite sagitta and annulus
     # uncertainty are INCLUDED in these before/after outer and inner envelopes.
-    for after_hi,before_lo in [(c[3],c[0]),(c[1],c[2])]:
-        require(after_hi.difference(local).difference(before_lo.buffer(step*.999,quad_segs=16)).is_empty,'real remote edge moved beyond 1 Gerber step')
+    old_remote=[after_hi.difference(local).difference(before_lo.buffer(step*.999,quad_segs=16))
+                for after_hi,before_lo in [(c[3],c[0]),(c[1],c[2])]]
+    common_proof=None
+    if not all(q.is_empty for q in old_remote):
+        require(stable_finish_scope is not None and derived_pair is not None and all_items is not None,
+                'real remote edge moved beyond 1 Gerber step')
+        from finish_common_material import prove_common
+        common_proof=prove_common(source,target,aobj,policy,outline,layer,roots,ao,bo,local,items,all_items,objects,net[0],
+                                  raw_before,raw_after,pre,post,before,after,derived_pair,stable_finish_scope,step,clear,edge,exact_bound,common_progress_seen)
+        common_proof['original_independent_whole_enclosure_remote_residual']=[
+            dict(is_empty=q.is_empty,area_mm2=q.area) for q in old_remote]
     require(sha(raw_before)==pre['gerber_sha256'] and sha(raw_after)==post['gerber_sha256'],'raw capture changed during proof')
     if derivatives:require([sha(before),sha(after)]==[d['derived_gerber_sha256'] for d in derivatives],'derived capture changed during proof')
-    return dict(**metrics,roundoff_reserve_mm2=5e-7,coordinate_step_mm=step,derivatives=derivatives,required_copper_clearance_mm=clear,required_edge_clearance_mm=edge,exact_edge_lower_mm=str(exact_bound),net_roots=len(roots[0]),owned_anchors=len(anchors),power_repour_binding=power_binding,level='precision-bounded finish CAM delta only; not manufacturing acceptance')
+    report=dict(**metrics,roundoff_reserve_mm2=5e-7,coordinate_step_mm=step,derivatives=derivatives,required_copper_clearance_mm=clear,required_edge_clearance_mm=edge,exact_edge_lower_mm=str(exact_bound),net_roots=len(roots[0]),owned_anchors=len(anchors),power_repour_binding=power_binding,level='precision-bounded finish CAM delta only; not manufacturing acceptance')
+    if common_proof is not None:report['strict_exact_common_material_proof']=common_proof
+    return report
