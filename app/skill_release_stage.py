@@ -509,7 +509,8 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
             vrmap,_=match_all_drills(source_vias,[],vr,[])
             if vrmap!={name:rounds[name] for name,*_ in source_vias}:raise ValueError('supplemental plated via drill inventory differs from main file')
     model,outline=region_model(board)
-    graph,copper,_,_=cam_capture(idx,cam,policy,outline)
+    graph,copper,_,_=cam_capture(idx,cam,policy,outline,
+        projection_binding={"design_files":receipt["design_files"],"gerber_sha256":receipt["gerber_sha256"]})
     # The independent physical proof must span the complete same source and
     # actual copper. No topology success if a count or full graph is missing.
     if set(copper)!={1,2} or graph.get('probe_pins')!=len(geom) or graph.get('components')!=len(saved) or graph.get('plated_holes')!=len(rounds) or graph.get('via_count')!=len(source_vias) or graph.get('embedded_vias')!=sum(map(len,embedded.values())):
@@ -538,6 +539,102 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
                 component_pad_anchors=len(geom),native_pth_expected=len(rounds)+len(slots),actual_plated_drills=len(rounds)+len(slots),actual_npth_drills=0,
                 source_round_drills=rounds,source_slot_drills=slots,issues=findings,
                 scope='fresh independent slot-aware topology proof; source plating/geometry, exact native pad map, actual full Excellon and both-side annulus graph; no electrical return, thermal, visual or manufacturing approval')
+
+
+def reference_projection_capture(index,board,cam,receipt,policy,connectivity,*,capture_directory,stage_directory):
+    """Fresh final capture, not earlier copper/finish reference projection.
+
+    Additional diagnostic for the existing two-layer single-GND Skill model.
+    Keep the independent release copper/drill graph as authority; neither
+    geometric projection nor attribution establishes electrical return.
+    """
+    import math
+    from skill_finish_exec import capture_binding
+    from skill_copper_stage import cam_capture,region_model
+    def need(ok,msg):
+        if not ok:raise ValueError("release reference projection: "+msg)
+    idx,files,pcb=capture_binding(index,cam,receipt)
+    need(Path(pcb).resolve()==Path(board).resolve(),"different final PCB")
+    root=Path(cam).resolve(strict=True).parent
+    stage=Path(stage_directory).resolve(strict=True)
+    need(root==Path(capture_directory).resolve(strict=True) and root.parent==stage,
+         "actual capture is not the current release stage export directory")
+    # The trusted release exporter wrote this receipt and these raw native
+    # records in its one fresh capture directory. Never compute a new receipt
+    # from whatever artifacts happen to be found alongside a prior board.
+    def exact_capture():
+        capture_binding(idx,cam,receipt)
+        need(json.loads((root/'capture-receipt.json').read_text('utf8'))==receipt,"different native capture receipt")
+        for name,key in (('native-component-pad-map.json','pad_map_sha256'),
+                         ('native-netlists.json','netlists_sha256'),('native-drc.json','drc_sha256')):
+            need(sha(root/name)==receipt.get(key),"native capture artifact mismatch: "+name)
+    exact_capture()
+    native=json.loads((root/'native-drc.json').read_text('utf8'))
+    padmap=json.loads((root/'native-component-pad-map.json').read_text('utf8'))
+    drc=native.get('results',{}).get('pcb',{})
+    need(native.get('design_files')==files==native.get('reopened_files') and
+         native.get('changed_on_open')==[] and
+         native.get('summary',{}).get('unchanged_readback') is True and
+         native.get('pad_map_errors')==[] and type(native.get('flylines')) is int and native['flylines']==0 and
+         type(receipt.get('flylines')) is int and receipt['flylines']==0 and
+         drc.get('state')=='passed' and type(drc.get('totalCount')) is int and drc['totalCount']==0 and
+         type(drc.get('failedItems')) is int and drc['failedItems']==0 and drc.get('violations')==[],
+         "fresh native PCB, pad or connectivity readback not clean")
+    need(isinstance(padmap,list) and bool(padmap) and type(receipt.get('component_count')) is int and
+         receipt['component_count']==len(padmap) and type(receipt.get('pad_count')) is int and
+         receipt['pad_count']>0 and receipt['pad_count']==sum(len(c['pads']) for c in padmap),"native pad map receipt mismatch")
+    # Do not use the projection parser as a replacement for the separate
+    # final source/plating/pad/drill/NPTH/full-component graph.
+    need(isinstance(connectivity,dict),"missing independent final CAM connectivity")
+    ordinary_layers=(set(connectivity.get('layers',{}))=={'1','2'} and
+                     all(type(v) is int and v>0 for v in connectivity['layers'].values()))
+    # The verified slot adapter uses the full physical graph's copper areas
+    # and exact G85/round drill maps instead of component-count-by-layer.
+    slot_layers=(isinstance(connectivity.get('source_slot_drills'),dict) and bool(connectivity['source_slot_drills'])
+                 and isinstance(connectivity.get('source_round_drills'),dict) and
+                 set(connectivity.get('copper_area_mm2',{}))=={'1','2'} and
+                 all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in connectivity['copper_area_mm2'].values()))
+    need(connectivity.get('pcb_sha256')==receipt['pcb_sha256'] and
+         connectivity.get('gerber_sha256')==receipt['gerber_sha256'] and connectivity.get('issues')=={} and
+         connectivity.get('component_pad_anchors')==receipt['pad_count'] and
+         type(connectivity.get('actual_plated_drills')) is int and
+         connectivity.get('native_pth_expected')==connectivity['actual_plated_drills'] and
+         (ordinary_layers or slot_layers),
+         "independent final CAM connectivity missing, stale or not clean")
+    critical=policy.get('critical_nets',[])
+    need(policy.get('ground_nets')==['GND'] and isinstance(critical,list) and bool(critical) and
+         all(type(n) is str and bool(n) for n in critical) and len(set(critical))==len(critical),
+         "unsupported final reference-net policy")
+    model,outline=region_model(pcb)
+    need(set(model['copper_layers'])=={1,2},"unsupported final copper-layer scope")
+    graph,_,_,_=cam_capture(idx,cam,policy,outline,
+        projection_binding={"design_files":receipt['design_files'],"gerber_sha256":receipt['gerber_sha256']})
+    need(graph.get('shorts')==[] and graph.get('splits')=={} and graph.get('ground_root_count')==1 and
+         graph.get('components')==receipt['component_count'] and graph.get('probe_pins')==receipt['pad_count'] and
+         type(graph.get('plated_holes')) is int and isinstance(graph.get('plated_slots'),dict) and
+         graph['plated_holes']+len(graph['plated_slots'])==connectivity['actual_plated_drills'] and
+         set(graph.get('orphan_area_mm2',{}))=={'1','2'} and
+         all(type(v) in (int,float) and math.isfinite(v) and 0<=v<=1e-8 for v in graph['orphan_area_mm2'].values()),
+         "opposite-plane projection physical graph is incomplete or conflicts with final topology")
+    if slot_layers:
+        need(graph['plated_slots']==connectivity.get('plated_slots') and
+             set(graph['plated_slots'])==set(connectivity['source_slot_drills']) and
+             graph['plated_holes']==len(connectivity['source_round_drills']),
+             "final slot/round inventory differs from independent slot proof")
+    proj=graph.get('reference_projection')
+    need(isinstance(proj,dict) and set(proj)==set(critical),"critical projection inventory mismatch")
+    for row in proj.values():
+        ks=('length_mm','opposite_ground_projection_mm','uncovered_mm','near_pth_mm','away_from_pth_mm')
+        need(all(k in row and type(row[k]) in (int,float) and math.isfinite(row[k]) and row[k]>=0 for k in ks),
+             "invalid final projection measurement")
+        need(abs(row['length_mm']-row['opposite_ground_projection_mm']-row['uncovered_mm'])<=1e-8 and
+             abs(row['near_pth_mm']+row['away_from_pth_mm']-row['uncovered_mm'])<=1e-8,
+             "final projection uncovered length does not conserve measurement")
+    exact_capture()
+    return dict(pcb_sha256=receipt['pcb_sha256'],gerber_sha256=receipt['gerber_sha256'],
+                design_files=files,pad_map_sha256=receipt['pad_map_sha256'],graph=graph,
+                scope='fresh independent final CAM geometric reference projection only; no impedance, load, thermal or manufacturing approval',
+                electrical_return_verified=False,manufacturing_approval=False)
 
 
 def milled_legend(board,cam,root):
@@ -604,7 +701,16 @@ def run(index:Path,context:dict)->dict:
                 except Exception as error:
                     issues.append('CAM copper/drill graph unsupported: '+str(exc))
                     issues.append('slot CAM verification unavailable: '+str(error))
-        if len(context.get("policy",{}).get("ground_nets",[]))>1:
+        policy=context.get("policy",{})
+        projection_required=policy.get("ground_nets")==["GND"] and bool(policy.get("critical_nets"))
+        if projection_required:
+            try:
+                evidence["reference_projection_capture"]=reference_projection_capture(
+                    index,board,cam,receipt,policy,evidence.get("cam_connectivity"),
+                    capture_directory=evidence_dir,stage_directory=stage)
+            except Exception as exc:
+                issues.append("independent final reference projection unavailable: "+str(exc))
+        if len(policy.get("ground_nets",[]))>1:
             try:
                 from domain_copper import current as domain_current
                 from skill_copper_stage import region_model,geom_commands,cam_capture
@@ -626,6 +732,8 @@ def run(index:Path,context:dict)->dict:
         if report['flylines'] not in (0,None) or report.get('summary',{}).get('pcb'):fb('retryable_geometry','Native PCB connectivity/DRC findings in the exact reopened candidate.',{'flylines':report['flylines'],'pcb':report.get('summary',{}).get('pcb',{})})
         if report.get('pad_map_errors') or 'cam_connectivity' not in evidence:fb('evidence_blocker','Independent exact pad, plating, drill or CAM graph proof incomplete.')
         if evidence.get('cam_connectivity',{}).get('issues'):fb('retryable_geometry','Actual same-revision CAM graph findings.',{'categories':list(evidence['cam_connectivity']['issues'])})
+        if projection_required and 'reference_projection_capture' not in evidence:
+            fb('evidence_blocker','Independent final same-revision reference projection unavailable; earlier geometry cannot prove the final CAM.')
         rem={k:v['overlap_mm2'] for k,v in evidence.get('both_side_legend',{}).items() if v['overlap_mm2']>1e-8}
         if rem:fb('retryable_geometry','Actual Gerber silk/mask intersections remain.',rem)
         fb('evidence_blocker','Independent visual/assembly, four contact classes and blind manufacturing reviewer remain necessary.')

@@ -121,7 +121,8 @@ def _plan_profile(index,cam,policy,inventory,proof,variant=0):
     idx,files,board=capture_binding(index,cam,proof)
     model,outline=region_model(board)
     if set(model['copper_layers'])!={1,2}:raise ValueError('teardrop execution supports two copper layers; unresolved multilayer scope')
-    pre,copper,ground,orphan=cam_capture(idx,cam,policy,outline)
+    pre,copper,ground,orphan=cam_capture(idx,cam,policy,outline,
+        projection_binding={"design_files":proof["design_files"],"gerber_sha256":proof["gerber_sha256"]})
     if pre['shorts'] or pre['splits'] or any(v>.005 for v in pre['orphan_area_mm2'].values()):raise ValueError('baseline copper graph not clean')
     clear=policy.get('clearance_mil',6)*MM
     if not .1<=clear<=1.5:raise ValueError('unsupported clearance rule')
@@ -350,8 +351,13 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
     _,a_files,a=capture_binding(source,before_cam,before_proof)
     _,b_files,b=capture_binding(target,after_cam,after_proof)
     _,outline=region_model(a)
-    p,c0,_,_=cam_capture(source,before_cam,policy,outline)
-    q,c1,_,_=cam_capture(target,after_cam,policy,outline)
+    # Independently re-read both exact captures. In particular the new
+    # rectangular PTH attribution is revision-bound, not a carried forward
+    # result from the earlier copper stage.
+    p,c0,_,_=cam_capture(source,before_cam,policy,outline,
+        projection_binding={"design_files":before_proof["design_files"],"gerber_sha256":before_proof["gerber_sha256"]})
+    q,c1,_,_=cam_capture(target,after_cam,policy,outline,
+        projection_binding={"design_files":after_proof["design_files"],"gerber_sha256":after_proof["gerber_sha256"]})
     if p['shorts'] or p['splits'] or q['shorts'] or q['splits'] or any(v>.005 for v in q['orphan_area_mm2'].values()):
         raise ValueError('baseline or result copper graph not clean')
     for k in ('probe_pins','components','plated_holes','plated_slots','via_count'):
@@ -410,4 +416,8 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
                 raise ValueError('native/cam teardrop mismatch '+it['id'])
             out.append(dict(id=it['id'],body=it['body'],actual_added_mm2=gain,candidate_contact=it['candidate_contact'],uncovered_fraction=missing))
     if len(out)!=len(items):raise ValueError('manufacturing contact coverage mismatch')
-    return dict(teardrop_created=out,teardrop_repour=actual_repour,repour_locality=locality,layer_deltas=layers,before_cam=p,after_cam=q,before_binding=a_files,after_binding=b_files,before_gerber_sha256=sha(before_cam),after_gerber_sha256=sha(after_cam),scope='bounded actual copper addition only; independent contact / assembly / analog proof still required')
+    # Do not label data obtained from a previously bound snapshot with a
+    # different final archive SHA if either archive or project has changed.
+    capture_binding(source,before_cam,before_proof)
+    capture_binding(target,after_cam,after_proof)
+    return dict(teardrop_created=out,teardrop_repour=actual_repour,repour_locality=locality,layer_deltas=layers,before_cam=p,after_cam=q,before_binding=a_files,after_binding=b_files,before_gerber_sha256=before_proof["gerber_sha256"],after_gerber_sha256=after_proof["gerber_sha256"],scope='bounded actual copper addition only; independent contact / assembly / analog proof still required')
