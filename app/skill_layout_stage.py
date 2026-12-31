@@ -618,8 +618,9 @@ def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
     from layout_copper_constraints import explicit_plan,bank_constraints
     plan=explicit_plan(rules);keep=bank_constraints(m,pos,rules,plan)
     from power_bank_preflight import evaluate_bank_geometry
+    from copper_generation_margin import generation_edge_mm
     return evaluate_bank_geometry(pads,frame,plans,float(rules.get('clearance_mil',6)),
-        edge_clearance_mm=plan['edge_clearance_mm'] if plan else .5,
+        edge_clearance_mm=generation_edge_mm(rules),
         keepouts=keep,topology=m.get('power_topology'),ground_nets=m['ground'],
         critical_pairs=pairs,quick=quick,
         planned_ground_layers=plan['layers'] if plan and not m.get('domain_layout') and set(m['ground'])=={plan['net']} else [])

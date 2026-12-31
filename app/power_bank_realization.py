@@ -3,6 +3,7 @@ No native writes. Failure falls back to the existing corridor planner; all
 production proof still comes from physical repour, CAM and native DRC.
 """
 import math
+from copper_generation_margin import generation_edge_mm
 from shapely.geometry import Point,LineString,Polygon
 from shapely.ops import unary_union
 from power_bank_preflight import evaluate_bank_geometry, _components
@@ -30,7 +31,7 @@ def prepared_bank_report(vis,outline,policy,keepouts):
     rows.extend(dict(layer=e['layer'],flags=['POUR'],bounds_mm=e['bounds_mm']) for e in policy.get('copper_plan',{}).get('excluded_regions_mm',[]))
     return evaluate_bank_geometry(native_pad_rectangles(vis),frame,policy.get('power_copper_plan',[]),
                                   float(policy.get('clearance_mil',6)),
-                                  edge_clearance_mm=float(policy.get('copper_plan',{}).get('edge_clearance_mm',.5)),
+                                  edge_clearance_mm=generation_edge_mm(policy),
                                   keepouts=rows,topology=policy.get('power_topology'),
                                   ground_nets=policy.get('ground_nets',['GND']),critical_pairs=policy.get('critical_pairs',[]))
 

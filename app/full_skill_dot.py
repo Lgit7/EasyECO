@@ -311,7 +311,7 @@ class FullSkillDot:
             "preflight":("matched_pins","baseline_errors"),
             "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt"),
             "route":("attempts","selected","route_plan","layout_feedback","dot_review"),
-            "copper":("actual_copper","saved_pours","native_operation","cam","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan"),
+            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan"),
             "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight"),
             "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces")}
         proofs=[]

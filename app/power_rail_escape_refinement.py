@@ -31,7 +31,8 @@ def refine(m,route_policy,layout,original_paths,rail_policy,*,max_attempts=12):
     # Additional capabilities need explicit masks. Never silently discard a keepout.
     if not 0.3<=neck<=w<=5 or rail_policy.get('keepout_plan') or rail_policy.get('copper_plan',{}).get('excluded_regions_mm') or m.get('static_mechanical') or m.get('milled_cutouts'):return hold('unsupported specific board masks or rail policy')
     if not original_paths or len(original_paths)>96:return hold('no small bound path set')
-    clear=float(route_policy['clearance_mil'])*.0254;edge=float(rail_policy.get('copper_plan',{}).get('edge_clearance_mm',.5))
+    from copper_generation_margin import generation_edge_mm
+    clear=float(route_policy['clearance_mil'])*.0254;edge=generation_edge_mm(rail_policy)
     if clear<=0 or edge<=0:return hold('no positive physical clearances')
     fr=box(*(t*.0254 for t in m['bounds'])).buffer(-edge,join_style=2)
     # Preserve explicit geometry constraints that actually reach the copper model.

@@ -73,7 +73,8 @@ def stitching_geometry(model,positions,pads,frame,corridors,rules,ground):
     if not valid_bounds(frame):return None
     clear=rules.get('clearance_mil',8)
     if not number(clear) or clear<=0:return None
-    allowed=box(*frame).buffer(-p['edge_clearance_mm']/MM,join_style=2)
+    from copper_generation_margin import generation_edge_mm
+    allowed=box(*frame).buffer(-generation_edge_mm(rules)/MM,join_style=2)
     excluded=[box(*(z/MM for z in e['bounds_mm'])) for e in p['excluded_regions_mm']]
     for e in component_keepouts(model,positions,rules):
         if set(e['flags']) & {'VIA','POUR','FILL','TRACK'}:excluded.append(box(*(z/MM for z in e['bounds_mm'])))

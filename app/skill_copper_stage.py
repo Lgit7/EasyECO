@@ -85,6 +85,18 @@ def geom_commands(cmds):
  p=Polygon(points)
  if not p.is_valid or p.is_empty:raise ValueError("invalid native region geometry")
  return p
+def _fixed_straight_region(cmds):
+ # The preview polygon for A/CIRCLE is an inscribed approximation; it
+ # can hide a true native extremum outside the positive generation guard.
+ # Require exact straight contour primitives for unchanged fixed pours.
+ # Curves and future commands need explicit re-planning, not a tolerance.
+ rectangle=(len(cmds)==1 and len(cmds[0])==6 and cmds[0][0]=="R" and cmds[0][-1]==0)
+ polygon=(len(cmds)>=4 and len(cmds[0])==3 and cmds[0][0]=="M"
+          and cmds[-1]==["Z"] and all(len(c)==3 and c[0]=="L" for c in cmds[1:-1]))
+ if not (rectangle or polygon):
+  raise ValueError("fixed existing copper curve or unsupported contour lacks exact positive outer generation margin proof; explicit re-plan required")
+ return geom_commands(cmds)
+
 def region_model(board):
  m=collect_regions(records(board,"PCB"))
  if m["omitted"]:raise ValueError("unresolved native copper/outline objects: "+str(m["omitted"])[:400])
@@ -112,6 +124,14 @@ def _legacy_plan_regions(index,policy):
   if any(not p["net"] or p["layer"] not in active_layers or p["locked"] for p in existing):
    raise ValueError("locked/unknown native copper definition")
   if any(p["ignored_paths"] for p in existing):raise ValueError("multiple contour definitions not verified")
+  if policy.get("copper_plan") is not None:
+   from copper_generation_margin import outer_generation_region
+   fixed_guard=outer_generation_region(outline,policy)
+   for item in existing:
+    groups=item.get("groups")
+    if (not groups or any(not g.get("paths") or len(g["paths"])!=1 for g in groups)
+        or any(not fixed_guard.covers(_fixed_straight_region(g["paths"][0])) for g in groups)):
+     raise ValueError("fixed existing copper definition cannot preserve the positive outer generation margin; explicit re-plan required")
   return "rebuild",[],m
  plan=policy.get("copper_plan")
  if not isinstance(plan,dict) or set(plan)!={"net","layers","edge_clearance_mm","excluded_regions_mm","rationale"}:
@@ -137,7 +157,10 @@ def _legacy_plan_regions(index,policy):
  # Keep the locked native internal cutout; the editor must clip copper on rebuild.
  # Explicit per-layer rectangular cutout exclusions must contain the full
  # opening plus the edge margin, and strict post-export CAM verifies them.
- region=outer.buffer(-edge,join_style=2)
+ # Inset the physical outer boundary by the generation guard, without
+ # changing exclusions or the original strict requested edge threshold.
+ from copper_generation_margin import outer_generation_region
+ region=outer_generation_region(outline,policy)
  if region.is_empty:raise ValueError("no valid copper area")
  result=[]
  for layer in layers:
@@ -168,6 +191,10 @@ class PowerGeometryError(ValueError):
 
 def plan_regions(index,policy):
     from power_copper import resolve_keepouts,keepout_native_specs,native_keepout_violations,power_specs
+    from copper_generation_margin import derive as derive_generation_margin
+    # Before any geometry creation, independently bind the actually saved
+    # board rules. A carried layout policy must match this recomputation.
+    policy,edge_receipt=derive_generation_margin(index,policy,binding(index))
     resolved=resolve_keepouts(index,policy)
     if len(policy.get("ground_nets",[]))>1 and resolved:
         raise ValueError("additional component keepouts require explicit separate domain review")
@@ -192,6 +219,7 @@ def plan_regions(index,policy):
     m['resolved_keepouts']=resolved
     m['keepout_specs']=keepout_native_specs(resolved)
     m['power_proof']=proof
+    if edge_receipt is not None:m['copper_generation_guard']=edge_receipt
     return action,regions,m
 
 
@@ -671,6 +699,7 @@ def _run(index,context,trial=False,subset=None):
   ev.update(input_binding=old,action=action,regions=regions,pre_regions=before["totals"],source_binding=context.get("source_binding"))
   from power_copper import read_created_keepouts,native_keepout_violations,write_native_keepouts
   ev["resolved_keepouts"]=before["resolved_keepouts"];ev["power_proof"]=before["power_proof"]
+  if before.get("copper_generation_guard"):ev["copper_generation_guard"]=before["copper_generation_guard"]
   if before.get("domain_plan"):ev["domain_plan"]=before["domain_plan"]
   old_regions={i:o for t,i,o in records(board,"PCB") if t=="REGION"}
   dest=stage/"NativeWork";copy_project(idx.parent,dest,symlinks=False);candidate=dest/idx.name

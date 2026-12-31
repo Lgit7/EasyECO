@@ -215,7 +215,15 @@ def power_specs(index,policy,outline,keepouts):
         if any(not any(g.distance(Point(c['xy']))<.025 for g in lines) for c in centres):
             fail('not all same-layer power pad endpoints mapped on route centreline: '+net)
         route=unary_union(lines)
+        # Preserve the original internal cutout/keepout clearances. Apply
+        # the positive generation guard only at the physical outer boundary.
+        from copper_generation_margin import outer_generation_region
         allowed=outline.buffer(-policy.get('copper_plan',{}).get('edge_clearance_mm',.5),join_style=2)
+        if policy.get('copper_plan') is not None:
+            outer_guard=outer_generation_region(outline,policy)
+            if not outer_guard.covers(route) or any(not outer_guard.covers(Point(*c['xy'])) for c in centres):
+                fail('positive outer copper generation guard excludes a main current anchor or route; layout re-plan needed: '+net)
+            allowed=allowed.intersection(outer_guard)
         for k in keepouts:
             if k['layer']==l and 'POUR' in k['flags']:allowed=allowed.difference(box(*k['bounds_mm']))
         for e in policy.get('copper_plan',{}).get('excluded_regions_mm',[]):
