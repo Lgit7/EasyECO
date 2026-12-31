@@ -634,11 +634,24 @@ def material_improvement(rank, previous):
         return rank[:-1]<previous[:-1]
     return previous[-1]-rank[-1]>=max(.1,abs(previous[-1])*.005)
 
-def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None,dot_full_minutes=None):
+def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None,dot_full_minutes=None,
+            diagnostic_inherited_import_changes=None):
     index, source_files, _, _=inspect_project(index)
     original=Path(original_source or index).resolve(strict=True)
     run_dir=Path(run_dir).resolve(strict=True)
     plain(run_dir)
+    diagnostic_reference=None
+    diagnostic_reference_files=None
+    inherited_diagnostic=None
+    diagnostic_evidence_hashes={}
+    if diagnostic_inherited_import_changes is not None:
+        must(diagnostic is True and original==index,
+             "Inherited Import Changes requires explicit diagnostic and an ordinary saved native working source")
+        diagnostic_reference,diagnostic_reference_files,_,_=inspect_project(diagnostic_inherited_import_changes)
+        must(diagnostic_reference!=index and diagnostic_reference.parent!=index.parent
+             and diagnostic_reference.parent not in index.parents and index.parent not in diagnostic_reference.parents
+             and allowed_destination(diagnostic_reference.parent,run_dir),
+             "Inherited Import Changes requires independent original source and output outside both sources")
     must(allowed_destination(index.parent,run_dir),"输出目录与源项目冲突")
     manifest_path=run_dir/"skill-flow.json"
     must(not manifest_path.exists() and not (run_dir/"stages").exists(),"任务目录已有流程，不能复用旧报告")
@@ -676,6 +689,13 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         if skill_version is not None:must(layout_skill.snapshot()==skill_version,"布局技能在执行中变化，需按新版本重新核验")
         if study_snapshot is not None:study_unchanged(study_snapshot)
         must(binding(index)==source_files and source_identity(index,original)==original_binding,"原工程已变化，停止；旧候选不可验收")
+        if diagnostic_reference is not None:
+            must(binding(diagnostic_reference)==diagnostic_reference_files,
+                 "Independent original diagnostic source changed; stop")
+            if inherited_diagnostic is not None:
+                must(data["inherited_import_changes_diagnostic"]["scope_sha256"]==digest(inherited_diagnostic)
+                     and all(file_sha(path)==sha for path,sha in diagnostic_evidence_hashes.items()),
+                     "Inherited diagnostic report/raw evidence changed; stop")
         if power_width_receipt is not None:
             must(digest(policy_original)==power_width_receipt["requested_normalized_policy_sha256"] and
                  digest(width_effective_base)==power_width_receipt["effective_policy_sha256"],
@@ -737,18 +757,64 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         data['study_snapshot']=study_snapshot
         dump(manifest_path,data)
         progress("完整 Skill · 1/6 原生双网表与源工程预检")
-        baseline=native_run(index,pcb_scope=True,netlist_authority=True,original_source=original)
+        current_diagnostic_exports={}
+        baseline=native_run(index,pcb_scope=True,netlist_authority=True,original_source=original,
+                            **({"export_capture":current_diagnostic_exports} if diagnostic_reference is not None else {}))
         source_saved=saved_identity(index)[0]
         dump(pre/"native-baseline.json",baseline)
         authority=require_current(index,baseline.get("native_authority"),original_source=original)
         check=summarize(baseline)
         must(not check["schematic"].get("fatalError") and not check["schematic"].get("error"),"原生原理图存在错误")
-        must(set(check["pcb"])<= {"No Connection"},"原生未布线基线存在非开路违规")
+        if diagnostic_reference is None:
+            must(set(check["pcb"])<= {"No Connection"},"原生未布线基线存在非开路违规")
+        else:
+            # No old receipt, policy or model result may serve as authority.
+            # The original EDA project is opened by native_run only in its
+            # independent temporary copy; both native calls must be fresh.
+            must(set(check["pcb"])<= {"No Connection","Netlist Error"} and
+                 check["pcb"].get("Netlist Error")==1,
+                 "Explicit inherited diagnostic requires exactly one current Netlist Error")
+            unchanged()
+            original_diagnostic_exports={}
+            original_diagnostic_native=native_run(diagnostic_reference,pcb_scope=True,
+                netlist_authority=True,original_source=diagnostic_reference,
+                export_capture=original_diagnostic_exports)
+            dump(pre/"diagnostic-original-native.json",original_diagnostic_native)
+            dump(pre/"diagnostic-original-exports.json",original_diagnostic_exports)
+            dump(pre/"diagnostic-current-exports.json",current_diagnostic_exports)
+            from inherited_import_gate import verify as verify_inherited_import
+            inherited_diagnostic=verify_inherited_import(diagnostic_reference,index,
+                original_diagnostic_native,baseline,original_diagnostic_exports,current_diagnostic_exports,
+                original_files=diagnostic_reference_files,current_files=source_files,
+                session_id=data["session_id"],policy_sha256=policy_sha)
+            dump(pre/"inherited-import-changes-diagnostic.json",inherited_diagnostic)
+            data["inherited_import_changes_diagnostic"]={
+                "source":str(diagnostic_reference),"state":"needs_review","diagnostic_only":True,
+                "release_ready":False,"receipt":str(pre/"inherited-import-changes-diagnostic.json"),
+                "receipt_sha256":file_sha(pre/"inherited-import-changes-diagnostic.json"),
+                "scope_sha256":digest(inherited_diagnostic)}
+            diagnostic_evidence_hashes.update({
+                pre/name:file_sha(pre/name) for name in (
+                    "native-baseline.json","diagnostic-original-native.json","diagnostic-original-exports.json",
+                    "diagnostic-current-exports.json","inherited-import-changes-diagnostic.json")})
+            data["diagnostic"]=True
+            data["issues"]=[inherited_diagnostic["limitation"]]
+            dump(manifest_path,data)
         unchanged()
         from precision_cam_scope import choose as choose_cam_scope
         precision_scope=choose_cam_scope(index,source_files,effective_policy_base,authority["matched_pins"],explicit_dot=bool(dot_requested and not route_api_config_sha256),session_id=data["session_id"],auth=AUTH)
         data["precision_cam_scope"]=precision_scope
-        save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check,"precision_cam_scope":precision_scope},pre,source_files,None,source_files)
+        pre_evidence={"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],
+                      "baseline_errors":check,"precision_cam_scope":precision_scope}
+        if inherited_diagnostic is not None:
+            pre_evidence["inherited_import_changes_diagnostic"]=data["inherited_import_changes_diagnostic"]
+            pre_evidence["inherited_import_changes_diagnostic_sha256"]=digest(inherited_diagnostic)
+            hold=inherited_diagnostic["limitation"]
+            pre_feedback=[dict(kind="engineering_blocker",source_stage="preflight",message=hold,refs=[],nets=[],metrics={})]
+            save_stage("preflight","源工程预检","needs_review",[hold],pre_evidence,pre,source_files,None,source_files,
+                       feedback=pre_feedback)
+        else:
+            save_stage("preflight","源工程预检","passed",[],pre_evidence,pre,source_files,None,source_files)
         preflight=data["stages"][0]
         if dot_requested:
             from full_skill_dot import FullSkillDot
@@ -760,6 +826,8 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 effective=precision_scope['effective_policy_sha256']
                 must(scope_width.get("effective_policy_sha256",effective)==effective,"precision selection effective local policy changed")
                 scope_width["effective_policy_sha256"]=effective
+            if inherited_diagnostic is not None:
+                scope_width["inherited_import_changes_diagnostic_sha256"]=digest(inherited_diagnostic)
             dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,precision_cam_scope_sha256=precision_scope['scope_sha256'],**scope_width)
             data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
                                         origin="explicit_full_skill_dot",manufacturing_approval=False)
@@ -959,6 +1027,11 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         if key=="release":
                             # Digital manufacturing evidence is not first-article / user signoff.
                             must(not issues,"独立制造验收存在未解决问题")
+                            # Even if a later candidate receives clean DRC, this
+                            # explicitly diagnostic-only run cannot self-release.
+                            if inherited_diagnostic is not None:
+                                status="needs_review"
+                                issues=[inherited_diagnostic["limitation"]]
                     feedback=normalize_feedback(key,result,evidence,known_refs,known_nets)
                     if derived:
                         feedback.append(dict(kind="engineering_blocker",source_stage=key,
@@ -1172,6 +1245,14 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             except Exception:
                 pass
         data.update(state="blocked",candidate=None,issues=[f"{type(error).__name__}: {error}"],stopped_at="preflight" if not data["stages"] else data["stages"][-1]["stage"])
+    if inherited_diagnostic is not None:
+        # The original finding can NEVER be "passed" by a later diagnostic
+        # round. Preserve the hold even after errors or best-round selection.
+        data["diagnostic"]=True
+        data["release_ready"]=False
+        data["published"]=False
+        if data["state"]=="ready_for_user_review":data["state"]="needs_review"
+        data["issues"]=list(dict.fromkeys([*data["issues"],inherited_diagnostic["limitation"]]))
     if dot is not None:
         dot.finish("complete" if data["state"]=="ready_for_user_review" else "failed",
                    "All implemented local gates and independent Dot audit passed; not manufacturing approval"
@@ -1193,9 +1274,12 @@ def main():
     p.add_argument("--route-api-config-sha256",help="explicitly authorized API profile fingerprint; only route stage receives authorization")
     p.add_argument("--dot-full-minutes",type=int,choices=(-1,30,60,120),help="explicit full Skill current-Dot handoff; -1 until accepted or genuine blocker")
     p.add_argument("--diagnostic",action="store_true",help="only collect downstream evidence when safe; never pass/release")
+    p.add_argument("--diagnostic-inherited-import-changes",type=Path,
+        help="diagnostic ONLY with a separate exact original native project, two fresh native captures; never release")
     args=p.parse_args()
     try:
-        result=execute(args.index,args.run_dir,args.policy,args.original_source,diagnostic=args.diagnostic,route_api_config_sha256=args.route_api_config_sha256,dot_full_minutes=args.dot_full_minutes)
+        result=execute(args.index,args.run_dir,args.policy,args.original_source,diagnostic=args.diagnostic,route_api_config_sha256=args.route_api_config_sha256,dot_full_minutes=args.dot_full_minutes,
+                       diagnostic_inherited_import_changes=args.diagnostic_inherited_import_changes)
     except Exception as e:
         result=dict(state="blocked",issues=[str(e)],release_ready=False,published=False,error=str(e))
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))

@@ -128,7 +128,8 @@ def audit_schema(payload):
 
 class FullSkillDot:
     def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
-                 effective_policy_sha256=None,precision_cam_scope_sha256=None):
+                 effective_policy_sha256=None,precision_cam_scope_sha256=None,
+                 inherited_import_changes_diagnostic_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
@@ -145,6 +146,10 @@ class FullSkillDot:
             from full_route_intent import hex_sha
             require(hex_sha(precision_cam_scope_sha256),'Invalid trusted precision CAM selection digest')
             scope['precision_cam_scope_sha256']=precision_cam_scope_sha256
+        if inherited_import_changes_diagnostic_sha256 is not None:
+            from full_route_intent import hex_sha
+            require(hex_sha(inherited_import_changes_diagnostic_sha256),"Invalid inherited diagnostic scope digest")
+            scope["inherited_import_changes_diagnostic_sha256"]=inherited_import_changes_diagnostic_sha256
         self.receipts=[]
         self.layout_plans=[]
         self.last_plan=None
@@ -319,7 +324,7 @@ class FullSkillDot:
         # Keep only this board's direct design and measured stage evidence.
         # In particular don't relay private study files or full local tool logs.
         keys={
-            "preflight":("matched_pins","baseline_errors","precision_cam_scope"),
+            "preflight":("matched_pins","baseline_errors","precision_cam_scope","inherited_import_changes_diagnostic_sha256"),
             "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt","effective_power_width_policy","effective_copper_generation_guard"),
             "route":("attempts","selected","route_plan","layout_feedback","dot_review","effective_power_width_policy","effective_copper_generation_guard"),
             "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","ground_generation_grid","precision_cam_scope","precision_cam_stage_binding","precision_cam_required","initial_copper_stability","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
@@ -327,6 +332,11 @@ class FullSkillDot:
             "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
         from precision_cam_scope import validate as validate_precision_scope,MODE
         pre=next((s for s in stages if s["stage"]=="preflight"),None)
+        trusted_diag=self.flow.scope.get("inherited_import_changes_diagnostic_sha256")
+        pre_diag=pre["evidence"].get("inherited_import_changes_diagnostic_sha256") if pre is not None else None
+        if trusted_diag is not None or pre_diag is not None:
+            require(trusted_diag is not None and trusted_diag==pre_diag and pre["status"]=="needs_review",
+                    "Inherited original Import Changes diagnostic scope changed")
         precision_scope=pre["evidence"].get("precision_cam_scope") if pre is not None else None
         selected_precision=False
         trusted_scope=self.flow.scope.get("precision_cam_scope_sha256")
