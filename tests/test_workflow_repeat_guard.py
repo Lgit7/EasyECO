@@ -100,4 +100,39 @@ class RepeatCapture(unittest.TestCase):
                 return None if name=='power_repour_binding' else fake_spec(name)
             with patch.object(importlib.util,'find_spec',side_effect=missing_spec),patch.object(sp,'file_sha',side_effect=hash_version):
                 self.assertIsNone(sp.copper_repeat_engine_sha256())
+    def _finish_module_content_binds_completed_repeat_engine_key(self, name):
+        import skill_pipeline as sp, importlib.util
+        from types import SimpleNamespace
+        source=Path(__file__).resolve().parents[1]/'app'/(name+'.py')
+        original=source.read_bytes()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'.artifacts') as folder:
+            fixture=Path(folder)/source.name
+            missing=Path(folder)/('absent-'+source.name)
+            fixture.write_bytes(original)
+            def fake_spec(module):
+                return SimpleNamespace(origin=str(fixture if module==name else Path('synthetic')/(module+'.py')))
+            def hash_version(path):
+                return sha_bytes(path.read_bytes()) if path in (fixture,missing) else sha_bytes(path.name.encode())
+            with patch.object(importlib.util,'find_spec',side_effect=fake_spec),patch.object(sp,'file_sha',side_effect=hash_version):
+                first=sp.copper_repeat_engine_sha256()
+                fixture.write_bytes(original+b"\n# independent synthetic finish dependency revision\n")
+                second=sp.copper_repeat_engine_sha256()
+            self.assertIsNotNone(first);self.assertIsNotNone(second);self.assertNotEqual(first,second)
+            self.assertEqual(source.read_bytes(),original)
+            def absent_file(module):
+                return SimpleNamespace(origin=str(missing)) if module==name else fake_spec(module)
+            def absent_spec(module):
+                return None if module==name else fake_spec(module)
+            for resolver in (absent_file,absent_spec):
+                with patch.object(importlib.util,'find_spec',side_effect=resolver),patch.object(sp,'file_sha',side_effect=hash_version):
+                    self.assertIsNone(sp.copper_repeat_engine_sha256())
+
+    def test_finish_stage_change_or_missing_disables_completed_repeat_reuse(self):
+        self._finish_module_content_binds_completed_repeat_engine_key('skill_finish_stage')
+
+    def test_finish_exec_change_or_missing_disables_completed_repeat_reuse(self):
+        self._finish_module_content_binds_completed_repeat_engine_key('skill_finish_exec')
+
+    def test_silk_owner_change_or_missing_disables_completed_repeat_reuse(self):
+        self._finish_module_content_binds_completed_repeat_engine_key('silk_owner_planning')
 if __name__=="__main__":unittest.main(verbosity=2)

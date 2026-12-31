@@ -382,7 +382,7 @@ def verify_delta(source,target,before_cam,after_cam,items,policy,before_proof,af
         for k,v in aobj.items():
             w=silkobj[k]
             if v==w:continue
-            if k[0]!='ATTR' or v.get('key')!='Designator' or not v.get('valueVisible') or {i:x for i,x in v.items() if i not in ('x','y','angle')}!={i:x for i,x in w.items() if i not in ('x','y','angle')}:
+            if k[0]!='ATTR' or v.get('key')!='Designator' or not v.get('valueVisible') or v.get('locked') or {i:x for i,x in v.items() if i not in ('x','y','angle')}!={i:x for i,x in w.items() if i not in ('x','y','angle')}:
                 raise ValueError('silk scope changed non-designator objects')
         aobj=silkobj
     expected={('TEARDROP',x['id']):x['body'] for x in items}

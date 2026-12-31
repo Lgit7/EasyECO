@@ -111,7 +111,7 @@ def inventory(board,root):
     finally:sys.path.remove(str(root/'scripts'))
 
 
-def optimize_silk(index,board,files,stage,root,cam=None):
+def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
     """One bounded real Designator-only pass on separate copy.
 
     Conservative Qt text/body envelopes; optional actual same-revision mask
@@ -179,11 +179,13 @@ def optimize_silk(index,board,files,stage,root,cam=None):
         r=text_path(t).boundingRect()
         if r.isEmpty():raise ValueError('missing glyph geometry '+t['text'])
         return qbox(r,t.get('stroke_width',0)/2+2)
+    attr_records={i:o for typ,i,o in records(board,'PCB') if typ=='ATTR'}
     labels=[t for t in v['texts'] if t.get('source_type')=='ATTR' and t.get('key')=='Designator' and t.get('ref') in envelopes and t['layer'] in (3,4)]
     if len(labels)!=len(parts) or len({t['ref'] for t in labels})!=len(parts):raise ValueError('incomplete visible designator coverage')
     fixed=defaultdict(list)
+    locked={t['id'] for t in labels if attr_records.get(t['id'],{}).get('locked')}
     for t in v['texts']:
-        if t not in labels and t.get('layer') in (3,4):fixed[t['layer']].append(text_geom(t))
+        if (t not in labels or t['id'] in locked) and t.get('layer') in (3,4):fixed[t['layer']].append(text_geom(t))
     original={t['id']:text_geom(t) for t in labels};layout={s:union_all(obstacles[s]) for s in (3,4)}
     changes={};placed=defaultdict(list);audit=[]
     # Hardest original label intersections first; prioritize proximity and
@@ -191,6 +193,8 @@ def optimize_silk(index,board,files,stage,root,cam=None):
     labels.sort(key=lambda t:(not original[t['id']].intersects(layout[t['layer']]),-len(t['text']),t['ref']))
     for t in labels:
         side=t['layer'];ref=t['ref'];own=envelopes[ref];a,bx,c,d=own.bounds;orig=original[t['id']];cx=(a+c)/2;cy=(bx+d)/2;others=fixed[side]+placed[side]
+        if t['id'] in locked:
+            audit.append(dict(ref=ref,unresolved='locked native designator; independent review required'));continue
         best=None
         # Evaluate the actual mask and nearby labels only in the reachable window.
         window=own.buffer(480).envelope
@@ -221,6 +225,26 @@ def optimize_silk(index,board,files,stage,root,cam=None):
         if best[0][0] and not best[0][1]<orig.intersection(layout[side]).area:xx,yy,ang,g,gap,mis=t['x'],t['y'],t['angle'],orig,0,True
         placed[side].append(g);changes[t['id']]=(round(xx,6),round(yy,6),ang)
         audit.append(dict(ref=ref,overlap_bbox_mil2=g.intersection(layout[side]).area,gap_mil=gap,ownership_ambiguous=mis))
+    ownership=dict(mode='not_selected',reason='real native capture identity unavailable',ownership_verified=False,release_authorized=False)
+    if cam is not None and proof is not None:
+        from silk_owner_planning import refine
+        legacy=changes
+        changes,ownership,_=refine(index,cam,proof,changes)
+        if ownership['mode']=='actual_local_stroke_placement_observation':
+            ownership['planned_pose_by_id']={k:list(v) for k,v in changes.items()}
+            for row in audit:
+                ref=row['ref'];t=next(t for t in labels if t['ref']==ref)
+                if t['id'] in locked:continue
+                if changes.get(t['id'])!=legacy.get(t['id']):
+                    pose=changes.get(t['id'],(t['x'],t['y'],t['angle']))
+                    g=text_geom(dict(t,x=pose[0],y=pose[1],angle=pose[2]))
+                    others=[text_geom(dict(q,x=w[0],y=w[1],angle=w[2]))
+                         for q in labels if q['id']!=t['id'] and q['layer']==t['layer']
+                         for w in [changes.get(q['id'],(q['x'],q['y'],q['angle']))]]
+                    gap=min([g.distance(layout[t['layer']]),*(g.distance(x) for x in others+fixed[t['layer']])])
+                    row.update(overlap_bbox_mil2=g.intersection(layout[t['layer']]).area,gap_mil=gap,
+                               ownership_ambiguous=ref in ownership['unresolved'])
+                    if ref in ownership['unresolved']:row['unresolved']='no clear-owner candidate; native placement retained'
     before=sum(g.intersects(layout[t['layer']]) for t in labels for g in [original[t['id']]])
     if not changes:raise ValueError('no safe silk candidates')
     if stage==index.parent or index.parent in stage.parents:raise ValueError('silk stage inside source')
@@ -233,6 +257,7 @@ def optimize_silk(index,board,files,stage,root,cam=None):
         if typ=='DOCHEAD':in_pcb=json.loads(tail.rstrip('|\r\n'))['docType']=='PCB'
         if in_pcb and typ=='ATTR' and k in changes:
             body=json.loads(tail.rstrip('|\r\n'));assert body.get('key')=='Designator' and body.get('valueVisible')
+            if body.get('locked') or k in locked:raise ValueError('locked native designator movement')
             if k in seen:raise ValueError('duplicate designator ID')
             seen.add(k);body['x'],body['y'],body['angle']=changes[k];lines[i]=h+'||'+json.dumps(body,ensure_ascii=False,separators=(',',':'))+'|'+end
     if seen!=set(changes):raise ValueError('designator patch coverage mismatch')
@@ -240,7 +265,7 @@ def optimize_silk(index,board,files,stage,root,cam=None):
     target.write_bytes(updated)
     # Native parser and full record byte/order difference protect every other object.
     if read(target)!=b or binding(index)!=files:raise ValueError('silk-only electrical scope mismatch')
-    out=dict(candidate_index=str(dest),input_pcb_sha256=sha(board),candidate_pcb_sha256=sha(target),changed_designators=len(changes),baseline_envelope_intersections=before,remaining_envelope_intersections=sum(x.get('overlap_bbox_mil2',1)>0 for x in audit),under6mil_or_unresolved=sum(x.get('gap_mil',0)<6 for x in audit),audit=audit,scope='provisional native ATTR geometry only; real CAM re-export and reviewer required')
+    out=dict(candidate_index=str(dest),input_pcb_sha256=sha(board),candidate_pcb_sha256=sha(target),changed_designators=len(changes),baseline_envelope_intersections=before,remaining_envelope_intersections=sum(x.get('overlap_bbox_mil2',1)>0 for x in audit),under6mil_or_unresolved=sum(x.get('gap_mil',0)<6 for x in audit),audit=audit,ownership_planning=ownership,scope='provisional native ATTR geometry only; real CAM re-export and reviewer required')
     return out
 
 def contact_feedback(rows,parts,counts):
@@ -346,9 +371,14 @@ def run(index:Path,context:dict)->dict:
                 evidence['before_legend']=both_side_legend(cam,root)
                 planned,ledger=plan(index,cam,policy,inv,proof)
                 evidence['contact_dispositions']=ledger
-                silk=optimize_silk(index,board,files,stage,root,cam)
+                silk=optimize_silk(index,board,files,stage,root,cam,proof)
                 silk['mask_sha256']=sha(cam)
                 evidence['silk_candidate']=silk
+                ownership=silk.get('ownership_planning',{})
+                evidence['silk_ownership_planning']=ownership
+                if ownership.get('unresolved'):
+                    issues.append('unresolved designator body ownership: '+str(ownership['unresolved']))
+                    fb('retryable_geometry','Actual local stroke placement cannot establish enough owner separation; independent glyph/assembly review required.',ownership['unresolved'])
                 silk_index=Path(silk['candidate_index'])
                 from local_stage_progress import checkpoint,active
                 if active():checkpoint('native-silk-candidate',(inspect_project(silk_index)[2],silk['candidate_pcb_sha256']))
@@ -397,6 +427,12 @@ def run(index:Path,context:dict)->dict:
                     tears=script(root,'teardrop_review',wboard,ac)
                     if tears.get('exit')!=0 or tears.get('result',{}).get('cam_checked',0)<len(items):
                         raise ValueError('native TEARDROP actual manufacturing coverage not demonstrated')
+                    if ownership.get('targets_adjusted'):
+                        from silk_owner_planning import observe,verify_observation
+                        if ownership['actual_input_capture']!={k:proof[k] for k in ('design_files','pcb_sha256','gerber_sha256')}:
+                            raise ValueError('stale silk ownership planning capture')
+                        seen=observe(index,cam,proof)
+                        attempt['silk_ownership_actual']=verify_observation(seen,w,ac,receipt,ownership['planned_pose_by_id'],ownership)
                     attempt['verified_physical_subset']=True
                     from local_stage_progress import checkpoint,active
                     if active():checkpoint('finish-physical-legend',(ac,receipt['gerber_sha256']),
@@ -442,6 +478,11 @@ def run(index:Path,context:dict)->dict:
                 evidence['teardrop_repour']=comparison['teardrop_repour']
                 evidence['actual_finish_comparison']=comparison
                 evidence['post_finish_legend']=after
+                if ownership.get('targets_adjusted'):
+                    final_observations=[x['silk_ownership_actual'] for x in evidence['teardrop_attempts'] if
+                            x.get('verified_physical_subset') and x.get('capture')==receipt and 'silk_ownership_actual' in x]
+                    if len(final_observations)!=1:raise ValueError('missing unique actual silk ownership geometry observation')
+                    evidence['silk_ownership_actual']=final_observations[0]
                 evidence['post_finish_teardrop_review']=tears
                 candidate=dict(candidate_index=str(w),candidate_pcb_sha256=sha(wboard),input_pcb_sha256=sha(board),candidate_binding=wb,native_capture=receipt,artifact_dir=str(artifact))
                 if use_precise:
