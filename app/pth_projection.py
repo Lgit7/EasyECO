@@ -99,7 +99,7 @@ def _rectangular_land(name, net, probe, native, drill):
 
 
 def regions_for_net(net, seen, known, contacts, polygons, pin_layers, ground, *,
-                    rectangular_pads=None, round_drills=None):
+                    rectangular_pads=None, round_drills=None, reference_net="GND"):
     """Return JSON-compatible diagnostic regions keyed by physical copper layer.
 
     Credit circular, centred plated round contacts as before. Rectangular
@@ -112,7 +112,7 @@ def regions_for_net(net, seen, known, contacts, polygons, pin_layers, ground, *,
     large separation or absent nearby GND is not classified as pad clearance.
     """
     out = {"1": [], "2": []}
-    if not isinstance(net, str) or not net or net.upper() == "GND":
+    if not isinstance(net, str) or not net or net.upper() == "GND" or net==reference_net:
         return out
     try:
         find, root_nets = _net_roots(contacts, known, polygons)

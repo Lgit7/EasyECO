@@ -59,7 +59,12 @@ def layout_rules(policy):
         must(type(policy["rotate_components"]) is bool,"rotate_components must be an explicit boolean")
     result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","widths","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","external_module_envelope","rotate_components","copper_generation_margin_mm","copper_generation_edge_mm","copper_generation_rule_sha256"}}
     from layout_copper_constraints import explicit_plan
-    if (plan:=explicit_plan(policy)) is not None:result["copper_plan"]=plan
+    if (plan:=explicit_plan(policy)) is not None:
+        result["copper_plan"]=plan
+        # Keep exact non-default reference declarations through the filtered
+        # layout policy; legacy GND payloads and separately verified domains unchanged.
+        if plan["net"]!="GND":
+            result.update(ground=list(policy["ground"]),ground_nets=list(policy["ground_nets"]))
     return result
 
 
@@ -93,12 +98,17 @@ def policy_load(path, index, *, route_api_config_sha256=None,dot_authorized=Fals
     for k in ("width_mil","clearance_mil"):
         n=policy.get(k)
         must(type(n) in (int,float) and math.isfinite(n) and 0<n<=200,"需要有限的正数 "+k)
-    known={n for p in read(index)["parts"].values() for n in p["pins"].values() if n}
+    parts=read(index)["parts"]
+    known={n for p in parts.values() for n in p["pins"].values() if n}
     for k in ("ground_nets","critical_nets","priority"):
         if k in policy:
             v=policy[k]
             must(isinstance(v,list) and len(v)==len(set(v)) and all(isinstance(n,str) and n in known for n in v),"未找到所选实际网络 "+k)
     must(policy.get("ground_nets"),"指定真实地网，不能自动猜测")
+    if len(policy["ground_nets"])==1:
+        from reference_ground import single_reference
+        single_reference(policy,parts)
+
     widths=policy.get("widths",{})
     must(isinstance(widths,dict) and set(widths)<=known and all(type(w) in (int,float) and math.isfinite(w) and policy["width_mil"]<=w<=200 for w in widths.values()),"网络线宽约束无效")
     if "copper_generation_margin_mm" in policy:
@@ -391,8 +401,10 @@ def derive_power_draft(topology,policy,parts):
         plans.append(dict(net=n,layer=1,width_mm=w,min_neck_mm=neck,anchors=[list(x) for x in sorted(anchors)],
             rationale="实际已确认输入/输出拓扑的同层功率铜区诊断草案；非载流或温升设计值"))
     result=dict(power_copper_plan=plans,widths=widths,net_layers=net_layers)
-    if "copper_plan" not in policy and policy.get("ground_nets")==["GND"]:
-        result["copper_plan"]=dict(net="GND",layers=[1,2],edge_clearance_mm=.5,excluded_regions_mm=[],
+    if "copper_plan" not in policy and len(policy.get("ground_nets",[]))==1:
+        from reference_ground import single_reference
+        reference=single_reference(policy,parts)
+        result["copper_plan"]=dict(net=reference,layers=[1,2],edge_clearance_mm=.5,excluded_regions_mm=[],
                                    rationale="本地联合几何诊断草案；敏感区、工艺与回流须另验")
     return result
 
@@ -526,7 +538,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','rounded_outline','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','local_stage_progress','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof','finish_common_material','skill_finish_stage','skill_finish_exec','silk_owner_planning')
+    modules=('pcb_visual', 'pcb_visual_graphics', 'external_module_envelope', 'rounded_outline', 'skill_layout_stage', 'skill_route_stage', 'local_planner', 'directed_paths', 'grid_route', 'route_screen', 'full_route_intent', 'skill_router', 'route_review', 'power_topology', 'power_route_minimum', 'copper_generation_margin', 'multichannel_layout', 'power_bank_route_alignment', 'skill_copper_stage', 'power_copper', 'rail_bank', 'offset_round_drill', 'power_bank_preflight', 'power_bank_realization', 'power_witness_bank', 'power_rail_escape_refinement', 'single_driver_fanout', 'pth_projection', 'pour_return_diagnostic', 'native_drc', 'static_mechanical', 'empty_net_normalization', 'power_corridor', 'repeated_star_layout', 'mechanical_copper', 'milled_cutout', 'milled_layout', 'differential_cluster_layout', 'domain_layout', 'domain_copper', 'layout_copper_constraints', 'reference_ground', 'native_region_quantization', 'physical_pad_binding', 'via_neck_bound', 'cam_probe_identity', 'via_neck_stage', 'via_neck_trial', 'via_neck_flash', 'ground_corridor', 'ground_generation_grid', 'copper_initial_stability', 'controlled_copper_repour', 'power_repour_binding', 'local_stage_progress', 'precision_cam_scope', 'full_skill_precision_cam', 'skill_release_stage', 'derived_gerber_fs46', 'finish_gerber_bounds', 'finish_repour_proof', 'finish_common_material', 'skill_finish_stage', 'skill_finish_exec', 'silk_owner_planning')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

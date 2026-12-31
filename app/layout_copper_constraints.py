@@ -16,14 +16,18 @@ def explicit_plan(policy):
     if not isinstance(p,dict) or set(p)!={'net','layers','edge_clearance_mm','excluded_regions_mm','rationale'}:
         raise ValueError('unsupported explicit copper plan for layout')
     layers=p['layers'];edge=p['edge_clearance_mm'];ex=p['excluded_regions_mm']
-    if (p['net']!='GND' or not isinstance(layers,list) or not layers or any(type(l) is not int or l not in (1,2) for l in layers)
+    if (not isinstance(layers,list) or not layers or any(type(l) is not int or l not in (1,2) for l in layers)
         or len(set(layers))!=len(layers) or not number(edge) or not .3<=edge<=3 or not isinstance(ex,list) or not text(p['rationale'])):
         raise ValueError('unverified copper plane, layers, margin or rationale')
-    if 'ground_nets' in policy:
-        names=policy['ground_nets']
-        if (not isinstance(names,list) or not names or not all(text(n) for n in names)
-            or len(set(names))!=len(names) or p['net'] not in names):
+    from reference_ground import single_reference,declared_references
+    names=policy.get('ground_nets')
+    if p['net']=='GND' and isinstance(names,list) and len(names)>1:
+        # Preserve the existing separately reviewed multi-domain ingress; this
+        # does NOT authorize creating a combined single reference plane.
+        if 'GND' not in declared_references(policy) or 'GND' not in names:
             raise ValueError('copper plane does not exactly match a verified declared ground')
+    else:
+        single_reference(policy,plane_net=p['net'])
     out=[]
     for e in ex:
         if (not isinstance(e,dict) or set(e)!={'layer','bounds_mm','reason'} or type(e['layer']) is not int

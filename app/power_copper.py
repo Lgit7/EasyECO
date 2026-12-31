@@ -186,7 +186,8 @@ def power_specs(index,policy,outline,keepouts):
     for item in raw:
         if not isinstance(item,dict) or not {'net','layer','width_mm','min_neck_mm','rationale'}<=set(item) or set(item)-{'net','layer','width_mm','min_neck_mm','rationale','anchors'}:fail('power plan requires net/layer/width_mm/min_neck_mm/rationale and optional explicit anchors')
         net,l,w,n=item['net'],item['layer'],item['width_mm'],item['min_neck_mm']
-        if not text(net) or net=='GND' or type(l)!=int or l not in (1,2) or l not in ls or not text(item['rationale']) or not finite(w) or not finite(n) or not .3<=n<=w<=5:fail('invalid power corridor')
+        from reference_ground import declared_references
+        if not text(net) or net in declared_references(policy) or type(l)!=int or l not in (1,2) or l not in ls or not text(item['rationale']) or not finite(w) or not finite(n) or not .3<=n<=w<=5:fail('invalid power corridor')
         if (net,l) in seen:fail('duplicate power corridor net/layer')
         seen.add((net,l))
         # For known switch candidates the explicit generic widening is blocked.
@@ -397,7 +398,8 @@ def draft_policy(index,topology,policy):
     for row in stages:
         for k in ('input_net','output_net'):
             n=row.get(k)
-            if n and n in known and n not in seen and n!='GND':
+            from reference_ground import declared_references
+            if n and n in known and n not in seen and n not in declared_references(policy):
                 seen.add(n)
                 power.append(dict(net=n,role=k,component=row.get('controller'),requires=['explicit layer and local copper region','continuous/peak load','copper thickness','neck and layer transition target']))
         if row.get('kind')=='buck_graph' and row.get('inductor'):

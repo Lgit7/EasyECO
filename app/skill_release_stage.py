@@ -635,14 +635,16 @@ def reference_projection_capture(index,board,cam,receipt,policy,connectivity,*,c
          (ordinary_layers or slot_layers),
          "independent final CAM connectivity missing, stale or not clean")
     critical=policy.get('critical_nets',[])
-    need(policy.get('ground_nets')==['GND'] and isinstance(critical,list) and bool(critical) and
+    from reference_ground import single_reference
+    reference=single_reference(policy)
+    need(policy.get('ground_nets')==[reference] and isinstance(critical,list) and bool(critical) and
          all(type(n) is str and bool(n) for n in critical) and len(set(critical))==len(critical),
          "unsupported final reference-net policy")
     model,outline=region_model(pcb)
     need(set(model['copper_layers'])=={1,2},"unsupported final copper-layer scope")
     graph,_,_,_=cam_capture(idx,cam,policy,outline,
         projection_binding={"design_files":receipt['design_files'],"gerber_sha256":receipt['gerber_sha256']})
-    need(graph.get('shorts')==[] and graph.get('splits')=={} and graph.get('ground_root_count')==1 and
+    need(graph.get('reference_net','GND')==reference and graph.get('shorts')==[] and graph.get('splits')=={} and graph.get('ground_root_count')==1 and
          graph.get('components')==receipt['component_count'] and graph.get('probe_pins')==receipt['pad_count'] and
          type(graph.get('plated_holes')) is int and isinstance(graph.get('plated_slots'),dict) and
          graph['plated_holes']+len(graph['plated_slots'])==connectivity['actual_plated_drills'] and
@@ -813,7 +815,8 @@ def run(index:Path,context:dict)->dict:
                     issues.append('CAM copper/drill graph unsupported: '+str(exc))
                     issues.append('slot CAM verification unavailable: '+str(error))
         policy=context.get("policy",{})
-        projection_required=policy.get("ground_nets")==["GND"] and bool(policy.get("critical_nets"))
+        names=policy.get("ground_nets")
+        projection_required=isinstance(names,list) and len(names)==1 and bool(policy.get("critical_nets"))
         if projection_required:
             try:
                 evidence["reference_projection_capture"]=reference_projection_capture(

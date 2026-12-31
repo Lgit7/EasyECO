@@ -146,9 +146,10 @@ def _legacy_plan_regions(index,policy):
  if not isinstance(plan,dict) or set(plan)!={"net","layers","edge_clearance_mm","excluded_regions_mm","rationale"}:
   raise ValueError("new copper requires explicit local design policy (net/layers/edge/exclusions/rationale)")
  net=plan["net"];layers=plan["layers"];edge=plan["edge_clearance_mm"];ex=plan["excluded_regions_mm"]
- if net!="GND" or not isinstance(layers,list) or not layers or len(set(layers))!=len(layers) or not set(layers)<=active_layers or any(x not in (1,2) for x in layers):
-  raise ValueError("automatic creation supports explicit verified GND on active surface copper only")
- if sum(v==net for p in parts.values() for v in p["pins"].values())<2:raise ValueError("no multi-pad GND")
+ from reference_ground import single_reference
+ single_reference(policy,parts,plane_net=net,require_actual=True)
+ if not isinstance(layers,list) or not layers or len(set(layers))!=len(layers) or not set(layers)<=active_layers or any(type(x) is not int or x not in (1,2) for x in layers):
+  raise ValueError("automatic creation requires verified reference on active surface copper only")
  if type(edge) not in (int,float) or not math.isfinite(edge) or edge<.3 or edge>3 or not isinstance(ex,list) or not isinstance(plan['rationale'],str) or not plan['rationale'].strip():
   raise ValueError("unsafe/unknown board margin or exclusions")
  # Known existing prohibitions always preserved. For new automatic creation,
@@ -189,11 +190,11 @@ def _legacy_plan_regions(index,policy):
    geoms=[q for g in geoms for q in (split_hole_polygon(g,rects) if g.interiors else [g])]
   for k,g in enumerate(geoms):
    if g.area<4 or g.interiors:raise ValueError("hole/tiny region needs explicit complex polygon review")
-   name=f"EasyECO_GND_{layer}_{k+1}"
+   name=f"EasyECO_{net}_{layer}_{k+1}"
    if m.get("rounded_outline"):
     from rounded_outline import shape_to_native_grid
     path=shape_to_native_grid(g)
-   elif not rects and not m.get("milled_cutouts") and g.equals(region):
+   elif net=="GND" and not rects and not m.get("milled_cutouts") and g.equals(region):
     # The observed saved POUR definitions use four decimal places in
     # native mil. Send exactly those inward-grid corners before the
     # first native create/rebuild, rather than rounding on later save.
@@ -368,6 +369,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
     parser,parser_sha=cam_parser()
     _,_,board,_=inspect_project(index)
     model=read(index)["parts"];vis,_=collect_visual(board,model)
+    from reference_ground import projection_reference
+    ground_name=projection_reference(policy,model)
     if vis["missing_footprints"] or vis["omitted"]:raise ValueError("unknown physical footprint/via geometry")
     rows=list(records(board,"PCB"))
     if set(collect_regions(rows)["copper_layers"])!={1,2}:raise ValueError("CAM stage supports exactly two active copper layers")
@@ -425,7 +428,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         # rectangular attribution requires unique native pad/drill ownership.
         rect_probe_counts=Counter(p.get("PIN_NAME") for p in raw_probes)
         probe_numbers=[p.get("PIN_NO") for p in raw_probes]
-        rect_probe_schema=(projection_binding is not None and len(fields)==len(set(fields))
+        rect_probe_schema=(projection_binding is not None and ground_name=="GND" and len(fields)==len(set(fields))
             and all(len(r)==len(fields) for r in probe["pins"]["rows"])
             and all(type(i) is int and i>0 for i in probe_numbers)
             and len(set(probe_numbers))==len(probe_numbers))
@@ -622,7 +625,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             other={l:sum(pg.area for i,pg in enumerate(ps) if find((l,i)) not in nets_by_root) for l,ps in polygons.items()}
             diagnostic['unattached_copper_area_by_layer_mm2']=verify_tracks(rows,diagnostic['aliases'],matching,other)
             raise DiagnosticOnly(diagnostic)
-        gnd_roots=roots_by_net.get("GND",set())
+        gnd_roots=roots_by_net.get(ground_name,set())
         ground={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) in gnd_roots]) for layer in copper}
         orphan={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) not in nets_by_root]) for layer in copper}
         # Only unique actual plated drill ownership in the complete graph may
@@ -640,13 +643,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             # A geometric diagnostic never changes uncovered_mm or a gate.
             from pth_projection import regions_for_net,detail
             regions=(regions_for_net(net,{n:p for n,p in seen.items() if n not in offset_pad_names},known,contacts,polygons,pin_layers,ground,
-                                    rectangular_pads=rect_pads,round_drills=rect_drills)
+                                    rectangular_pads=rect_pads,round_drills=rect_drills,reference_net=ground_name)
                      if not shorts and not splits and len(gnd_roots)==1 else {"1":[],"2":[]})
             projection[net].update(pth_regions_by_layer=regions,near_pth_mm=0.,away_from_pth_mm=0.,
                  path_basis="native LINE centreline; no zero-length return proof")
             for l,path in lines:detail(projection[net],path,ground[3-l],l)
-        report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v=="GND" for v in known.values()),ground_root_count=len(gnd_roots),
+        report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v==ground_name for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
+        if ground_name!="GND":report["reference_net"]=ground_name
         report["logical_probe_pins"]=logical_probe_count
         report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
@@ -781,9 +785,12 @@ def _run(index,context,trial=False,subset=None):
   try:action,regions,before=plan_regions(idx,policy)
   except ValueError as exc:
    if "explicit local design policy" in str(exc):
-    ev["plan_draft"]={"net":"GND","layers":[1,2],"edge_clearance_mm":.4,"excluded_regions_mm":[],"rationale":"草案，须核对真实叠层、共地/分地、器件禁布和敏感节点，确认后由本地工程政策提交；不自动执行"}
+    from reference_ground import projection_reference
+    ev["plan_draft"]={"net":projection_reference(policy),"layers":[1,2],"edge_clearance_mm":.4,"excluded_regions_mm":[],"rationale":"草案，须核对真实叠层、共地/分地、器件禁布和敏感节点，确认后由本地工程政策提交；不自动执行"}
    raise
   if selected_precision:
+   if policy.get("copper_plan",{}).get("net")!="GND":
+    raise ValueError("selected precision stability remains limited to the existing exact GND scope")
    grid=before.get("ground_generation_grid",[])
    expected={(q["net"],q["layer"],q["name"]) for q in regions if q["net"]=="GND"}
    if (action!="create" or trial or policy.get("teardrop_allowed_nets") or policy.get("ground_via_rework") or

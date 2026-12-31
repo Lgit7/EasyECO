@@ -295,7 +295,8 @@ def run(index:Path,context:dict)->dict:
         index,files,board,pages,root=checked(index,context)
         evidence.update(index_binding=files,pcb_sha256=sha(board),skill_sha256=sha(root/'SKILL.md'))
         for name in ('teardrop_review','silk_review','board_preflight','composition','opening_view'):
-            args=('--ref','GND','--layer','2','--signal','1') if name=='composition' else ()
+            from reference_ground import projection_reference
+            args=('--ref',projection_reference(context.get('policy',{})),'--layer','2','--signal','1') if name=='composition' else ()
             evidence[name]=script(root,name,board,*args)
             if isinstance(evidence[name].get('result'),dict):
                 from local_stage_progress import checkpoint
