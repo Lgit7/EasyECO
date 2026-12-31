@@ -353,6 +353,15 @@ def cam_connectivity(board,cam,padmap,root):
             raw=list(records(board,'PCB'))
             from milled_cutout import native_cutouts,verify_gko,verify_drills,verify_drill_members
             cuts=native_cutouts(raw);milling_proof=[]
+            from rounded_outline import rounded as rounded_spec,verify_gko as verify_rounded_gko,verify_dark_shapes,verify_holes as verify_rounded_holes
+            rounded=rounded_spec(raw);rounded_proof=None
+            if rounded:
+                if cuts:raise ValueError('combined rounded outer and internal milling unsupported')
+                gko=z.read('Gerber_BoardOutlineLayer.GKO')
+                rounded_proof=verify_rounded_gko(rounded,gko)
+                rounded_proof['actual_copper_edge']={str(l):verify_dark_shapes(rounded,parse(z.read(n)),raw=z.read(n)) for l,n in copper_members.items()}
+                verify_rounded_holes(rounded,pth+npth)
+                rounded_proof['physical_holes_inside']=True
             if cuts:
                 gko=z.read('Gerber_BoardOutlineLayer.GKO')
                 from skill_copper_stage import region_model
@@ -451,7 +460,7 @@ def cam_connectivity(board,cam,padmap,root):
         for x,y,d in npth:
             for l,arr in copper.items():
                 if any(arr[i].intersects(Point(x,y).buffer(d/2-.001)) for i in trees[l].query(Point(x,y).buffer(d/2))):issues['npth_copper_overlap'].append([l,x,y,d])
-        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),fixed_mechanical_copper=fixed_mechanical,milled_cutouts=milling_proof,scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
+        return dict(pcb_sha256=sha(board),gerber_sha256=sha(cam),component_pad_anchors=len(mapped),native_pth_expected=len(expected_pth),actual_plated_drills=len(pth),actual_npth_drills=len(npth),layers={str(l):len(g) for l,g in copper.items()},network_count=len([n for n in by_net if n]),issues=dict(issues),fixed_mechanical_copper=fixed_mechanical,milled_cutouts=milling_proof,**({'physical_rounded_outline':rounded_proof} if rounded_proof else {}),scope='CAM geometry graph; source plated round hole diameter + actual matching drill + annular copper required; unsupported parts block; no impedance or independent signature')
     finally:sys.path.remove(str(root/'scripts'))
 
 def match_all_drills(expected_round,expected_slots,actual_round,actual_slots,tolerance=.004):
@@ -673,6 +682,45 @@ def milled_legend(board,cam,root):
             return verify_archive_legend(cuts,z,parse)
     finally:sys.path.remove(str(root/'scripts'))
 
+def rounded_final_outline(board,cam,root):
+    """Independent final actual Gerber manufacturing contour, both surface
+    faces and all actual drill openings. No fabricated manufacturing release.
+    """
+    from native import records
+    from rounded_outline import rounded as rounded_spec,verify_gko,verify_dark_shapes,verify_holes
+    from skill_copper_stage import drill_points
+    from mechanical_copper import drill_parse
+    spec=rounded_spec(list(records(board,'PCB')))
+    if not spec:return None
+    sys.path.insert(0,str(root/'scripts'))
+    try:
+        from teardrop_cam import parse
+        with zipfile.ZipFile(cam) as z:
+            names=z.namelist()
+            if len(names)!=len(set(names)):raise ValueError('ambiguous final rounded CAM member')
+            outlines=[n for n in names if Path(n).suffix.upper() in ('.GKO','.GML')]
+            if outlines!=['Gerber_BoardOutlineLayer.GKO']:raise ValueError('missing or multiple actual rounded manufacturing outline')
+            proof=verify_gko(spec,z.read(outlines[0]))
+            proof['actual_surface_geometry']={}
+            for ext in ('.GTL','.GBL','.GTS','.GBS','.GTO','.GBO'):
+                files=[n for n in names if Path(n).suffix.upper()==ext]
+                if len(files)!=1:raise ValueError('missing/ambiguous actual rounded CAM face '+ext)
+                raw=z.read(files[0]);result=verify_dark_shapes(spec,parse(raw),raw=raw)
+                if ext in ('.GTL','.GBL','.GTS','.GBS') and not result['dark_objects']:
+                    raise ValueError('empty actual rounded copper or mask opening '+ext)
+                proof['actual_surface_geometry'][ext]=dict(result,member=files[0],member_sha256=hashlib.sha256(raw).hexdigest())
+            members=[n for n in names if n.lower().endswith('.drl')]
+            if 'Drill_PTH_Through.DRL' not in members or set(members)-{'Drill_PTH_Through.DRL','Drill_PTH_Through_Via.DRL','Drill_NPTH_Through.DRL'}:
+                raise ValueError('unknown actual final rounded drill members')
+            slots=[];holes=drill_points(z.read('Drill_PTH_Through.DRL'),slots)
+            if 'Drill_PTH_Through_Via.DRL' in members and not set(drill_points(z.read('Drill_PTH_Through_Via.DRL')))<=set(holes):
+                raise ValueError('actual final rounded via drill subset differs')
+            npth=drill_parse(z.read('Drill_NPTH_Through.DRL')) if 'Drill_NPTH_Through.DRL' in members else []
+            verify_holes(spec,holes+npth,slots)
+            proof.update(pcb_sha256=sha(board),final_archive_sha256=sha(cam),physical_holes_inside=True,actual_round_drill_count=len(holes)+len(npth),actual_slot_count=len(slots))
+        return proof
+    finally:sys.path.remove(str(root/'scripts'))
+
 def run(index:Path,context:dict)->dict:
     issues=[];evidence={}
     try:
@@ -732,6 +780,10 @@ def run(index:Path,context:dict)->dict:
             ml=milled_legend(board,cam,root)
             if ml:evidence['milled_legend']=ml
         except Exception as exc:issues.append('actual milled-opening legend review unresolved: '+str(exc))
+        try:
+            rounded_final=rounded_final_outline(board,cam,root)
+            if rounded_final:evidence['physical_rounded_outline_cam']=rounded_final
+        except Exception as exc:issues.append('actual rounded board physical outline/faces unresolved: '+str(exc))
         try:
             evidence['gerber_physical_faces']=cam_face_preview(cam,root,evidence_dir)
             if set(evidence['gerber_physical_faces'])=={'top','bottom'}:

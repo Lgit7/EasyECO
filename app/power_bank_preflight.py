@@ -95,7 +95,7 @@ def _sensitive(topology):
     if not isinstance(topology,dict):return set()
     return {n for s in topology.get('stages',[]) for k in ('switch_net','bootstrap_net','feedback_net') if (n:=s.get(k))}|set(topology.get('switch_nets',[]))
 
-def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_mm=.5,keepouts=(),topology=None,ground_nets=('GND',),critical_pairs=(),quick=False,planned_ground_layers=None):
+def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_mm=.5,keepouts=(),topology=None,ground_nets=('GND',),critical_pairs=(),quick=False,planned_ground_layers=None,rounded_outline=None):
     """Prospective ranking. Pass exact two-layer pads/frame in mil. Power rail
     policy is explicit per-net/layer min_neck/width and actual terminal tuples.
     Returned polygons are advisory: joint layout can prioritize valid banks;
@@ -108,7 +108,10 @@ def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_
         raise ValueError('invalid clearance/edge policy')
     if not isinstance(power_plan,list):raise ValueError('power rail list required')
     phys=_physical(pads);allpads=[p for q in phys.values() for p in q]
-    board=_rect(frame,MM).buffer(-edge_clearance_mm,join_style=2)
+    if rounded_outline:
+        from rounded_outline import polygon
+        board=polygon(rounded_outline,MM).buffer(-edge_clearance_mm,join_style=2)
+    else:board=_rect(frame,MM).buffer(-edge_clearance_mm,join_style=2)
     if board.is_empty:raise ValueError('board cannot hold copper at edge clearance')
     blocks={l:_blocked(keepouts,l) for l in (1,2)}
     clear=clearance_mil*MM;rows=[];shapes={};seen=set();cost=0.;sensitive=_sensitive(topology);grounds=set(ground_nets)

@@ -65,11 +65,14 @@ def invoke(index,action,regions=(),keepouts=()):
   return cli("invoke","--session",sid,"--timeout","120000","--args",json.dumps(a),"--code",JS)
  finally:cli("session","close","--session",sid)
 
-def geom_commands(cmds):
+def geom_commands(cmds,*,board_outline=False):
  from shapely.geometry import Polygon,box,Point,LineString
  if len(cmds)==1 and cmds[0][0]=="R":
   _,x,y,w,h,r=cmds[0]
-  if r:raise ValueError("rounded R copper candidate needs exact curve proof")
+  if r:
+   if not board_outline:raise ValueError("rounded region needs its own exact contour proof")
+   from rounded_outline import parse,polygon
+   return polygon(parse(["R",x,y,w,h,0,r]),MM)
   return box(x*MM,(y-h)*MM,(x+w)*MM,y*MM)
  if len(cmds)==1 and cmds[0][0]=="CIRCLE":
   _,x,y,r=cmds[0];return Point(x*MM,y*MM).buffer(r*MM,quad_segs=48)
@@ -98,12 +101,17 @@ def _fixed_straight_region(cmds):
  return geom_commands(cmds)
 
 def region_model(board):
- m=collect_regions(records(board,"PCB"))
+ rows=list(records(board,"PCB"));m=collect_regions(rows)
  if m["omitted"]:raise ValueError("unresolved native copper/outline objects: "+str(m["omitted"])[:400])
  if len(m["outlines"])!=1:raise ValueError("exactly one verified board outline required")
  from milled_cutout import native_cutouts,physical_outline
- outer=geom_commands(m["outlines"][0]["commands"])
- cuts=native_cutouts(list(records(board,"PCB")))
+ from rounded_outline import rounded as rounded_spec,polygon
+ rounded=rounded_spec(rows)
+ outer=polygon(rounded,MM) if rounded else geom_commands(m["outlines"][0]["commands"])
+ cuts=native_cutouts(rows)
+ if rounded:
+  if cuts:raise ValueError("combined rounded outside and internal milling unsupported")
+  m["rounded_outline"]=rounded
  if cuts:m["milled_cutouts"]=cuts
  return m,physical_outline(outer,cuts)
 def _legacy_plan_regions(index,policy):
@@ -116,6 +124,7 @@ def _legacy_plan_regions(index,policy):
  active_layers=set(m["copper_layers"])
  parts=read(index)["parts"]
  if len(policy.get("ground_nets",[]))>1:
+  if m.get("rounded_outline"):raise ValueError("combined rounded board and multi-domain copper unsupported")
   from domain_copper import build
   domains,refs,barriers,regions,ids=build(index,policy,m,outline,geom_commands)
   m["domain_plan"]={"ground_nets":sorted(domains),"net_reference":refs,"native_barrier_ids":ids}
@@ -126,7 +135,7 @@ def _legacy_plan_regions(index,policy):
   if any(p["ignored_paths"] for p in existing):raise ValueError("multiple contour definitions not verified")
   if policy.get("copper_plan") is not None:
    from copper_generation_margin import outer_generation_region
-   fixed_guard=outer_generation_region(outline,policy)
+   fixed_guard=outer_generation_region(outline,policy,rounded_outline=m.get("rounded_outline"))
    for item in existing:
     groups=item.get("groups")
     if (not groups or any(not g.get("paths") or len(g["paths"])!=1 for g in groups)
@@ -153,14 +162,15 @@ def _legacy_plan_regions(index,policy):
   # Native keeps the proven locked both-layer washer keepouts; CAM verifies actual exclusion.
   require_existing_keepouts(rows,outline,static)
  outer=box(*outline.bounds)
- if not outline.equals(outer) and not m.get("milled_cutouts"):raise ValueError("automatic creation only supports exact rectangle")
+ if not outline.equals(outer) and not m.get("milled_cutouts") and not m.get("rounded_outline"):
+  raise ValueError("automatic creation only supports exact rectangle or verified rounded R")
  # Keep the locked native internal cutout; the editor must clip copper on rebuild.
  # Explicit per-layer rectangular cutout exclusions must contain the full
  # opening plus the edge margin, and strict post-export CAM verifies them.
  # Inset the physical outer boundary by the generation guard, without
  # changing exclusions or the original strict requested edge threshold.
  from copper_generation_margin import outer_generation_region
- region=outer_generation_region(outline,policy)
+ region=outer_generation_region(outline,policy,rounded_outline=m.get("rounded_outline"))
  if region.is_empty:raise ValueError("no valid copper area")
  result=[]
  for layer in layers:
@@ -180,7 +190,10 @@ def _legacy_plan_regions(index,policy):
   for k,g in enumerate(geoms):
    if g.area<4 or g.interiors:raise ValueError("hole/tiny region needs explicit complex polygon review")
    name=f"EasyECO_GND_{layer}_{k+1}"
-   if not rects and not m.get("milled_cutouts") and g.equals(region):
+   if m.get("rounded_outline"):
+    from rounded_outline import shape_to_native_grid
+    path=shape_to_native_grid(g)
+   elif not rects and not m.get("milled_cutouts") and g.equals(region):
     # The observed saved POUR definitions use four decimal places in
     # native mil. Send exactly those inward-grid corners before the
     # first native create/rebuild, rather than rounding on later save.
@@ -370,6 +383,14 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             if out.is_empty or not out.is_valid:raise ValueError("incomplete actual copper geometry")
             copper[layer]=out
         gko=z.read("Gerber_BoardOutlineLayer.GKO")
+        from rounded_outline import rounded as rounded_spec,verify_gko as verify_rounded_gko,verify_dark_shapes,verify_holes as verify_rounded_holes
+        rounded=rounded_spec(rows);rounded_proof=None
+        if rounded:
+            from rounded_outline import polygon
+            if not polygon(rounded,MM).equals(outline):raise ValueError("actual native rounded outline differs from CAM-stage physical model")
+            if len(z.namelist())!=len(set(z.namelist())):raise ValueError("ambiguous actual rounded CAM member")
+            rounded_proof=verify_rounded_gko(rounded,gko)
+            rounded_proof["actual_copper_edge"]={str(l):verify_dark_shapes(rounded,parser.parse(z.read(n)),raw=z.read(n)) for l,n in names.items()}
         border=union_all([o for p,o in parser.parse(gko) if p])
         from milled_cutout import native_cutouts,physical_outline,verify_gko,verify_drills,verify_drill_members
         cuts=native_cutouts(rows)
@@ -630,6 +651,22 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
         if milling_proof:report["milled_cutouts"]=milling_proof
+        if rounded_proof:
+            # Include every actual plated and non-plated drill inventory.
+            allowed={'Drill_PTH_Through.DRL','Drill_PTH_Through_Via.DRL','Drill_NPTH_Through.DRL'}
+            members=[n for n in z.namelist() if n.lower().endswith('.drl')]
+            if len(members)!=len(set(members)) or set(members)-allowed:raise ValueError("unknown rounded board drill archive member")
+            if 'Drill_PTH_Through_Via.DRL' in members and not set(drill_points(z.read('Drill_PTH_Through_Via.DRL')))<=set(holes):
+                raise ValueError("rounded board via drills differ from primary PTH inventory")
+            if 'Drill_NPTH_Through.DRL' in members:
+                from mechanical_copper import drill_parse
+                npth=drill_parse(z.read('Drill_NPTH_Through.DRL'))
+            else:npth=[]
+            verify_rounded_holes(rounded,holes+npth,slots)
+            rounded_proof["physical_holes_inside"]=True
+            rounded_proof["actual_round_drill_count"]=len(holes)+len(npth)
+            rounded_proof["actual_slot_count"]=len(slots)
+            report["physical_rounded_outline"]=rounded_proof
         if projection_binding is not None and binding(index)!=projection_binding["design_files"]:
             raise ValueError("rectangular PTH projection design changed during CAM readback")
         if include_nets:
@@ -862,6 +899,14 @@ def _run(index,context,trial=False,subset=None):
     q=match[0]
     actual=geom_commands(p["groups"][0]["paths"][0]);requested=geom_commands(path_commands(q["path"]))
     if actual.symmetric_difference(requested).area>.001 or actual.hausdorff_distance(requested)>.00002:raise ValueError("created pour polygon changed beyond native coordinate rounding")
+    if before.get("rounded_outline"):
+     from copper_generation_margin import outer_generation_region
+     _,physical=region_model(cb)
+     # Reread exact native rules/derived guard, not original policy estimate.
+     from copper_generation_margin import derive as derive_generation_margin
+     effective_guard,_=derive_generation_margin(idx,policy,binding(idx))
+     guard=outer_generation_region(physical,effective_guard,rounded_outline=before["rounded_outline"])
+     if not guard.covers(actual):raise ValueError("saved copper definition leaves actual rounded board inward edge guard")
     # Any new rectangular GND native-grid receipt must match the actual
     # saved definition exactly, not just the old tolerant preview check.
     grid_matches=[v for v in before.get("ground_generation_grid",[]) if (v["name"],v["layer"],v["net"])==(q["name"],q["layer"],q["net"])]

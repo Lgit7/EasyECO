@@ -51,7 +51,7 @@ def generation_edge_mm(policy):
     return v
 
 
-def outer_generation_region(outline,policy):
+def outer_generation_region(outline,policy,*,rounded_outline=None):
     """Only the supported physical rectangular outside is inset.
 
     Interior milling/exclusion definitions are handled by their existing
@@ -61,8 +61,13 @@ def outer_generation_region(outline,policy):
     from shapely.geometry import Polygon,box
     need(outline.geom_type=="Polygon" and outline.is_valid and not outline.is_empty,
          "unknown physical outer board boundary")
-    outer=box(*outline.bounds)
-    need(Polygon(outline.exterior).equals(outer),"unsupported complex outside board contour")
+    if rounded_outline:
+        from rounded_outline import polygon
+        outer=polygon(rounded_outline,float(MM))
+        need(outline.equals(outer),"unverified source rounded contour/combined inner holes")
+    else:
+        outer=box(*outline.bounds)
+        need(Polygon(outline.exterior).equals(outer),"unsupported complex outside board contour")
     inset=outer.buffer(-generation_edge_mm(policy),join_style=2)
     need(not inset.is_empty and inset.is_valid and inset.geom_type=="Polygon",
          "positive generation margin cannot fit physical board")

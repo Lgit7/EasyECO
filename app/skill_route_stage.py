@@ -73,12 +73,10 @@ def board_model(index,domain_policy=None):
                 proof=bind_pth_corner(ref,vis['footprint_bindings'][r],pid,pad)
                 if proof is not None:ref['pth_corner']=proof
             refs.append(ref)
-    outlines=[o for _,t,i,o in doc.rows if t=='POLY' and o and o.get('polyType')=='BOARD_OUTLINE']
-    if len(outlines)!=1 or outlines[0].get('layerId')!=11: raise ValueError('one rectangular outline required')
-    p=outlines[0]['path']
-    if p[:1]!=['R'] or len(p)<5 or (p[5:] and p[5]!=0) or (len(p)>6 and p[6]):raise ValueError('unsupported complex/rotated outline')
-    _,x,y,w,h,*_=p
-    bounds=x,y-h,x+w,y
+    from rounded_outline import one as board_outline,rounded as rounded_spec
+    spec=board_outline(raw_rows)
+    bounds=tuple(spec['bounds_mil']);rounded=rounded_spec(raw_rows)
+    if rounded and (mills or domain):raise ValueError('combined rounded outline/milling/electrical domain unsupported')
     statics,static_boxes=objects(raw_rows,bounds)
     frame_validate(mills,bounds)
     if domain:
@@ -92,7 +90,9 @@ def board_model(index,domain_policy=None):
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)
-    return dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,milled_cutouts=mills,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
+    result=dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,milled_cutouts=mills,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
+    if rounded:result['rounded_outline']=rounded
+    return result
 
 def normalize_policy(raw, m):
     allowed={'route_paths','route_engine','critical_nets','critical_pairs','priority','widths','width_mil','clearance_mil','route_layers','ground','ground_nets','zones','reserved_corridors','mechanical_keepouts','net_layers','route_probe','edge_mil','max_short_segments','max_detour_ratio','max_critical_length_mm','max_critical_vias','defer_ground','allow_unverified_source_preview'}
@@ -134,6 +134,16 @@ def normalize_policy(raw, m):
         validate_route_pads(m['refs'],fixed)
         # The same explicit both-layer rectangle is already in rects; route
         # solver and physical track/via metrics enforce it without duplicate geometry.
+    if m.get('rounded_outline'):
+        from rounded_outline import corner_keepouts,box_inside
+        rounded=m['rounded_outline']
+        # Electrical pads must keep the requested route edge; non-electrical
+        # mechanical atoms still must lie within real board material.
+        if any(not box_inside(rounded,r['bbox'],p['edge_mil'] if r['net'] else 0.) for r in m['refs']):
+            raise ValueError('actual electrical pad or mechanical hole crosses rounded board edge')
+        if any(not box_inside(rounded,q['box']) for q in m.get('static_mechanical',[])):
+            raise ValueError('fixed mechanical keepout crosses rounded board edge')
+        rects.extend(corner_keepouts(rounded,p['edge_mil']*MM))
     p['rectangles']=rects
     for pair in p['critical_pairs']:
         if set(pair)!={'net','from','to'} or pair['net'] not in p['critical_nets']:raise ValueError('critical pair invalid')
@@ -357,11 +367,19 @@ def metrics(m,p,tracks,vias,selected):
         netstats[n]=dict(length_mm=lengths[n],via_count=counts[n],short_segments=short[n],pad_center_mst_mm=low,length_over_mst=lengths[n]/low if low else None)
     errors=[];bad_layers=[];bad_regions=[];bad_edges=[]
     a,b,c,d=m['bounds']; margin=p['edge_mil']*MM; board_edge=box(a*MM+margin,b*MM+margin,c*MM-margin,d*MM-margin)
+    rounded=m.get('rounded_outline')
+    if rounded:
+        from rounded_outline import whole_shape_inside,box_inside
+        for r in pads:
+            if not box_inside(rounded,r['bbox'],p['edge_mil'] if r['net'] else 0.):
+                bad_edges.append(dict(net=r['net'],kind='pad',ref=r['des'],pin=r['num']))
     for t in tracks:
         lid=LAYER.index(t['layer'])+1
         if lid not in p['net_layers'].get(t['net'],[1,2]):bad_layers.append(t)
         shape=line(t).buffer(t['w']/2)
-        if not board_edge.buffer(.00001).covers(shape):bad_edges.append(dict(net=t['net'],kind='track'))
+        if rounded:
+            if not whole_shape_inside(rounded,line(t),margin+t['w']/2):bad_edges.append(dict(net=t['net'],kind='track'))
+        elif not board_edge.buffer(.00001).covers(shape):bad_edges.append(dict(net=t['net'],kind='track'))
         for r in p['rectangles']:
             if lid not in r['layers']:continue
             region=box(*r['rect_mm'])
@@ -370,7 +388,9 @@ def metrics(m,p,tracks,vias,selected):
     for v in vias:
         if set(p['net_layers'].get(v['net'],[1,2]))!={1,2}:bad_layers.append(v)
         shape=Point(v['x'],v['y']).buffer(v['pad']/2)
-        if not board_edge.buffer(.00001).covers(shape):bad_edges.append(dict(net=v['net'],kind='via'))
+        if rounded:
+            if not whole_shape_inside(rounded,Point(v['x'],v['y']),margin+v['pad']/2):bad_edges.append(dict(net=v['net'],kind='via'))
+        elif not board_edge.buffer(.00001).covers(shape):bad_edges.append(dict(net=v['net'],kind='via'))
         for r in p['rectangles']:
             region=box(*r['rect_mm'])
             if r['kind']=='keepout' and shape.intersects(region):bad_regions.append(dict(net=v['net'],kind='via',region=r))

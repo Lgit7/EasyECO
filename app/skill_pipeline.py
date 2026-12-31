@@ -256,7 +256,10 @@ def evidence_gate(key,evidence,candidate,board,files,prior=None,*,precision_scop
         must(receipt.get("flylines")==0 and evidence.get("native_report",{}).get("summary",{}).get("clean") is True,"原生全板验证未通过")
 
 def protected_scope(key,before_board,after_board,before_index,after_index,evidence=None,rail_policy=None,rail_context=None):
-    evidence=evidence or {}
+    evidence=evidence if evidence is not None else {}
+    from rounded_outline import assert_preserved as preserve_rounded
+    if (outer:=preserve_rounded(before_board,after_board)) is not None:
+        evidence["physical_rounded_outline_readback"]=outer
     from static_mechanical import assert_preserved,validate_axis_board
     assert_preserved(list(records(before_board,'PCB')),list(records(after_board,'PCB')),stage=key)
     from milled_layout import assert_preserved as preserve_milled
@@ -523,7 +526,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','local_stage_progress','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof','finish_common_material','skill_finish_stage','skill_finish_exec','silk_owner_planning')
+    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','rounded_outline','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','copper_generation_margin','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor','ground_generation_grid','copper_initial_stability','controlled_copper_repour','power_repour_binding','local_stage_progress','precision_cam_scope','full_skill_precision_cam','skill_release_stage','derived_gerber_fs46','finish_gerber_bounds','finish_repour_proof','finish_common_material','skill_finish_stage','skill_finish_exec','silk_owner_planning')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

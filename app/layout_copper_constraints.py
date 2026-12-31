@@ -58,7 +58,7 @@ def stitching_geometry(model,positions,pads,frame,corridors,rules,ground):
     """Conservative two-layer projection only; no drill size or copper authorization."""
     p=explicit_plan(rules)
     if not p or p['net']!=ground or set(p['layers'])!={1,2}:return None
-    if (set(model.get('ground',[]))!={ground} or model.get('domain_layout') or model.get('static_mechanical')
+    if (set(model.get('ground',[]))!={ground} or model.get('domain_layout') or model.get('static_mechanical') or model.get('rounded_outline')
         or model.get('stitch_layer_geometry') is not True):return None
     # Require explicit source-layer and physical-hole evidence. Embedded NPTH,
     # slots, and unrecognised footprint holes stay outside this simple helper.

@@ -18,6 +18,13 @@ def shift(b,x,y): return b[0]+x,b[1]+y,b[2]+x,b[3]+y
 def center(b): return (b[0]+b[2])/2,(b[1]+b[3])/2
 def gap(a,b): return math.hypot(max(0,a[0]-b[2],b[0]-a[2]),max(0,a[1]-b[3],b[1]-a[3]))
 def inside(b,f,e=0): return min(b[0]-f[0],b[1]-f[1],f[2]-b[2],f[3]-b[3]) >= e-1e-6
+def board_inside(m,b,f,e=0):
+    rounded=m.get('rounded_outline')
+    if rounded:
+        from rounded_outline import box_inside
+        if tuple(f)!=tuple(rounded['bounds_mil']):return False
+        return box_inside(rounded,b,e)
+    return inside(b,f,e)
 def rot(x,y,a):
     q=math.radians(a);return (x*math.cos(q)-y*math.sin(q),x*math.sin(q)+y*math.cos(q))
 def netvalid(n): return bool(n) and n.upper() not in ('NC','N/C') and not n.startswith('NoNet')
@@ -149,12 +156,13 @@ def model(index,context):
                 bbs.append(rect(tr.map(geometry_path(v)),v.get('width',0)/2))
             choices[a]=dict(box=union(bbs),padbox=union(padbbs),pads=pads,stitch_drill_boxes=drill_boxes,stitch_holes_supported=stitch_holes_supported)
         orientations[r]=choices
-    frame=None
-    outlines=[o for _,t,i,o in doc.rows if t=='POLY' and o and o.get('polyType')=='BOARD_OUTLINE']
-    if outlines:
-        p=outlines[0]['path']
-        if len(outlines)!=1 or p[:1]!=['R'] or len(p)<5 or any(p[5:]):raise ValueError('complex/rounded outline requires exact mechanical geometry; no bounding-box substitution')
-        frame=(p[1],p[2]-p[4],p[1]+p[3],p[2])
+    from rounded_outline import one as board_outline,rounded as rounded_spec
+    frame=None;rounded=None
+    outline_rows=[(t,i,o) for _,t,i,o in doc.rows]
+    spec=board_outline(outline_rows,required=False)
+    if spec:
+        frame=tuple(spec['bounds_mil'])
+        rounded=rounded_spec(outline_rows)
         for r in missing:fixed[r]=(parts[r]['x'],parts[r]['y'],parts[r]['angle'] or 0)
     from edit import geometry
     hasp=any(t=='POUR' and o for _,t,_,o in doc.rows)
@@ -163,12 +171,19 @@ def model(index,context):
     static,static_boxes=objects(raw_rows,frame)
     from milled_layout import locked_cutouts,protected_boxes
     fixed_mills,mills=locked_cutouts(raw_rows,frame)
+    if rounded and mills:
+        raise ValueError('combined rounded outer and internal milling unsupported')
+    if rounded:
+        from rounded_outline import box_inside
+        if any(not box_inside(rounded,v['box']) for v in static_boxes):
+            raise ValueError('fixed mechanical keepout crosses actual rounded board')
     if mills:
         static.update(fixed_mills)
         static_boxes=[*static_boxes,*protected_boxes(mills,frame,policy.get('mechanical_keepouts',[]),rules.get('edge_mm',3))]
     if static and not frame:raise ValueError('fixed mechanical geometry needs rectangular board')
     domain=None
     if len(policy.get("ground_nets",[]))>1:
+        if rounded:raise ValueError('rounded outline with multiple electrical domains requires independent geometry support')
         from domain_layout import bind
         domain=bind(index,policy)
         static.update({(t,i):o for _,t,i,o in doc.rows if t=="REGION" and i in domain["ids"]})
@@ -176,6 +191,16 @@ def model(index,context):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
                 ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links,static_mechanical=static_boxes)
+    if rounded:
+        from rounded_outline import fixed_marker_radius
+        markers={}
+        for r in fixed:
+            fp=visual['footprint_bindings'][r]
+            radius=fixed_marker_radius(parts[r],libs[fp],visual['footprints'][fp],visual.get('native_device_bounds',{}).get(fp,()))
+            if radius is not None:
+                markers[r]={'radius_mil':radius,'scope':'fixed empty-net round drilled marker; nominal native silk envelope only, independent legend and assembly checks still required'}
+        m['rounded_outline']=rounded
+        m['rounded_fixed_markers']=markers
     from static_mechanical import axis_binding,locked_refs
     from external_module_envelope import bind as bind_external_module
     external=rules.get('external_module_envelope')
@@ -231,7 +256,13 @@ def side_opening(m,r,pos,frame,edge):
     if wall not in rule.get('edges',['left','right','top','bottom']): return None
     if not (-rule.get('overhang_mil',0)-1e-5<=offset<=rule.get('recess_mil',0)+1e-5):return None
     b,pb,_=realised(m,r,pos)
-    if not inside(pb,frame,rule.get('pad_edge_mil',edge)):return None
+    if not board_inside(m,pb,frame,rule.get('pad_edge_mil',edge)):return None
+    if m.get('rounded_outline'):
+        # Physical side opening is only supported on one actual flat wall,
+        # with the entire tangential housing span away from both curved corners.
+        r=m['rounded_outline']['radius_mil']
+        if wall in ('left','right') and (b[1]<frame[1]+r+edge or b[3]>frame[3]-r-edge):return None
+        if wall in ('top','bottom') and (b[0]<frame[0]+r+edge or b[2]>frame[2]-r-edge):return None
     depth=rule.get('mating_keepout_mil',0)
     if depth<0:raise ValueError('negative mating keepout')
     if wall=='left':corridor=(frame[0],b[1]-edge,max(frame[0]+depth,fx),b[3]+edge)
@@ -283,7 +314,7 @@ def pack(m,frame,style,edge,spacing):
         row={}
         for r,a,v in info:
             b=v['box'];p=(l-b[0],yline-center(v['padbox'])[1],a);z=realised(m,r,p)[0]
-            if not inside(z,frame,edge) or any(gap(z,q)<spacing-1e-6 for q in bounds.values()):row={};break
+            if not board_inside(m,z,frame,edge) or any(gap(z,q)<spacing-1e-6 for q in bounds.values()):row={};break
             row[r]=(p,z);l+=b[2]-b[0]+spacing
         if len(row)==len(power):
             for r,(p,z) in row.items():pos[r]=p;bounds[r]=z
@@ -364,7 +395,7 @@ def pack(m,frame,style,edge,spacing):
                         z=mechanical['edge'];margins=[l-left,d-bottom,right-box[2],top-box[3]]
                         margins[['left','bottom','right','top'].index(z)]=edge
                         if min(margins)<edge-1e-6:continue
-                    elif not inside(box,frame,edge):continue
+                    elif not board_inside(m,box,frame,edge):continue
                     if any(gap(box,q)<spacing-1e-6 for q in bounds.values()):continue
                     if any(gap(box,q)<1e-6 for q in corridors.values()):continue
                     if rule.get('kind')=='side' and any(gap(tuple(mechanical['corridor']),q)<1e-6 for q in bounds.values()):continue
@@ -438,7 +469,7 @@ def branch_bank(m,pos,frame,edge,spacing,plans):
     if len(set(banks))<2:return None
     boxes={r:realised(m,r,p)[0] for r,p in trial.items()}
     for r in covered:
-        if not inside(boxes[r],frame,edge) or any(gap(boxes[r],b)<spacing-1e-6 for k,b in boxes.items() if k!=r):return None
+        if not board_inside(m,boxes[r],frame,edge) or any(gap(boxes[r],b)<spacing-1e-6 for k,b in boxes.items() if k!=r):return None
     return trial
 
 
@@ -484,7 +515,7 @@ def refine(m,frame,pos,pairs,edge,spacing,focus=()):
                 xx=sorted(xx,key=lambda l:abs(l+w/2-aim[0]))[:18];yy=sorted(yy,key=lambda d:abs(d+h/2-aim[1]))[:18]
                 for l,d in itertools.product(xx,yy):
                     box=(l,d,l+w,d+h)
-                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected) or any(gap(box,tuple(z['box']))<spacing-1e-6 for z in m.get('static_mechanical',[])) or any(gap(box,b)<spacing-1e-6 for b in envelope_boxes) or axis_body_issue(m.get('mechanical_axis'),r,box):continue
+                    if not board_inside(m,box,frame,edge) or any(gap(box,q)<spacing-1e-6 for z,q in boxes.items() if z!=r) or any(gap(box,q)<1e-6 for q in protected) or any(gap(box,tuple(z['box']))<spacing-1e-6 for z in m.get('static_mechanical',[])) or any(gap(box,b)<spacing-1e-6 for b in envelope_boxes) or axis_body_issue(m.get('mechanical_axis'),r,box):continue
                     p=(l-b[0],d-b[1],a);_,_,pp=realised(m,r,p);score,crit=electrical(r,pp)
                     if any(v>u+1e-6 for u,v in zip(oldcrit,crit)):continue
                     if score < best[0]-1e-6:best=(score,p,box,pp)
@@ -522,7 +553,7 @@ def relocate_endpoint(m,frame,c,pair,edge,spacing):
                     length=dist(pin(r,p,a[1]),target)
                     if length>dist(start,target)+spacing:continue
                     box=shift(v['box'],xx,yy)
-                    if not inside(box,frame,edge) or any(gap(box,q)<spacing-1e-6 for k,q in boxes.items() if k!=r):continue
+                    if not board_inside(m,box,frame,edge) or any(gap(box,q)<spacing-1e-6 for k,q in boxes.items() if k!=r):continue
                     if any(gap(box,q)<1e-6 for q in corridors):continue
                     options.append((length,p))
         # Rotation can trade a longer airwire for an unobstructed routing channel.
@@ -531,7 +562,7 @@ def relocate_endpoint(m,frame,c,pair,edge,spacing):
             if (alt-angle)%360!=180:continue
             p=(x,y,alt)
             bb=realised(m,r,p)[0]
-            if inside(bb,frame,edge) and all(gap(bb,q)>=spacing-1e-6 for k,q in boxes.items() if k!=r):
+            if board_inside(m,bb,frame,edge) and all(gap(bb,q)>=spacing-1e-6 for k,q in boxes.items() if k!=r):
                 options.append((dist(pin(r,p,a[1]),target),p))
         for _,p in sorted(options):
             if math.dist(p[:2],pos[r][:2])<0.01 and p[2]==pos[r][2]:continue
@@ -562,7 +593,7 @@ def critical(m,policy):
             output.append(dict(net=n,**{'from':p[0],'to':p[-1]},branch_only=True))
     return output
 
-def probe(pads,frame,pairs,width,clear,keepouts,widths=None,*,net_layers=None,route_layers=None,layer_keepouts=None):
+def probe(pads,frame,pairs,width,clear,keepouts,widths=None,*,net_layers=None,route_layers=None,layer_keepouts=None,rounded_outline=None):
     import shapely
     from shapely.geometry import box,LineString
     from grid_route import search
@@ -580,7 +611,11 @@ def probe(pads,frame,pairs,width,clear,keepouts,widths=None,*,net_layers=None,ro
         bb=[p for p in pads if [p['ref'],str(p['pin'])]==list(map(str,pair['to'])) and p['net']==net]
         if len(aa)!=1 or len(bb)!=1:routes.append(dict(pair=pair,status='ambiguous_or_missing_endpoint'));continue
         a,b=aa[0],bb[0]
-        area=box(*frame).buffer(-(pair_width/2+clear))
+        if rounded_outline:
+            from rounded_outline import polygon
+            area=polygon(rounded_outline).buffer(-(pair_width/2+clear),join_style=2)
+        else:area=box(*frame).buffer(-(pair_width/2+clear))
+        if area.is_empty:routes.append(dict(pair=pair,status='not_routed_by_bounded_trial'));continue
         best=None
         for layer in allowed_layers(a,b,net,net_layers,route_layers):
             obstacles=[box(*p['box']) for p in pads if layer in p['layers'] and p['net']!=net]+[box(*k) for k in [*keepouts,*layer_keepouts.get(layer,[])] if k[0]<k[2] and k[1]<k[3]]
@@ -620,6 +655,7 @@ def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
     from power_bank_preflight import evaluate_bank_geometry
     from copper_generation_margin import generation_edge_mm
     return evaluate_bank_geometry(pads,frame,plans,float(rules.get('clearance_mil',6)),
+        rounded_outline=m.get('rounded_outline'),
         edge_clearance_mm=generation_edge_mm(rules),
         keepouts=keep,topology=m.get('power_topology'),ground_nets=m['ground'],
         critical_pairs=pairs,quick=quick,
@@ -628,6 +664,7 @@ def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
 
 def assess(m,frame,pos,pairs,rules):
     bb={};pads=[];mechanical={};issues=[];edge=rules.get('edge_mm',3)/MM;spacing=rules.get('assembly_gap_mm',1.0)/MM
+    marker_checks={}
     for r,p in pos.items():
         b,pb,pp=realised(m,r,p);bb[r]=b;pads.extend(pp)
         if m.get("domain_layout"):
@@ -636,7 +673,15 @@ def assess(m,frame,pos,pairs,rules):
                 issues.append("actual pad crosses explicit domain "+r)
         mech=side_opening(m,r,p,frame,edge)
         if mech:mechanical[r]=mech
-        elif not inside(b,frame,edge):issues.append('edge/body '+r)
+        elif r in m.get('rounded_fixed_markers',{}):
+            from rounded_outline import point_inside
+            marker=m['rounded_fixed_markers'][r]
+            inside_marker=tuple(p)==tuple(m['fixed'][r]) and point_inside(m['rounded_outline'],p[0],p[1],marker['radius_mil'])
+            marker_checks[r]=dict(marker,inside_physical_rounded_outline=inside_marker)
+            if not inside_marker:issues.append('actual fixed circular marker crosses rounded edge '+r)
+        elif not board_inside(m,b,frame,edge):issues.append('edge/body '+r)
+        if m.get('rounded_outline') and not board_inside(m,pb,frame,edge if not mech else m['ports'][r].get('pad_edge_mil',edge)):
+            issues.append('actual rounded edge/pad '+r)
         if m['ports'].get(r,{}).get('kind')=='side' and not mech:issues.append('connector opening '+r)
         rule=m['ports'].get(r,{})
         if rule.get('kind')=='vertical' and rule.get('vertical_edge'):
@@ -696,7 +741,7 @@ def assess(m,frame,pos,pairs,rules):
     if m.get("domain_layout"):
         for layer in (1,2):track_keepouts[layer]=[ *track_keepouts.get(layer,[]), *m["domain_layout"]["barriers"] ]
     def try_order(order):
-        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts)
+        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts,rounded_outline=m.get('rounded_outline'))
     paths=try_order(pairs) if not issues else []
     trials=[paths]
     if paths and any(p['status']!='geometry_trial' for p in paths):
@@ -743,7 +788,13 @@ def assess(m,frame,pos,pairs,rules):
         for item in m['visual'].get('native_device_bounds',{}).get(fp,()):
             k='reference_stroked_circles' if item.get('clearance_basis')=='stroked_circle_reference_example' else 'other_local_vectors_unverified'
             annotations[k]+=1
-    return dict(**({'power_pin_geometry':pin_metrics} if pin_metrics else {}),native_device_envelope_evidence=annotations,power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/((frame[2]-frame[0])*(frame[3]-frame[1])))
+    board_area=(frame[2]-frame[0])*(frame[3]-frame[1]);shape_evidence={}
+    if m.get('rounded_outline'):
+        from rounded_outline import polygon
+        board_area=polygon(m['rounded_outline']).area
+        shape_evidence={'actual_board_area_mm2':board_area*MM**2,'rounded_outline':m['rounded_outline'],
+                        'body_utilisation_scope':'conservative body AABB sum versus inscribed actual rounded material area'}
+    return dict(**shape_evidence,**({'rounded_fixed_marker_geometry':marker_checks} if marker_checks else {}),**({'power_pin_geometry':pin_metrics} if pin_metrics else {}),native_device_envelope_evidence=annotations,power_quality=power,visual_alignment=alignment,reference_geometry=ref_eval,power_bank_preflight=bank_prior,multichannel_layout=channel,repeated_star_layout=repeated,study_cost=study_cost,pin_pairs=report(verified,{}),issues=issues,board_mm=[(frame[2]-frame[0])*MM,(frame[3]-frame[1])*MM],positions=pos,hpwl_mm=sum(lens.values()),net_spans_mm=lens,groups=groups,passives=passives,mechanical=mechanical,trial_paths=paths,trial_orders=[[{'pair':p['pair'],'status':p['status']} for p in trial] for trial in trials],body_enclosure_utilisation=sum((b[2]-b[0])*(b[3]-b[1]) for b in bb.values())/board_area)
 
 def save_candidate(m,pos,frame,out):
     from edit import Document
@@ -770,6 +821,9 @@ def save_candidate(m,pos,frame,out):
         if new!=o:replace(doc,i,new)
     if doc.changes:doc.save()
     if not m['frame']:add_frame(Document(pcb,'PCB'),frame)
+    if m.get('rounded_outline'):
+        from rounded_outline import assert_preserved
+        assert_preserved(m['pcb'],pcb)
     before=read(m['pcb'])['parts'];after=read(pcb)['parts']
     if before.keys()!=after.keys() or any(dict(before[r],x=after[r]['x'],y=after[r]['y'],angle=after[r]['angle'])!=after[r] for r in before):raise ValueError('saved part identity/pad net changed')
     for r,(x,y,a) in pos.items():

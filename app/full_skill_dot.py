@@ -57,6 +57,7 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
         prior=public_summary(m["reference_profile"])
     from power_pin_contract import contract as pin_contract
     pin=pin_contract(m,rules)
+    extra={"physical_rounded_outline":m['rounded_outline'],"fixed_rounded_marker_envelopes":m.get("rounded_fixed_markers",{})} if m.get('rounded_outline') else {}
     return bridge._normal(dict(**({"power_pin_contract":pin} if pin else {}),reference_role_summary=prior,visual_role_constraints=m.get("visual_constraints",{}),
         pcb_sha256=sha(m["pcb"]),layout_binding_sha256=bridge._digest(files),
         coordinate_frame="native absolute mil, x right/y up; pose is instance anchor, angle is native degrees; orientation box/pads are local offsets",
@@ -64,7 +65,7 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
         ground_nets=m["ground"],known_nets=sorted(m["known"]),functional_links=m["links"],
         power_topology=m["power_topology"],static_mechanical=m.get("static_mechanical",[]),
         mechanical_axis=m.get("mechanical_axis"),assembly_envelopes=m.get("assembly_envelopes",[]),
-        domain_layout=m.get("domain_layout"),feedback=feedback))
+        domain_layout=m.get("domain_layout"),feedback=feedback,**extra))
 
 def layout_schema(payload):
     movable=[x["ref"] for x in payload["components"] if x["fixed_pose"] is None]
@@ -275,6 +276,13 @@ class FullSkillDot:
                      engineering_constraints={k:context["policy"][k] for k in
                          ("power_copper_plan","copper_plan","keepout_plan","mechanical_axis","external_module_envelope",
                           "board_mm","ground_nets","connectors") if k in context["policy"]})
+        if m.get('rounded_outline'):
+            from pcb_review import inspect_project
+            from rounded_outline import assert_preserved
+            actual_outer=assert_preserved(inspect_project(base)[2],m['pcb'])
+            require(actual_outer is not None and evidence.get('physical_rounded_outline_readback')==actual_outer,
+                    "Actual saved rounded board outline evidence differs")
+            payload['actual_selected_rounded_outline']=actual_outer
         from power_trial_guides import selected_guides
         hints=selected_guides(selected[0],route,evidence['critical_pairs'],layout['report_sha256']) if selected[0].get('power_pin_geometry') else None
         if hints:payload['selected_power_trial_guides']=hints
@@ -329,7 +337,8 @@ class FullSkillDot:
             "route":("attempts","selected","route_plan","layout_feedback","dot_review","effective_power_width_policy","effective_copper_generation_guard"),
             "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","ground_generation_grid","precision_cam_scope","precision_cam_stage_binding","precision_cam_required","initial_copper_stability","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
             "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight","precision_cam_required","precision_cam_before","precision_cam","precision_cam_scope","precision_cam_stage_binding","reference_projection_capture","silk_ownership_planning","silk_ownership_actual"),
-            "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
+            "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","physical_rounded_outline_cam","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
+        keys={k:(*v,"physical_rounded_outline_readback") if k!="preflight" else v for k,v in keys.items()}
         from precision_cam_scope import validate as validate_precision_scope,MODE
         pre=next((s for s in stages if s["stage"]=="preflight"),None)
         trusted_diag=self.flow.scope.get("inherited_import_changes_diagnostic_sha256")
@@ -393,6 +402,18 @@ class FullSkillDot:
                     "Dot audit cannot accept incomplete or failed objective gates/faces")
             evidence=release["evidence"];capture=evidence.get("native_capture",{})
             cam=evidence.get("cam_connectivity",{})
+            from rounded_outline import rounded as rounded_spec,assert_preserved
+            if rounded_spec(list(records(board,'PCB'))):
+                actual_outer=assert_preserved(board,board)
+                readbacks=[s['evidence'].get('physical_rounded_outline_readback') for s in stages if s['stage']!='preflight']
+                actual_cam=evidence.get('physical_rounded_outline_cam',{})
+                require(len(readbacks)==5 and all(x==actual_outer for x in readbacks)
+                        and actual_cam.get('pcb_sha256')==sha(board)
+                        and actual_cam.get('final_archive_sha256')==capture.get('gerber_sha256')
+                        and actual_cam.get('quarter_arc_count')==4 and actual_cam.get('line_count')==4
+                        and actual_cam.get('physical_holes_inside') is True
+                        and set(actual_cam.get('actual_surface_geometry',{}))=={'.GTL','.GBL','.GTS','.GBS','.GTO','.GBO'},
+                        "Dot audit cannot accept unresolved actual rounded-board contour, CAM faces or drill evidence")
             if selected_precision:
                 copper=next((s for s in stages if s["stage"]=="copper"),None)
                 finish=next((s for s in stages if s["stage"]=="finish"),None)

@@ -171,13 +171,15 @@ def power_specs(index,policy,outline,keepouts):
     parts=read(index)['parts'];vis,_=collect_visual(board,parts)
     if vis['missing_footprints'] or vis['omitted']:fail('power pad geometry unavailable')
     model=collect_regions(rows);ls=set(model['copper_layers'])
+    from rounded_outline import rounded as rounded_spec
+    rounded=rounded_spec(rows)
     # Recompute physical anchor-bank candidates from the actual selected layout;
     # these are preferences only, never native or CAM proof. Existing workflow
     # remains the fallback and all later evidence is preserved.
     bank_report=None;bank_error=None
     try:
         from power_bank_realization import prepared_bank_report
-        bank_report=prepared_bank_report(vis,outline,policy,keepouts)
+        bank_report=prepared_bank_report(vis,outline,policy,keepouts,**({'rounded_outline':rounded} if rounded else {}))
     except (ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
         bank_error=str(exc)
     seen=set();out=[];proof=[]
@@ -220,7 +222,7 @@ def power_specs(index,policy,outline,keepouts):
         from copper_generation_margin import outer_generation_region
         allowed=outline.buffer(-policy.get('copper_plan',{}).get('edge_clearance_mm',.5),join_style=2)
         if policy.get('copper_plan') is not None:
-            outer_guard=outer_generation_region(outline,policy)
+            outer_guard=outer_generation_region(outline,policy,rounded_outline=rounded)
             if not outer_guard.covers(route) or any(not outer_guard.covers(Point(*c['xy'])) for c in centres):
                 fail('positive outer copper generation guard excludes a main current anchor or route; layout re-plan needed: '+net)
             allowed=allowed.intersection(outer_guard)

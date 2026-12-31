@@ -124,7 +124,8 @@ def dot_route_payload(model,policy):
     facts=bridge._normal(dict(pcb_sha256=pcb_sha,layout_binding_sha256=bridge._digest(files),
         coordinate_frame="absolute native PCB mm; y up; layer 1 top, 2 bottom; bend exit layer inserts 24/12 mil plated via",
         bounds_mm=[v*MM for v in model["bounds"]],target_nets=targets,
-        pads=pads,rules={k:v for k,v in policy.items() if k!="route_paths"}))
+        pads=pads,rules={k:v for k,v in policy.items() if k!="route_paths"},
+        **({"physical_rounded_outline":model["rounded_outline"]} if model.get("rounded_outline") else {})))
     facts["route_geometry_sha256"]=bridge._digest(facts)
     require(binding(index)==files and hashlib.sha256(pcb.read_bytes()).hexdigest()==pcb_sha,
             "layout project changed while preparing Dot routing facts")

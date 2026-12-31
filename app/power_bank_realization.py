@@ -23,17 +23,19 @@ def native_pad_rectangles(vis):
                         layers=(1,2) if v['layer']==12 else (v['layer'],)))
     return pads
 
-def prepared_bank_report(vis,outline,policy,keepouts):
+def prepared_bank_report(vis,outline,policy,keepouts,*,rounded_outline=None):
     """Purely prospective bank report from actual board already selected."""
     frame=[x/MM for x in outline.bounds]
-    if not outline.equals(outline.envelope):raise ValueError('non-rectangular board: bank ranking unsupported')
+    if not outline.equals(outline.envelope):
+        from rounded_outline import polygon
+        if not rounded_outline or not outline.equals(polygon(rounded_outline,MM)):raise ValueError('unverified non-rectangular bank geometry')
     rows=[dict(k) for k in keepouts]
     rows.extend(dict(layer=e['layer'],flags=['POUR'],bounds_mm=e['bounds_mm']) for e in policy.get('copper_plan',{}).get('excluded_regions_mm',[]))
     return evaluate_bank_geometry(native_pad_rectangles(vis),frame,policy.get('power_copper_plan',[]),
                                   float(policy.get('clearance_mil',6)),
                                   edge_clearance_mm=generation_edge_mm(policy),
                                   keepouts=rows,topology=policy.get('power_topology'),
-                                  ground_nets=policy.get('ground_nets',['GND']),critical_pairs=policy.get('critical_pairs',[]))
+                                  ground_nets=policy.get('ground_nets',['GND']),critical_pairs=policy.get('critical_pairs',[]),rounded_outline=rounded_outline)
 
 def foreign_route_guard(rows,net,layer,clearance_mm):
     """Actual foreign traces/vias keepout for non-invasive bank proposal.
