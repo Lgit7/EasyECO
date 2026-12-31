@@ -55,8 +55,11 @@ def begin_continuous(minutes):
 
 
 class Flow:
-    def __init__(self,config,project,scope,seconds):
+    def __init__(self,config,project,scope,seconds,*,verify_local=None):
         self.config=config
+        if verify_local is not None and not callable(verify_local):
+            raise DotFlowStopped("Invalid trusted local verification hook")
+        self.verify_local=verify_local
         self.project=str(Path(project).resolve())
         self.scope=dict(scope)
         self.stages=["plan","review","audit"] if scope.get("mode")=="route" else ["plan","review"]
@@ -188,7 +191,7 @@ class Flow:
 
     def verify(self):
         self.control(consume_retry=False)
-        if bridge.project_binding(self.config,self.project)!=self.identity:
+        if bridge._json_bytes(bridge.project_binding(self.config,self.project))!=bridge._json_bytes(self.identity):
             raise DotFlowStopped("原工程或原生转换副本已变化；请重新打开工程并确认预览。")
         if self.config.get("dot_expected_binding"):
             # Only compare the saved account-mode metadata, not credentials.
@@ -196,8 +199,10 @@ class Flow:
             saved=ai_service._raw()
             if any(saved.get(k,"")!=self.config.get(k,"") for k in ("enabled","mode","provider","model","dot_dir")):
                 raise DotFlowStopped("AI 工作方式或 Dot 目录已变化；请重新确认预览。")
-        if self.rework and bridge._read(self.manifest,self.manifest_limit)!=self.manifest_data:
+        if self.rework and bridge._json_bytes(bridge._read(self.manifest,self.manifest_limit))!=bridge._json_bytes(self.manifest_data):
             raise DotFlowStopped("Workflow manifest changed; stopped")
+        if self.verify_local is not None:
+            self.verify_local()
         self.last_check=time.monotonic()
 
     def record(self,state,detail):
@@ -254,7 +259,7 @@ class Flow:
             if type(material) is not bool or (accepted and not material):
                 raise DotFlowStopped("V3 requires actual objective progress evidence")
             streak=0 if material else self.no_progress_streak+1
-            if feedback.get("no_progress_streak")!=streak:
+            if type(feedback.get("no_progress_streak")) is not int or feedback["no_progress_streak"]!=streak:
                 raise DotFlowStopped("V3 no-progress evidence mismatch")
             if continue_rework and (accepted or (self.until_minutes!=-1 and streak>=MAX_NO_PROGRESS)):
                 raise DotFlowStopped("V3 continuous preview reached its no-progress stop")
@@ -295,7 +300,7 @@ class Flow:
             # We own this file. Neither Dot nor any other writer can alter
             # flow control. Detect tampering before updating, never read it
             # as task authority.
-            if bridge._read(self.manifest,self.manifest_limit)!=self.manifest_data:
+            if bridge._json_bytes(bridge._read(self.manifest,self.manifest_limit))!=bridge._json_bytes(self.manifest_data):
                 raise DotFlowStopped("Dot 流程记录被改动；为避免串任务，停止本次预览。")
             tmp=self.directory/("workflow-"+uuid.uuid4().hex+".tmp")
             bridge._write_new(tmp,value,self.manifest_limit)
@@ -394,7 +399,8 @@ class Flow:
                   response_path=pending.response_path,expires_utc=request["expires_utc"])
         if self.rework:
             expected=self.workflow_binding(stage)
-            if request.get("workflow")!=expected or request["response_template"].get("workflow")!=expected:
+            if (bridge._json_bytes(request.get("workflow"))!=bridge._json_bytes(expected)
+                    or bridge._json_bytes(request["response_template"].get("workflow"))!=bridge._json_bytes(expected)):
                 raise DotFlowStopped("Round/request/template binding mismatch")
             item.update(round=self.round,workflow=expected)
         self.current=item
@@ -470,7 +476,7 @@ class Flow:
                 time.sleep(POLL);continue
             # Only the unchanged request whose file just settled may advance.
             self.verify()
-            if bridge._read(request_path,bridge.MAX_REQUEST)!=request:
+            if bridge._json_bytes(bridge._read(request_path,bridge.MAX_REQUEST))!=bridge._json_bytes(request):
                 raise DotFlowStopped("Dot 请求已变化，请重新确认预览。")
             try:
                 bridge._plain(response_path,False)
@@ -518,7 +524,7 @@ def structured(config,system,payload,*,stage,project,schema):
     scope=config["dot_flow_scope"]
     if _ACTIVE is None:
         _ACTIVE=Flow(config,project,scope,config.get("dot_wait_seconds",MAX_SECONDS))
-    elif _ACTIVE.project!=str(Path(project).resolve()) or _ACTIVE.scope!=scope:
+    elif _ACTIVE.project!=str(Path(project).resolve()) or bridge._json_bytes(_ACTIVE.scope)!=bridge._json_bytes(scope):
         raise DotFlowStopped("本次 Dot 预览参数或工程已发生变化。")
     if _ACTIVE.until_minutes and config.get("dot_wait_seconds")!=(MAX_SECONDS if _ACTIVE.until_minutes==-1 else _ACTIVE.until_minutes*60):
         raise DotFlowStopped("V3 explicit total time changed")

@@ -856,57 +856,73 @@ def run(index:Path,context:dict):
                     for rr,two in PT.aligned_bank_variants(m,frame,one,graph,edge,spacing,others,max_results=2):
                         outs.append((two,set(refs)|set(rr)))
             return outs
+        dot_request=context.get("dot_layout_request")
+        dot_plans=None;dot_receipt=None
+        if dot_request is not None or context.get("dot_authorized") is True:
+            if not callable(dot_request) or context.get("dot_authorized") is not True or context.get("authorization",{}).get("external_ai") is not False:
+                raise ValueError("Dot layout requires explicit full-Skill authorization")
+            if not native_bound or m["missing"] or m["reference"]["blocked"]:
+                raise ValueError("Dot layout requires actual native source and connector/electrical evidence")
+            dot_plans,dot_receipt=dot_request(index,m,frames,pairs,rules,context.get("iteration_feedback",[]),context.get("index_binding"))
+            if len(dot_plans)!=3:raise ValueError("Dot layout requires three proposals")
+            frames=[x["frame"] for x in dot_plans]
         channel_cache={};star_cache={};diff_cache={}
         for j,frame in enumerate(frames):
             progress(f"功能布局 · 评估板框 {j+1}/{len(frames)}")
             try:
                 style=j+seed
-                bank=None
-                if channel_graph:
-                    if frame not in channel_cache:
-                        channel_cache[frame]=MC.bank_variants(m,frame,edge,spacing,rules,channel_graph)
-                    opts=channel_cache[frame]
-                    ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
-                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
-                if bank is None and star_graph and j<2:
-                    if frame not in star_cache:star_cache[frame]=RS.candidates(m,frame,edge,spacing,rules,star_graph)
-                    opts=star_cache[frame]
-                    ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
-                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
-                if bank is None and differential_graph and j<2:
-                    if frame not in diff_cache:diff_cache[frame]=DC.variants(m,frame,edge,spacing,rules,policy,differential_graph)
-                    opts=diff_cache[frame]
-                    # Each pitch alternative includes ordinary and exact
-                    # bypass variants. Skip in pairs to compare actual pitch
-                    # and residual-placement alternatives before feedback.
-                    k=(style*6)%len(opts) if opts else 0
-                    ordered=opts[k:]+opts[:k]
-                    bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
-                if bank is not None:pos=bank
-                else:pos=pack(m,frame,style,edge,spacing)
-                if bank is not None or m.get("domain_layout"):pass
-                elif graph['stages']:
-                    options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
-                    legal=[pos]+[p for p in options if p is not None]
-                    # Preserve feasible critical geometry while actually using
-                    # feedback-targeted alignment and hot-loop moves.
-                    pos=min(legal,key=lambda p:placement_key(p,frame))
-                    if feedback_refs:
-                        legal.extend(p for p,_ in bank_options(frame,pos,feedback_refs))
+                if dot_plans is not None:
+                    pos=dot_plans[j]["positions"]
+                else:
+                    bank=None
+                    if channel_graph:
+                        if frame not in channel_cache:
+                            channel_cache[frame]=MC.bank_variants(m,frame,edge,spacing,rules,channel_graph)
+                        opts=channel_cache[frame]
+                        ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
+                        bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
+                    if bank is None and star_graph and j<2:
+                        if frame not in star_cache:star_cache[frame]=RS.candidates(m,frame,edge,spacing,rules,star_graph)
+                        opts=star_cache[frame]
+                        ordered=opts[(style%len(opts)):]+opts[:(style%len(opts))] if opts else []
+                        bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
+                    if bank is None and differential_graph and j<2:
+                        if frame not in diff_cache:diff_cache[frame]=DC.variants(m,frame,edge,spacing,rules,policy,differential_graph)
+                        opts=diff_cache[frame]
+                        # Each pitch alternative includes ordinary and exact
+                        # bypass variants. Skip in pairs to compare actual pitch
+                        # and residual-placement alternatives before feedback.
+                        k=(style*6)%len(opts) if opts else 0
+                        ordered=opts[k:]+opts[:k]
+                        bank=next((p for p in ordered if all(p!=c['positions'] for c in candidates)),None)
+                    if bank is not None:pos=bank
+                    else:pos=pack(m,frame,style,edge,spacing)
+                    if bank is not None or m.get("domain_layout"):pass
+                    elif graph['stages']:
+                        options=[PT.cluster_repack(m,frame,pos,graph,edge,spacing,style+k,feedback_refs) for k in range(8)]
+                        legal=[pos]+[p for p in options if p is not None]
+                        # Preserve feasible critical geometry while actually using
+                        # feedback-targeted alignment and hot-loop moves.
                         pos=min(legal,key=lambda p:placement_key(p,frame))
-                    # Refinement cannot silently undo requested bank alignment.
-                    alt=refine(m,frame,pos,pairs,edge,spacing,{r for q in graph['pairs'] for r in (q['from'][0],q['to'][0])})
-                    if placement_key(alt,frame)<placement_key(pos,frame):pos=alt
-                else:pos=refine(m,frame,pos,pairs,edge,spacing)
+                        if feedback_refs:
+                            legal.extend(p for p,_ in bank_options(frame,pos,feedback_refs))
+                            pos=min(legal,key=lambda p:placement_key(p,frame))
+                        # Refinement cannot silently undo requested bank alignment.
+                        alt=refine(m,frame,pos,pairs,edge,spacing,{r for q in graph['pairs'] for r in (q['from'][0],q['to'][0])})
+                        if placement_key(alt,frame)<placement_key(pos,frame):pos=alt
+                    else:pos=refine(m,frame,pos,pairs,edge,spacing)
                 metrics=assess(m,frame,pos,pairs,rules)
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
                 metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb),frame=frame,layout_seed=style,feedback_refs=sorted(feedback_refs))
+                if dot_plans is not None:metrics.update(dot_candidate_name=dot_plans[j]['name'],dot_rationale=dot_plans[j]['rationale'])
                 candidates.append(metrics)
             except (RuntimeError,ValueError) as exc:issues.append('candidate %d: %s'%(j+1,exc))
         if m['missing']:issues.append('unverified connector/structure type '+', '.join(m['missing']))
         if m['visual']['device_fallback'] and not (native_bound and context['native_baseline']['native_authority'].get('exact_embedded_footprint_fallback')==m['visual']['device_fallback'] and saved_identity(index)[1]==m['visual']['device_fallback']):issues.append('device footprint fallback '+','.join(m['visual']['device_fallback']))
         if not m['reference']['passed'] and not native_bound:issues.append('native schematic/PCB evidence unresolved')
         if len(candidates)!=3 or len({json.dumps(c['positions'],sort_keys=True) for c in candidates})!=3:issues.append('three distinct feasible candidates not established')
+        if dot_plans is not None and sum(not c['issues'] and bool(c['trial_paths']) and all(p['status']=='geometry_trial' for p in c['trial_paths']) for c in candidates)!=3:
+            issues.append('Dot did not establish three independently feasible layouts and critical trials')
         best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
@@ -992,6 +1008,19 @@ def run(index:Path,context:dict):
             if routed:best=routed
             else:issues.append('本地试布未找到通过全板几何复核的布局，详见 route_screen')
         stage_feedback=[]
+        if dot_plans is not None:
+            for c in candidates:
+                problems=list(c["issues"])
+                failed=[p["pair"] for p in c["trial_paths"] if p["status"]!="geometry_trial"]
+                if problems or failed:
+                    refs=sorted({r for p in failed for r in (p["from"][0],p["to"][0])})
+                    nets=sorted({p["net"] for p in failed})
+                    stage_feedback.append(dict(kind="retryable_geometry",source_stage="layout",refs=refs,nets=nets,
+                        message="Dot proposal "+c["dot_candidate_name"]+" rejected actual placement/trial geometry: "+"; ".join(problems)[:1600],
+                        metrics=dict(candidate_pcb_sha256=c["pcb_sha256"],failed_pairs=failed[:64])))
+            if not candidates:
+                stage_feedback.append(dict(kind="evidence_blocker",source_stage="layout",refs=[],nets=[],
+                    message="No saved candidate; inspect actual layout errors before continuing",metrics={}))
         if best:
             issues+=best['issues']
             if graph['stages'] and best.get('local_plan'):
@@ -1013,6 +1042,7 @@ def run(index:Path,context:dict):
             if len([r for r,p in best['passives'].items() if not p['shared'] and not p.get('functional_link')]):issues.append('passive functional ownership requires review for '+', '.join(r for r,p in best['passives'].items() if not p['shared'] and not p.get('functional_link')))
         limitations=['Trial is bounded single-layer branch geometry, not a full-net or physical return-path check.','Native DRC, actual reference copper, physical assembly, and final independent visual/DFM review are separate gates.','Bottom side changes require explicit footprint/assembly and routing evidence; this stage keeps existing side.']
         evidence=dict(source_pcb_sha256=before,candidates=candidates,critical_pairs=pairs,selected=best['candidate'] if best else None,blocked_nets=m['reference']['blocked'],known_nets=sorted(m['known']),limitations=limitations,benchmark=benchmark,native_baseline_verified=native_bound,power_topology=graph,iteration_index=context.get('iteration_index',0),feedback_refs=sorted(feedback_refs),feedback_targets=feedback_targets)
+        if dot_plans is not None:evidence["dot_plan_receipt"]=dot_receipt
         if m.get('reference_profile'):
             import topology_reference
             topology_reference.verify_profile(m['reference_profile'])

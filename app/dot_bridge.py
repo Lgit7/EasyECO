@@ -158,7 +158,7 @@ def _root(config, project):
             _write_new(marker, expected, 16384)
         except FileExistsError:
             pass
-    if _read(marker, 16384) != expected:
+    if _json_bytes(_read(marker, 16384)) != _json_bytes(expected):
         raise DotBridgeError("Dot 任务目录标记不匹配，请重新选择目录。")
     return root
 
@@ -365,7 +365,7 @@ def _job(group, identity, input_sha, expected_request=None):
             request_sha = _digest(body)
             expected = {**body, "request_sha256": request_sha,
                         "response_template": _template(p.name, identity, input_sha, request_sha)}
-            if req != expected:
+            if _json_bytes(req) != _json_bytes(expected):
                 raise DotBridgeError("Dot 请求内容已改变，禁止使用旧回执。")
             if expiry > now:
                 active.append((created, p, req))
@@ -420,14 +420,14 @@ def structured(config, system, payload, *, stage, project=None, schema=None, pre
         template = req["response_template"]
         if not isinstance(response, dict) or set(response) != set(template):
             raise DotBridgeError("Dot 回执缺少任务标识或含多余字段；请按 response_template 返回。")
-        if any(response[k] != v for k, v in template.items() if k != "result"):
+        if any(_json_bytes(response[k]) != _json_bytes(v) for k, v in template.items() if k != "result"):
             raise DotBridgeError("Dot 回执任务、阶段或输入摘要不匹配；不能使用这份旧回执。")
         result = response["result"]
         if not isinstance(result, dict) or FORBIDDEN_APPROVAL_KEYS.intersection(result):
             raise DotBridgeError("Dot 回执必须是方案数据，不允许包含审批、签名或发布结果。")
         _validate(result, schema)
         _, final_source = _source(config, project)
-        if final_source != source:
+        if _json_bytes(final_source) != _json_bytes(source):
             raise DotBridgeError("原始工程在读取 Dot 回执时发生变化，请重新打开并预览。")
         return result
     except DotBridgeError:

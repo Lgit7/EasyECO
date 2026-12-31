@@ -464,7 +464,13 @@ def layout_feedback(m,attempts,selected):
     if hits or nets:actions.append('choose one independent larger or differently oriented legal layout candidate; compare real route metrics again, retain old attempt and reject incomplete geometry')
     return dict(recommended_stage='layout' if not selected else None,retry_required=bool(not selected and (hits or nets)),gap_hits=list(hits.values()),unconnected_nets=incomplete,actions=actions,maximum_additional_layout_attempts=1,selected_candidate=selected is not None,coordinate_frame='absolute native PCB mm; y negative below origin')
 
-def route_candidate(index, output_dir, raw_policy, *, native_authority_context=None,critical_only=False,full_board=False,route_api_config_sha256=None):
+def route_candidate(index, output_dir, raw_policy, *, native_authority_context=None,critical_only=False,full_board=False,route_api_config_sha256=None,dot_route_plan=None,dot_authorized=False):
+    if type(dot_authorized) is not bool or (dot_route_plan is not None)!=dot_authorized:
+        raise ValueError("Dot full path planning requires current authorization and reviewed concrete paths")
+    if dot_authorized and (not full_board or critical_only or route_api_config_sha256 is not None
+                           or raw_policy.get("route_engine")!="specified"
+                           or "route_paths" in raw_policy or "route_paths_pcb_sha256" in raw_policy):
+        raise ValueError("Dot specified mode excludes API, predefined, traditional, hybrid, local or partial routing")
     m=board_model(index,(native_authority_context or {}).get("policy"))
     m['native_authority']=None
     if native_authority_context is not None:
@@ -482,6 +488,18 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
     if out.exists() or not allowed_destination(m['idx'].parent,out):raise ValueError('independent output required')
     raw_policy=dict(raw_policy)
     route_evidence=None
+    dot_evidence=None
+    if dot_authorized:
+        from directed_paths import validate_dot_route_plan
+        want=list(raw_policy.get("critical_nets",[]))
+        if not set(want)<=set(m["nets"]):raise ValueError("unknown requested critical network")
+        proposed_policy=normalize_policy(dict(raw_policy,critical_nets=list(m["nets"]),route_paths=[]),m)
+        paths,receipt,payload=validate_dot_route_plan(m,proposed_policy,dot_route_plan)
+        raw_policy.update(route_paths=paths,route_paths_pcb_sha256=payload["pcb_sha256"])
+        dot_evidence=dict(origin="authorized_dot",pcb_sha256=payload["pcb_sha256"],
+                          layout_binding_sha256=payload["layout_binding_sha256"],
+                          route_geometry_sha256=payload["route_geometry_sha256"],
+                          route_paths=paths,requested_critical_nets=want,dot_receipt=receipt)
     if full_board:
         from full_route_intent import validate as validate_full_route,api_config_hash
         raw_policy=validate_full_route(raw_policy,api_fingerprint=route_api_config_sha256)
@@ -510,13 +528,15 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
             approved_binding=raw_policy.pop("route_paths_pcb_sha256").lower()
             if sha(m['pcb']).lower()!=approved_binding:
                 raise ValueError("指定路径的 PCB 哈希与实际布局候选不符；布局变化后须重新生成路径。当前候选 SHA256="+sha(m['pcb']))
-            route_evidence=dict(origin="explicit_paths",pcb_sha256=approved_binding,
+            route_evidence=dot_evidence if dot_evidence is not None else dict(origin="explicit_paths",pcb_sha256=approved_binding,
                                 route_paths=raw_policy["route_paths"],requested_critical_nets=requested_critical)
         else:
             route_evidence=dict(origin="explicit_traditional",pcb_sha256=sha(m['pcb']),requested_critical_nets=requested_critical)
     elif route_api_config_sha256:
         raise ValueError("API route planning authorization is only valid for full Skill mode")
     p=normalize_policy(raw_policy,m)
+    if dot_authorized and (binding(m["idx"])!=m["files"] or sha(m["pcb"])!=dot_evidence["pcb_sha256"]):
+        raise ValueError("actual layout changed before Dot path execution")
     out.mkdir(parents=True)
     if route_evidence is not None:save(out/"route-plan.json",route_evidence)
     temp=out/'tmp';temp.mkdir()
@@ -548,6 +568,9 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
                 if directed:
                     from directed_paths import compile_paths
                     tc,vc=compile_paths(m,p)
+                    if dot_authorized:
+                        from directed_paths import dot_compiled_inventory
+                        dot_compiled_inventory(tc,vc)
                 else:
                     tc,vc=solver(m,p,crit,s)
                     chamfer(tc,vc,m['refs'],p['clearance_mil']*MM)
@@ -569,6 +592,8 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
             else:
                 tracks,vias=solver(m,p,ordered,folder);chamfer(tracks,vias,m['refs'],p['clearance_mil']*MM)
             micro_fixes=collapse_micro_stubs(tracks,vias,crit if name.startswith('critical-first') else ())
+            if dot_authorized and (binding(m["idx"])!=m["files"] or sha(m["pcb"])!=dot_evidence["pcb_sha256"]):
+                raise ValueError("actual layout changed while executing Dot paths")
             idx,t,v=append_candidate(m,folder,tracks,vias)
             stats=metrics(m,p,t,v,ordered);stats.update(micro_stub_fixes=micro_fixes,name=name,project=str(idx),pcb_sha256=sha(inspect_project(idx)[2]),protected_critical=name.startswith('critical-first'),critical_first_selected=name.startswith('critical-first'))
             stats["routing_engine"]=p["route_engine"]
@@ -577,6 +602,8 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
                     return sorted(tuple(round(x[k],8) if isinstance(x[k],(int,float)) else x[k] for k in fields) for x in rows if x["net"] in crit)
                 for src,dst,keys in ((tc,t,("net","layer","w","x1","y1","x2","y2")),(vc,v,("net","x","y","pad"))):
                     if exact(src,keys)!=exact(dst,keys):stats["errors"].append("requested path differs on readback")
+            if dot_authorized and (binding(m["idx"])!=m["files"] or sha(m["pcb"])!=dot_evidence["pcb_sha256"]):
+                stats["errors"].append("actual layout changed while reading back Dot paths")
             stats['preflight']=native_preflight(inspect_project(idx)[2])
             if stats['preflight']['other_net_in_gap']:stats['errors'].append('installed PCB skill board_preflight detected foreign tracks in two-pad gap')
             stats['applied_keepouts']=p['rectangles']
@@ -591,6 +618,10 @@ def route_candidate(index, output_dir, raw_policy, *, native_authority_context=N
     valid=[a for a in attempts if a['name'].startswith('critical-first') and not a['errors']]
     chosen=min(valid,key=lambda a:(a['critical_vias'],a['critical_length_mm'],a['vias'],a['short_segments'],a['total_length_mm'])) if valid else None
     issues=[]
+    if dot_authorized and (binding(m["idx"])!=m["files"] or sha(m["pcb"])!=dot_evidence["pcb_sha256"]):
+        chosen=None
+        issues.append("actual layout changed before final Dot path selection")
+
     if not chosen:issues.append('no acceptable critical-first candidate; all-at-once is comparison only')
     if full_board and directed and not chosen:
         # Keep explicit compile/path/layer errors visible rather than only an
@@ -614,9 +645,17 @@ def run(index:Path, context:dict)->dict:
     try:
         stage=Path(context['stage_dir']).resolve()
         permission=context.get("route_api_config_sha256")
+        dot_plan=context.get("dot_route_plan")
+        dot_authorized=context.get("dot_authorized",False)
+        if type(dot_authorized) is not bool or (dot_plan is not None)!=dot_authorized or (
+                dot_authorized and (context.get("authorization",{}).get("external_ai") is not True or permission is not None)):
+            raise ValueError("Dot full path planning lacks current explicit authorization or valid independent review")
         if permission and context.get("authorization",{}).get("external_ai") is not True:
             raise ValueError("route API is not explicitly authorized")
         policy=dict(context.get('routing_policy',context.get('policy',{})))
+        if dot_authorized and (policy.get("route_engine")!="specified" or
+                "route_paths" in policy or "route_paths_pcb_sha256" in policy):
+            raise ValueError("Dot paths cannot fall back to local/traditional, hybrid or predefined paths")
         if policy.get('route_engine')=='local':
             from full_route_intent import validate
             validate(policy,api_fingerprint=permission)
@@ -634,7 +673,7 @@ def run(index:Path, context:dict)->dict:
             policy.update(plan,route_engine='specified')
         report=route_candidate(index,stage/'routing_candidates',policy,
             native_authority_context=context if all(k in context for k in ('native_baseline','baseline_index','source_binding')) else None,
-            full_board=True,route_api_config_sha256=permission)
+            full_board=True,route_api_config_sha256=permission,dot_route_plan=dot_plan,dot_authorized=dot_authorized)
         if context.get("routing_policy",{}).get("route_engine")=="local":
             report["evidence"]["planner"]="local_grid"
             save(stage/'routing_candidates'/'routing-report.json',report)

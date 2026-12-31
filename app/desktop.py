@@ -801,7 +801,7 @@ class DotFlowDialog(QDialog):
         self.receipt_label.setVisible(flow["count"] is None);layout.addWidget(self.receipt_label)
         self.status_label=QLabel("正在读取工程、PCB Skill 和任务约束。")
         self.status_label.setWordWrap(True);layout.addWidget(self.status_label)
-        scope="自动优化至预览复核通过或出现阻塞。每次回执最多等待 30 分钟。"
+        scope=("独立副本完整 Skill 自动优化至实际验收或阻塞，未通过的候选不放行。" if flow.get("full_skill") else "自动优化至预览复核通过或出现阻塞。")+"每次回执最多等待 30 分钟。"
         guide=QLabel(scope+" 复制整个流程指令发给已有 Dot，它可监测同一个绑定工作流。EasyECO 仅本地等待和复算，不自动发送、不改源工程。")
         guide.setWordWrap(True);layout.addWidget(guide)
         self.command=QPlainTextEdit();self.command.setReadOnly(True);self.command.setPlaceholderText("等待本地请求生成…")
@@ -2499,7 +2499,7 @@ class Window(QMainWindow):
             return
         flow["session_id"]=session
         flow["state"]="waiting";flow["stage"]=data["stage"];flow["round"]=data.get("round",1)
-        self.say("等待 Dot 回执 · 本地自动续跑，未生成工程副本")
+        self.say("等待 Dot 回执 · 本地独立副本自动续跑" if flow.get("full_skill") else "等待 Dot 回执 · 本地自动续跑，未生成工程副本")
         flow["dialog"].set_pending(data)
 
     def dot_event(self,kind,data):
@@ -2546,12 +2546,13 @@ class Window(QMainWindow):
             def stop_cancelled_worker():
                 if self.proc is active and self.cancelling:
                     if not self.worker_job.stop():active.kill()
-            QTimer.singleShot(5000,stop_cancelled_worker)
+            if not flow.get("full_skill"):
+                QTimer.singleShot(5000,stop_cancelled_worker)
             self.proc.write(b"cancel\n")
             self.proc.closeWriteChannel()
             # The active process may be finishing local geometry. Wait for its
             # graceful exit, and never present/approve a cancelled result.
-            self.say("已请求取消 Dot 预览，正在结束本地只读进程")
+            self.say("已请求取消完整 Skill，保留独立诊断候选" if flow.get("full_skill") else "已请求取消 Dot 预览，正在结束本地只读进程")
             if flow.get("dialog"):
                 flow["dialog"].done_by_owner();flow["dialog"]=None
         else:
@@ -2730,6 +2731,13 @@ class Window(QMainWindow):
                 if not config.get("enabled") or config.get("mode","api")!="api":
                     raise ValueError("关键路径 AI 规划需先在 AI 设置中启用 API 模式")
                 if QMessageBox.question(self,"授权 API 规划",f"向 {config.get('provider')} 发送当前板框、焊盘、网名、关键端点与几何约束到已配置 API 生成路径。不会发送私人样板。可能产生费用。是否继续？",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            if key=="skill_full" and self.values().get("ask_dot"):
+                v=self.values()
+                if v.get("ask_ai") or v.get("preserve_layout") or v.get("route_engine")!="specified":
+                    raise ValueError("完整 Dot 流程请选择指定路径，禁用 API 和保留旧布局")
+                if QMessageBox.question(self,"授权当前 Dot 完整 Skill",
+                    "从原始同一工程在独立副本执行 AI 三套功能布局、独立复核并指定所有实际网络的具体走线路径，再由本地精确执行和制造层复核。仅向当前 Dot 交接本案实际必要设计数据及本机 Skill，不上传完整工程或私人样板，不需要 API Key。真实反馈返工至通过或出现阻塞，可取消，每份请求最多等待30分钟。不会签收制造或发布。是否允许？",
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             if key=="skill_full" and self.values().get("ask_ai"):
                 if self.values().get("route_engine") in ("local","freerouting"):raise ValueError("请先选择 AI 指定路径或混合模式，再授权 API")
                 import ai_service
@@ -2740,7 +2748,7 @@ class Window(QMainWindow):
                 if self.values().get("rules"):
                     mode+="\n额外约束文件可能包含板框、连接器和铺铜规则。请确认本次采用 "+self.values()["rules"]
                 if not self.confirm_paths("完整 Skill · 操作独立副本",
-                        mode+"\n将在独立副本执行原生预检、布局、试走布线、铺铜、精修和验收。缺项即停止，仅留下中间候选；不会调用账号 AI 或上传完整源工程，不自动发布。仅显式授权的 API 路径规划可发送几何和约束数据。请暂停编辑源工程。",
+                        mode+"\n将在独立副本执行原生预检、布局、试走布线、铺铜、精修和验收。缺项即停止，仅留下中间候选；未明确授权不调用 AI，不上传完整源工程或自动发布。仅显式授权的 API 或当前 Dot 可使用本案必要几何与约束数据。请暂停编辑源工程。",
                         [("源工程",self.source_input or self.index),("输出位置",run)]):
                     return
             if key in WRITES and key not in GEOMETRY_TASKS and key!="skill_full" and not self.confirm_paths("生成独立副本",
@@ -2759,6 +2767,8 @@ class Window(QMainWindow):
             if route_api_approval:
                 if api_config_hash(ai_service.load())!=route_api_approval:raise ValueError("API 配置已变化，请重新确认")
                 values["_route_api_confirmed_sha256"]=route_api_approval
+            if key=="skill_full" and values.get("ask_dot"):
+                values["_dot_full_confirmed"]=True
             args,suffix=build(key,self.index,values,run)
             if key=="skill_full":
                 args.extend(["--original-source",str(self.source_input or self.index)])
@@ -2782,6 +2792,16 @@ class Window(QMainWindow):
             self.raw.clear()
             fill(self.results,["任务","状态"],[[TASKS[key][1],"正在运行"]])
             self.tabs.setCurrentIndex(4)
+            if key=="skill_full" and values.get("ask_dot"):
+                flow=dict(key=key,values=dict(values),run=run,index=self.index,source=self.source_input,
+                          state="running",stage=None,count=None,max_revisions=0,until_minutes=-1,
+                          session_id=None,dialog=None,full_skill=True)
+                dialog=DotFlowDialog(self,flow)
+                dialog.setWindowTitle("EasyECO · 当前 Dot 完整 PCB Skill")
+                dialog.cancel_btn.setText("取消完整 Skill 流程")
+                flow["dialog"]=dialog
+                self.dot_flow=flow
+                dialog.show()
             self.launch(args,TASKS[key][1],self.finished)
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,"请检查输入",str(exc))
@@ -2804,7 +2824,7 @@ class Window(QMainWindow):
         proc=self.proc=QProcess(self)
         job=self.worker_job=feedback.TaskJob()
         proc.started.connect(lambda:job.attach(proc.processId()))
-        if "--dot-wait" in args:
+        if "--dot-wait" in args or any(x.startswith("--dot-full-minutes=") for x in args):
             def cancelled_before_start():
                 if self.dot_flow and self.dot_flow["state"]=="cancelled":
                     proc.write(b"cancel\n");proc.closeWriteChannel()
@@ -2838,7 +2858,7 @@ class Window(QMainWindow):
                         self.activity="等待原生回执" if "等待原生检查回执" in detail else "处理中"
                         self.tick()
                         self.say(detail)
-                elif message.startswith("EASYECO_DOT_") and "--dot-wait" in args:
+                elif message.startswith("EASYECO_DOT_") and ("--dot-wait" in args or any(x.startswith("--dot-full-minutes=") for x in args)):
                     try:
                         kind,body=message.removeprefix("EASYECO_DOT_").split(" ",1)
                         data=json.loads(body)
@@ -2884,6 +2904,8 @@ class Window(QMainWindow):
                     self.phase_bar.hide()
                 self.say(title+" · 已取消")
                 return
+            if getattr(self,"dot_flow",None) and self.dot_flow.get("full_skill"):
+                self._close_dot_dialog(self.dot_flow)
             data,text=feedback.decode_result(code,out,err,proc.errorString())
             self.log_event(f"进程退出 · 退出码 {code}")
             if data.get("error") and callback!=self.finished:

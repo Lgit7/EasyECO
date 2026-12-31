@@ -17,7 +17,7 @@ def api_config_hash(config):
     d={k:config[k] for k in ("provider","model","url","mode")}
     return hashlib.sha256(json.dumps(d,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
-def validate(policy, *, api_fingerprint=None, ui_mode=None):
+def validate(policy, *, api_fingerprint=None, ui_mode=None, dot_authorized=False):
     p=dict(policy)
     if ui_mode is not None:
         if ui_mode not in VALID or ("route_engine" in p and p["route_engine"]!=ui_mode):
@@ -30,6 +30,14 @@ def validate(policy, *, api_fingerprint=None, ui_mode=None):
         raise ValueError("API 路径规划授权指纹无效")
     has_paths="route_paths" in p
     has_hash="route_paths_pcb_sha256" in p
+    if type(dot_authorized) is not bool:
+        raise ValueError("Dot authorization must be an explicit boolean")
+    if dot_authorized:
+        if mode!="specified" or api_fingerprint is not None or has_paths or has_hash:
+            raise ValueError("Dot full Skill requires specified routing, no API and no precomputed routes")
+        if p.get("preserve_layout") or p.get("layout_benchmark") or p.get("prefer_verified_benchmark"):
+            raise ValueError("Dot full Skill requires independent placement, not a retained reference layout")
+        return p
     if mode=="local":
         if api_fingerprint is not None or has_paths or has_hash:raise ValueError("本地模式不能同时指定外部 API 或预设路径")
     elif mode=="freerouting":

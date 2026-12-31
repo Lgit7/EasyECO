@@ -35,7 +35,7 @@ GROUPS = {
         ("global_route","全局自动试布与图像复核","width! clearance! bw bh edge instructions","双层几何试布，不创建铺铜，不代表完整 PCB Skill 验收。"),
         ("via_trial","过孔泪滴实证","nets!","仅供无铺铜双层板的 +5V / VEE 小范围实验。在离线副本执行原生重开、DRC 与前后 CAM 对照，不发布。"),
         ("guided","关键网指定路径","route_rules! ask_ai hybrid","按约束 JSON 指定端点、转折及换层。可选择 API 规划及 Freerouting 补普通网络，仅输出候选。"),
-        ("skill_full","布局布线联合优化","width! clearance! ground! critical route_engine ask_ai preserve_layout via_nets copper_layers copper_edge copper_confirm rules diagnostic","独立候选。原生预检 → 功能簇布局 → 关键回路及完整布线 → 原生铺铜 → 丝印泪滴 → 独立图面/CAM 验收；真实阻塞停止；本地模式按已证实拓扑、关键回路和实际制造几何反馈联合迭代，保留最佳独立候选，不将诊断草案视作验收。API须确认，指定路径须绑定；传统模式需明确选择。不自动发布。"),
+        ("skill_full","布局布线联合优化","width! clearance! ground! critical route_engine ask_ai ask_dot preserve_layout via_nets copper_layers copper_edge copper_confirm rules diagnostic","独立候选。原生预检 → 功能簇布局 → 关键回路及完整布线 → 原生铺铜 → 丝印泪滴 → 独立图面/CAM 验收；真实阻塞停止；本地模式按已证实拓扑、关键回路和实际制造几何反馈联合迭代，保留最佳独立候选，不将诊断草案视作验收。API须确认，指定路径须绑定；传统模式需明确选择。不自动发布。"),
         ("routes","布线筛查","width! clearance!","未布线板的双焊盘网络逐网试走。"),
         ("route","局部自动布线","nets! width! clearance! instructions","PCB skill + Freerouting，双层联合试走选定网络。"),
         ("width","线宽调整","net! width!","调整已有网络线宽，必要时重铺铜。")],
@@ -57,7 +57,7 @@ DESIGN={"global_place","global_route","repair","substitute","place","route","wid
 WRITES=DESIGN|{"format","apply","skill_full","via_trial","guided"}
 SCRIPTS={"doctor":"doctor","format":"repair_format","diagnose":"diagnose",
          "roundtrip":"slide_replay","routes":"route_screen","replay":"replay"}
-LABELS=dict(via_nets="铺铜前过孔泪滴试验（选填）",route_engine="整板布线模式",route_rules="指定路径约束 JSON",ask_ai="允许 API 规划关键网路径",hybrid="使用 Freerouting 补齐普通网络",proof="等效证据 JSON",approval="独立审批 JSON",document="审核依据文档",digest="审核方提供的证据 SHA256",preserve_layout="优先保留经过本次实证的现有摆位",copper_confirm="已核对选层允许整片GND铜，且无须额外敏感区禁铺",copper_layers="新建地铜层（1 顶层、2 底层）",copper_edge="地铜距板边 / mm",diagnostic="仅诊断试做（未通过也只在安全前提下收集证据）",critical="关键网络（空格分隔）",rules="工程约束 JSON（载流、铜区、禁区与封装证据；选填）",instructions="AI 设计要求（选填）",bw="新板宽 / mm",bh="新板高 / mm",edge="新板边距 / mm",ref="目标位号",donor="参考位号",old="原供应商料号",new="新供应商料号",
+LABELS=dict(ask_dot="当前 Dot + AI 全流程（无需 API Key）",via_nets="铺铜前过孔泪滴试验（选填）",route_engine="整板布线模式",route_rules="指定路径约束 JSON",ask_ai="允许 API 规划关键网路径",hybrid="使用 Freerouting 补齐普通网络",proof="等效证据 JSON",approval="独立审批 JSON",document="审核依据文档",digest="审核方提供的证据 SHA256",preserve_layout="优先保留经过本次实证的现有摆位",copper_confirm="已核对选层允许整片GND铜，且无须额外敏感区禁铺",copper_layers="新建地铜层（1 顶层、2 底层）",copper_edge="地铜距板边 / mm",diagnostic="仅诊断试做（未通过也只在安全前提下收集证据）",critical="关键网络（空格分隔）",rules="工程约束 JSON（载流、铜区、禁区与封装证据；选填）",instructions="AI 设计要求（选填）",bw="新板宽 / mm",bh="新板高 / mm",edge="新板边距 / mm",ref="目标位号",donor="参考位号",old="原供应商料号",new="新供应商料号",
     refs="器件位号",pair="两个引脚或网络",bynet="按网络名交换",protect="保护网络",
     nc="已确认的 NC 脚",ids="线段 ID",net="网络名",nets="网络列表",ground="地网",
     offset="偏移 / mil",width="线宽 / mil",clearance="间距 / mil",plating="假设孔铜 / µm",
@@ -65,7 +65,7 @@ LABELS=dict(via_nets="铺铜前过孔泪滴试验（选填）",route_engine="整
     proposal="变更计划 JSON",intent="变更意图 JSON",mapping="引脚映射 JSON",decisions="决策 JSON",
     assets="图框来源文件",drc="执行原生 DRC",native="原生格式检查",pcb="附 PCB 审查",
     html="导出 HTML",csv="导出 CSV",auto="自动选择绕行侧",preview="仅离线预览")
-FLAGS=dict(ask_ai=None,hybrid=None,preserve_layout=None,copper_confirm=None,diagnostic=None,drc="--drc",native="--native",pcb="--pcb",html="--html",csv="--csv",
+FLAGS=dict(ask_dot=None,ask_ai=None,hybrid=None,preserve_layout=None,copper_confirm=None,diagnostic=None,drc="--drc",native="--native",pcb="--pcb",html="--html",csv="--csv",
            auto="--auto-side",preview="--preview",bynet=None)
 FILES={"route_rules","proof","approval","document","before","after","proposal","intent","assets","decisions","rules"}
 NUMBERS=dict(bw="--board-width",bh="--board-height",edge="--edge-mm",width="--width",offset="--offset",clearance="--clearance",plating="--plating-um",
@@ -162,10 +162,13 @@ def build(key, index, values, run):
         approval=values.get("_route_api_confirmed_sha256") if v.get("ask_ai") else None
         if v.get("ask_ai") and not approval:
             raise ValueError("API 路径规划尚未获得显式授权")
-        policy=validate_full_route(policy,api_fingerprint=approval,ui_mode=v["route_engine"])
+        dot=v.get("ask_dot") is True
+        if dot and (values.get("_dot_full_confirmed") is not True or v.get("ask_ai")):
+            raise ValueError("完整 Dot 流程须单独确认，不能同时授权 API")
+        policy=validate_full_route(policy,api_fingerprint=approval,ui_mode=v["route_engine"],dot_authorized=dot)
         receipt=run/"engineering-policy.json"
         with receipt.open("x",encoding="utf8") as f:json.dump(policy,f,ensure_ascii=False,indent=2,allow_nan=False)
-        return [str(ROOT/"skill_pipeline.py"),"run",idx,str(run),"--policy",str(receipt),*(["--diagnostic"] if v.get("diagnostic") else []),*(["--route-api-config-sha256",approval] if approval else [])],"json"
+        return [str(ROOT/"skill_pipeline.py"),"run",idx,str(run),"--policy",str(receipt),*(["--diagnostic"] if v.get("diagnostic") else []),*(["--dot-full-minutes=-1"] if dot else []),*(["--route-api-config-sha256",approval] if approval else [])],"json"
     if key in DESIGN:
         args=["design","reroute" if key in ("slide","bridge") else key.removeprefix("global_"),idx,dest]
         if key in ("place","route","global_place","global_route"):

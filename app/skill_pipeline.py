@@ -63,7 +63,7 @@ def layout_rules(policy):
     return result
 
 
-def policy_load(path, index, *, route_api_config_sha256=None):
+def policy_load(path, index, *, route_api_config_sha256=None,dot_authorized=False):
     raw=Path(path).read_bytes()
     must(0<len(raw)<=2*1024*1024,"设计约束文件为空或过大")
     policy=decode(raw.decode("utf-8-sig"))
@@ -83,8 +83,9 @@ def policy_load(path, index, *, route_api_config_sha256=None):
     if "source_pcb_sha256" in policy:
         must(policy["source_pcb_sha256"].lower()==file_sha(inspect_project(index)[2]).lower(),"工程约束来自其他PCB版本，重新核对")
     # Settings are engineering data, never code or acceptance / credentials.
-    for k in ("passed","approve","approved","release_ready","publish","authorization","candidate","source","stage_dir","review_receipt","reviewer_receipt","external_ai","route_api_config_sha256","ask_ai","tool","command"):
+    for k in ("passed","approve","approved","release_ready","publish","authorization","candidate","source","stage_dir","review_receipt","reviewer_receipt","external_ai","route_api_config_sha256","ask_ai","ask_dot","dot_authorized","dot_route_plan","dot_layout_request","dot_full_minutes","tool","command"):
         must(k not in policy,"设计约束不能替代阶段执行或审核授权: "+k)
+    must(not any(str(k).startswith("dot_") for k in policy),"设计约束不能设置 Dot 执行授权或回执")
     for k in ("width_mil","clearance_mil"):
         n=policy.get(k)
         must(type(n) in (int,float) and math.isfinite(n) and 0<n<=200,"需要有限的正数 "+k)
@@ -116,7 +117,7 @@ def policy_load(path, index, *, route_api_config_sha256=None):
     if 'ground_via_rework' in policy:
         from via_neck_stage import validate
         validate(policy,index)
-    return validate_full_route(policy,api_fingerprint=route_api_config_sha256),file_sha(Path(path))
+    return validate_full_route(policy,api_fingerprint=route_api_config_sha256,dot_authorized=dot_authorized),file_sha(Path(path))
 
 def preserved(base,candidate,original_files,original_parts,original_bom):
     idx,files,board,_=inspect_project(candidate)
@@ -609,7 +610,7 @@ def material_improvement(rank, previous):
         return rank[:-1]<previous[:-1]
     return previous[-1]-rank[-1]>=max(.1,abs(previous[-1])*.005)
 
-def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None):
+def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None,dot_full_minutes=None):
     index, source_files, _, _=inspect_project(index)
     original=Path(original_source or index).resolve(strict=True)
     run_dir=Path(run_dir).resolve(strict=True)
@@ -617,7 +618,11 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     must(allowed_destination(index.parent,run_dir),"输出目录与源项目冲突")
     manifest_path=run_dir/"skill-flow.json"
     must(not manifest_path.exists() and not (run_dir/"stages").exists(),"任务目录已有流程，不能复用旧报告")
-    policy,policy_sha=policy_load(policy_path,index,route_api_config_sha256=route_api_config_sha256)
+    dot_requested=dot_full_minutes is not None
+    if dot_requested:
+        from dot_flow_runtime import UNTIL_MINUTES
+        must(type(dot_full_minutes) is int and dot_full_minutes in UNTIL_MINUTES,"Full-Skill Dot requires explicit authorized duration")
+    policy,policy_sha=policy_load(policy_path,index,route_api_config_sha256=route_api_config_sha256,dot_authorized=dot_requested)
     original_binding=source_identity(index,original)
     source_parts=read(index)["parts"]
     known_refs=set(source_parts)
@@ -636,7 +641,8 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     import layout_skill
     skill_version=None
     study_snapshot=None
-    def unchanged():
+    dot=None
+    def local_unchanged():
         if skill_version is not None:must(layout_skill.snapshot()==skill_version,"布局技能在执行中变化，需按新版本重新核验")
         if study_snapshot is not None:study_unchanged(study_snapshot)
         must(binding(index)==source_files and source_identity(index,original)==original_binding,"原工程已变化，停止；旧候选不可验收")
@@ -645,6 +651,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             receipt=Path(policy_original["local_reference_visual_receipt"]).resolve(strict=True)
             plain(receipt,False)
             must(file_sha(receipt)==policy_original["local_reference_visual_receipt_sha256"].lower(),"本地图面参考回执已变化，停止")
+    def unchanged():
+        local_unchanged()
+        if dot is not None:dot.check()
     stage_registry=[]
     def recheck_stages():
         for directory, expected in stage_registry:
@@ -684,6 +693,12 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         unchanged()
         save_stage("preflight","源工程预检","passed",[],{"native":str(pre/"native-baseline.json"),"matched_pins":authority["matched_pins"],"baseline_errors":check},pre,source_files,None,source_files)
         preflight=data["stages"][0]
+        if dot_requested:
+            from full_skill_dot import FullSkillDot
+            dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged)
+            data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
+                                        origin="explicit_full_skill_dot",manufacturing_approval=False)
+            dump(manifest_path,data)
         initial_diagnostic=diagnostic
         continuation_diagnostic=False
         completed_layout_plans={}
@@ -696,6 +711,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             current_binding=source_files
             for count,(key,title,module) in enumerate(STAGES,1):
                 unchanged()
+                if dot is not None:dot.check("Local Skill stage: "+key)
                 recheck_stages()
                 must(binding(current)==current_binding,"上阶段候选被修改")
                 stage_dir=stage_root/f"{count:02d}-{key}"
@@ -726,12 +742,20 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 result=None
                 try:
                     derived={}
-                    if key=="layout" and policy.get("route_engine")=="local" and "power_copper_plan" not in policy:
+                    if dot is not None and key in ("layout","route"):
+                        context["dot_authorized"]=True
+                        # Local Skill reference extraction must remain local.
+                        # Only the narrow route adapter receives the external
+                        # AI flag; plan callback owns its sanitized handoff.
+                        context["authorization"]["external_ai"]=key=="route"
+                    if dot is not None and key=="layout":
+                        context["dot_layout_request"]=dot.plan
+                    if key=="layout" and (policy.get("route_engine")=="local" or dot is not None) and "power_copper_plan" not in policy:
                         from skill_layout_stage import model
                         from power_topology import infer
                         real_model=model(staged,context)
                         topology=real_model.get("power_topology") or infer(real_model)
-                        derived=derive_power_draft(topology,policy,source_parts)
+                        derived=derive_power_draft(topology,dict(policy,route_engine="local") if dot is not None else policy,source_parts)
                         if derived:
                             policy.update(derived)
                             context["policy"].update(derived)
@@ -748,6 +772,16 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         keep=derive_route_keepouts(staged,policy)
                         original_keep=context["routing_policy"].get("mechanical_keepouts",[])
                         context["routing_policy"]["mechanical_keepouts"]=list({canonical(x):x for x in [*original_keep,*keep]}.values())
+                    if dot is not None and key=="route":
+                        plan=dot.review(staged,context,data["stages"][-1])
+                        if plan is None:
+                            failure=dot.review_result
+                            message="Independent Dot layout review rejected: "+failure["result"]["reason"]
+                            save_stage(key,title,"blocked",[message],{"dot_review":failure},stage_dir,
+                                       in_files=current_binding,feedback=[dict(kind="retryable_geometry",source_stage=key,message=message,refs=[],nets=[],metrics={})])
+                            data.update(state="blocked",issues=[message],stopped_at=key)
+                            break
+                        context["dot_route_plan"]=plan
                     # Callable comes only from bundled executable code, never user JSON.
                     env_keys=("TEMP","TMP","TMPDIR")
                     old_env={k:os.environ.get(k) for k in env_keys}
@@ -770,6 +804,20 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                     must(status!="passed" or (bool(evidence) and not issues),"缺少本阶段实证或仍有未解决问题")
                     if derived:
                         evidence["derived_power_policy"]={"scope":"geometry_only_no_electrical_rating",**derived}
+                    if dot is not None and key=="route":
+                        evidence["dot_review"]=dot.review_result
+                        if status=="passed" or result.get("diagnostic_safe") is True:
+                            provenance=evidence.get("route_plan",{})
+                            must(provenance.get("origin")=="authorized_dot" and
+                                 canonical(provenance.get("dot_receipt"))==canonical(context["dot_route_plan"]["receipt"]),
+                                 "Full Dot route lacks verified current-path provenance")
+                        # Only a verified response may reach the directed
+                        # compiler. Its real rejection supplies rework evidence.
+                        if status=="blocked" and evidence.get("attempts"):
+                            rows=[str(x) for a in evidence["attempts"] for x in a.get("errors",[]) if x]
+                            if rows:
+                                result.setdefault("feedback",[]).append(dict(kind="retryable_geometry",source_stage=key,
+                                    message="Actual directed route trial rejected: "+"; ".join(rows)[:3500],refs=[],nets=[],metrics={}))
                     measured_stage_feedback(key,result,evidence,policy,source_parts)
                     status=result["status"];issues=result["issues"]
                     path=result.get("candidate_index") or result.get("candidate") or staged
@@ -782,7 +830,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                         evidence["skill_reports"]=layout_skill.placement(stage_dir,prior_board,board,policy["ground_nets"][0])
                     unchanged()
                     must(binding(current)==current_binding,"阶段改写前序候选")
-                    if status=="passed" or ((diagnostic or policy.get("route_engine")=="local") and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
+                    if status=="passed" or ((diagnostic or policy.get("route_engine")=="local" or dot is not None) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release"):
                         evidence_gate(key,evidence,candidate,board,files,current_binding)
                     if status=="passed":
                         if key=="route":
@@ -863,7 +911,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                             break
                     if status!="passed":
                         data.update(state=status,issues=issues or ["阶段未获有效验收"],stopped_at=key)
-                        if (diagnostic or (policy.get("route_engine")=="local" and bool(feedback))) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release":
+                        if (diagnostic or dot is not None or (policy.get("route_engine")=="local" and bool(feedback))) and status=="needs_review" and result.get("diagnostic_safe") is True and key!="release":
                             # Safe, isolated downstream evidence collection is never a release or a pass.
                             diagnostic=True
                             data["diagnostic"]=True
@@ -915,6 +963,17 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
             recheck_stages()
             stages=data["stages"]
             feedback=[item for s in stages for item in s.get("feedback",[])]
+            dot_audit=None
+            if dot is not None:
+                dot_audit=dot.audit(stages,known_refs,known_nets,stage_root)
+                if dot_audit is None and data["state"]=="ready_for_user_review":
+                    raise ValueError("Full Dot requires actual routed evidence and independent audit")
+                if dot_audit is not None and not dot_audit["result"]["accept"]:
+                    findings=[dict(kind=f["kind"],source_stage=f["stage"],message=f["message"],
+                                   refs=f["refs"],nets=f["nets"],metrics={}) for f in dot_audit["result"]["findings"]]
+                    feedback.extend(findings)
+                    if data["state"]=="ready_for_user_review":data["state"]="needs_review"
+                    data.update(release_ready=False,issues=[*data["issues"],dot_audit["result"]["reason"]])
             signature=geometry_signature(data["candidate"]) if data["candidate"] else None
             ranking=iteration_rank(stages)
             previous_signature=None
@@ -935,7 +994,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                           stages=[dict(stage=s["stage"],status=s["status"],report_sha256=s["report_sha256"],candidate=s.get("candidate")) for s in stages],
                           stage_root=str(stage_root),completed_layout_plan_sha256=previous_signature,
                           duplicate_layout=data.get("duplicate_layout"))
-            if best is None or material_improvement(ranking,best["rank"]) or data["state"]=="ready_for_user_review":
+            if dot is not None:snapshot["dot_audit"]=dot_audit
+            material=best is None or material_improvement(ranking,best["rank"]) or data["state"]=="ready_for_user_review"
+            if material:
                 best=dict(snapshot,stage_data=list(stages));stall=0
             else:stall+=1
             retry=[r for r in feedback if r["kind"]=="retryable_geometry"]
@@ -943,7 +1004,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 reason="all implemented stage gates passed"
             elif data.get("duplicate_layout"):
                 reason=data["duplicate_layout"]["reason"]
-            elif policy_original.get("route_engine")!="local":
+            elif policy_original.get("route_engine")!="local" and dot is None:
                 reason="explicit route/API/traditional policy cannot authorize a changed bound layout"
             elif any(r["kind"]=="engineering_blocker" for r in feedback) and not initial_diagnostic and not warning_only_geometry_continuation(stages,feedback):
                 reason="engineering prerequisite blocks normal optimization"
@@ -955,6 +1016,21 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 reason="three distinct attempts without material gate/geometry score improvement"
             else:
                 reason=None
+            if dot is not None:
+                # Record the actual prefix; V3 must not admit another
+                # round when there was no accepted plan or any terminal fault.
+                if not dot.flow.round_history() and not reason:reason="no validated Dot plan; stop"
+                # Full evidence stays in immutable stage reports. A bounded
+                # control manifest carries the actual reasons and hashes.
+                summary={"round":iteration_index,"state":data["state"],
+                         "stage_reports":snapshot["stages"],"geometry_sha256":signature,
+                         "findings":[{"kind":f["kind"],"stage":f["source_stage"],"message":f["message"][:300]}
+                                     for f in feedback[:30]],
+                         "complete_feedback_sha256":digest(feedback),"stop_reason":reason,
+                         "audit_result_sha256":digest(dot_audit) if dot_audit is not None else None}
+                dot.record(data["state"]=="ready_for_user_review" and bool(dot_audit and dot_audit["result"]["accept"]),
+                           summary,{"round":best["round"],"candidate":best["candidate"],"geometry_sha256":best["geometry_sha256"]},
+                           reason is None,material)
             snapshot["stop_reason"]=reason
             snapshot["no_progress_streak"]=stall
             data["rounds"].append(snapshot)
@@ -983,12 +1059,23 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         unchanged()
         recheck_stages()
     except Exception as error:
+        if dot is not None:
+            from dot_flow_runtime import DotFlowStopped
+            state=error.terminal_state if isinstance(error,DotFlowStopped) else None
+            if dot.flow.cancelled:state="cancelled"
+            if dot.flow.state=="invalid_response":state="invalid_response"
+            dot.finish(state or "failed",str(error)[:1200])
         if not data["stages"] and (run_dir/"stages"/"00-preflight").is_dir():
             try:
                 save_stage("preflight","源工程预检","blocked",[str(error)],{},run_dir/"stages"/"00-preflight",in_files=source_files)
             except Exception:
                 pass
         data.update(state="blocked",candidate=None,issues=[f"{type(error).__name__}: {error}"],stopped_at="preflight" if not data["stages"] else data["stages"][-1]["stage"])
+    if dot is not None:
+        dot.finish("complete" if data["state"]=="ready_for_user_review" else "failed",
+                   "All implemented local gates and independent Dot audit passed; not manufacturing approval"
+                   if data["state"]=="ready_for_user_review" else "Full Skill stopped; candidate is unapproved")
+        data["dot_full_skill"]["workflow_state"]=dot.flow.state
     data["finished_utc"]=now()
     data["stage_pass_count"]=sum(s["status"]=="passed" for s in data["stages"])
     data["stage_required_count"]=len(STAGES)+1
@@ -1003,10 +1090,11 @@ def main():
     p.add_argument("--policy",required=True,type=Path)
     p.add_argument("--original-source",type=Path)
     p.add_argument("--route-api-config-sha256",help="explicitly authorized API profile fingerprint; only route stage receives authorization")
+    p.add_argument("--dot-full-minutes",type=int,choices=(-1,30,60,120),help="explicit full Skill current-Dot handoff; -1 until accepted or genuine blocker")
     p.add_argument("--diagnostic",action="store_true",help="only collect downstream evidence when safe; never pass/release")
     args=p.parse_args()
     try:
-        result=execute(args.index,args.run_dir,args.policy,args.original_source,diagnostic=args.diagnostic,route_api_config_sha256=args.route_api_config_sha256)
+        result=execute(args.index,args.run_dir,args.policy,args.original_source,diagnostic=args.diagnostic,route_api_config_sha256=args.route_api_config_sha256,dot_full_minutes=args.dot_full_minutes)
     except Exception as e:
         result=dict(state="blocked",issues=[str(e)],release_ready=False,published=False,error=str(e))
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))
