@@ -951,7 +951,9 @@ def _run(index,context,trial=False,subset=None):
        saved_pours=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs],
        actual_copper=[{"id":p["parent_id"],"layer":p["layer"],"net":p["net"],"path_count":p["paths_count"]} for p in caches])
    from copper_initial_stability import verify_grid
-   verify_grid(cb,ev["ground_generation_grid"])
+   first_board=inspect_project(Path(stable["first"]["candidate"]))[2]
+   first_grid_ids=verify_grid(first_board,ev["ground_generation_grid"],created_ids=result["created"])
+   verify_grid(cb,ev["ground_generation_grid"],created_ids=result["created"],expected_ids=first_grid_ids)
    if binding(idx)!=old or binding(candidate)!=after:raise ValueError("source or stable candidate changed")
    post_projection_binding={"design_files":after,"gerber_sha256":entry["sha256"]}
    cr=ev["cam"]["after"]

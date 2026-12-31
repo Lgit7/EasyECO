@@ -304,6 +304,39 @@ def check_layer_area(metrics,per):
         require(valid(sum(r[k] for r in per)),'combined root area exceeded')
 
 
+def physical_root_identity(root):
+    # A true physical root is the complete terminal/net set from hard_graph.
+    # Do not depend on frozenset iteration or infer the net from one arbitrary
+    # member without checking the entire identity.
+    require(isinstance(root,frozenset) and bool(root) and
+            all(type(v) is tuple and len(v)==2 and all(type(x) is str and x.strip() for x in v) for v in root),
+            'unknown actual physical root identity')
+    nets={n for _,n in root};names=tuple(sorted(name for name,_ in root))
+    require(len(nets)==1 and len(set(names))==len(names),'ambiguous actual physical root identity')
+    return next(iter(nets)),names
+
+
+def canonical_per_root(rows):
+    """Canonical serialization of already-proved physical root metrics only.
+
+    No numerical recomputation, tolerance or area-budget change. A repeated
+    root/terminal is not an ordering issue and must fail independently.
+    """
+    require(isinstance(rows,list) and bool(rows),'missing actual physical root rows')
+    entries=[];seen=set();anchors_seen=set()
+    for row in rows:
+        require(isinstance(row,dict) and type(row.get('net')) is str and row['net'].strip()
+                and isinstance(row.get('anchors'),list) and bool(row['anchors'])
+                and all(type(x) is str and x.strip() for x in row['anchors']),
+                'unknown physical root report identity')
+        anchors=tuple(sorted(row['anchors']));key=(row['net'],anchors)
+        require(len(set(anchors))==len(anchors) and key not in seen and not anchors_seen.intersection(anchors),
+                'duplicate physical root or terminal identity')
+        seen.add(key);anchors_seen.update(anchors)
+        entries.append((key,dict(row,anchors=list(anchors))))
+    return [row for _,row in sorted(entries,key=lambda v:v[0])]
+
+
 def prove_stability(a,b,policy):
     # a,b are the actual independent saved-stage sides returned by
     # capture_side or verify_side, never caller-supplied nominal geometry.
@@ -372,8 +405,12 @@ def prove_stability(a,b,policy):
             for k in roots[0]:
                 a0,a1,b0,b1=[v[k] for v in roots]
                 g=b1.difference(a0).area;loss=a1.difference(b0).area
-                per.append(dict(net=next(iter(k))[1],anchors=sorted(v[0] for v in k),gain_upper_mm2=g,loss_upper_mm2=loss))
+                net,root_anchors=physical_root_identity(k)
+                per.append(dict(net=net,anchors=list(root_anchors),gain_upper_mm2=g,loss_upper_mm2=loss))
             check_layer_area(metrics,per)
+            # Original computations and checks above are unchanged. Sort
+            # only the resulting evidence for deterministic later re-read.
+            per=canonical_per_root(per)
             loss=cc[0][1][l].difference(cc[1][1][l]).intersection(union_all(protected[l])).area
             require(loss==0.,'actual protected copper loss')
             g0,g1=[cache_geometry(m,scopes,l) for m in models]

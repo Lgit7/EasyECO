@@ -222,7 +222,8 @@ class ExactArtwork(unittest.TestCase):
                 second_cache_sha256='cb',native_cache_records_equal=False,second_native_operation=operation,first_creation_graph=graph)
         st.update({'first_creation_'+k:v for k,v in inv1.items()})
         e=dict(inv2,initial_copper_stability=st,candidate_binding=ss,post_gerber=two,cam=graph,
-               ground_generation_grid=[{'fixture':True}],post_drc=report['results']['pcb'],post_ratlines=report['raw_flylines'],
+               ground_generation_grid=[{'fixture':True}],native_operation={'created':['p']},
+               post_drc=report['results']['pcb'],post_ratlines=report['raw_flylines'],
                post_native_netlist=hashlib.sha256(b'{}').hexdigest())
         def bind(ix):return fs if ix==first else ss
         def side(row,expected,stage):return a if expected==first else b
@@ -238,6 +239,7 @@ class ExactArtwork(unittest.TestCase):
             q=copy.deepcopy(e);q['post_gerber']=one;variants.append(q)
             q=copy.deepcopy(e);q['post_drc']={'fixture':'first'};variants.append(q)
             q=copy.deepcopy(e);q['initial_copper_stability']['second_cache_sha256']='ca';variants.append(q)
+            q=copy.deepcopy(e);q['native_operation']['created']=['unknown'];variants.append(q)
             for changed in variants:
                 with self.subTest(changed=list(changed)),self.assertRaises(ValueError):
                     s.verify_evidence(changed,second,ss,stage_directory=stage)

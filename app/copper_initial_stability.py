@@ -260,20 +260,46 @@ def inventory_fields(board):
         saved_pours=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs],
         actual_copper=[{"id":p["parent_id"],"layer":p["layer"],"net":p["net"],"path_count":p["paths_count"]} for p in caches])
 
-def verify_grid(board,grid):
+def verify_grid(board,grid,*,created_ids=None,expected_ids=None):
     from skill_copper_stage import region_model
     from ground_generation_grid import verify_saved
     model,_=region_model(board)
-    defs=[v for v in model['objects'] if v['category']=='pour' and v['net']=='GND']
-    need(isinstance(grid,list) and len(grid)==len(defs)==2 and {v['layer'] for v in grid}=={1,2},
-         "missing exact new grid on both actual GND layers")
+    all_defs=[v for v in model['objects'] if v['category']=='pour']
+    defs=[v for v in all_defs if v['net']=='GND']
+    # The official editor can normalize generated pour names to uppercase.
+    # Normalize name only, like the creation gate; never net, layer or ID.
+    fields={'method','native_grid_mil','native_grid_mm','source_outline_bounds_mil','path_bounds_mil',
+            'minimum_exact_outer_edge_mm','requested_generation_edge_mm','prospective_area_delta_mm2',
+            'manufactured_clearance_verified','native_cache_stability_verified','name','layer','net'}
+    need(isinstance(grid,list) and len(grid)==len(defs)==2 and
+         all(isinstance(v,dict) and set(v)==fields and type(v['name']) is str and bool(v['name'])
+             and v['net']=='GND' and type(v['layer']) is int
+             and v['native_grid_mil']==.0001 and v['native_grid_mm']==.00000254
+             and v['manufactured_clearance_verified'] is False and v['native_cache_stability_verified'] is False
+             and isinstance(v['path_bounds_mil'],list) and len(v['path_bounds_mil'])==4 for v in grid) and
+         {v['layer'] for v in grid}=={1,2} and len({v['name'].casefold() for v in grid})==2,
+         "missing/invalid exact new grid on both actual GND layers")
+    ids={}
     for proof in grid:
-        matches=[v for v in defs if (v['name'],v['net'],v['layer'])==(proof['name'],proof['net'],proof['layer'])]
+        # A name collision on any other power/net/layer is ambiguous.
+        matches=[v for v in all_defs if type(v.get('name')) is str and v['name'].casefold()==proof['name'].casefold()]
         need(len(matches)==1,"saved grid proof does not uniquely identify actual GND definition")
         q=matches[0]
+        need(q['net']==proof['net'] and type(q['layer']) is int and q['layer']==proof['layer']
+             and type(q['id']) is str and bool(q['id']) and q['id'] not in ids.values() and
+             sum(v.get('id')==q['id'] for v in all_defs)==1,
+             "saved grid net/layer or unique native ID differs")
         need(q['ignored_paths']==0 and len(q['groups'])==1 and len(q['groups'][0]['paths'])==1,
              "second actual GND definition has ambiguous contour")
         verify_saved(q['groups'][0]['paths'][0],proof)
+        ids[str(q['layer'])]=q['id']
+    if created_ids is not None:
+        need(isinstance(created_ids,list) and all(type(v) is str and bool(v) for v in created_ids) and
+             len(created_ids)==len(set(created_ids)) and set(ids.values())<=set(created_ids),
+             "saved GND IDs are not from the original actual creation")
+    if expected_ids is not None:
+        need(ids==expected_ids,"saved GND native IDs changed between actual candidates")
+    return ids
 
 def member_alias(meta,path,expected):
     path=Path(path).resolve(strict=True)
@@ -375,12 +401,19 @@ def verify_evidence(evidence,candidate,files,*,stage_directory=None):
     state={i:dict(id=i,layer=o['layerId'],net=o['netName'],islands=o['keepIsland'])
            for (t,i),o in fa.items() if t=='POUR'}
     check_operation(st['second_native_operation'],ids,state)
+    created=evidence.get('native_operation',{}).get('created')
+    need(isinstance(created,list) and all(type(v) is str and bool(v) for v in created)
+         and len(created)==len(set(created)) and set(created)==ids,
+         "actual native creation IDs do not match preserved POUR definitions")
+    first_grid_ids=None
     for q,first in ((a,True),(b,False)):
         info=inventory_fields(q['board'])
         for k,v in info.items():
             need((st.get('first_creation_'+k) if first else evidence.get(k))==v,
                  "actual first/second copper CAD inventory differs: "+k)
-        verify_grid(q['board'],evidence.get('ground_generation_grid'))
+        current_grid_ids=verify_grid(q['board'],evidence.get('ground_generation_grid'),
+                                     created_ids=created,expected_ids=first_grid_ids)
+        if first:first_grid_ids=current_grid_ids
     for side in (st['first'],st['second']):
         check_graph(side['legacy_graph']);check_graph(side['precise_graph'])
     need(st['first_creation_graph']==st['first']['legacy_graph'] and
