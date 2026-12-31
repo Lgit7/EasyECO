@@ -255,18 +255,22 @@ def audit(index,*,pcb_scope=False):
                 matched += 1
                 continue
             issues.append(dict(ref=ref, pin=pin, issue=reason, schematic=left, pcb=right))
-    if board.get("unnumbered_pad_atoms"):
+    from legacy_pad_atoms import verified_receipt
+    legacy_receipt=verified_receipt(board)
+    if board.get("unnumbered_pad_atoms") and legacy_receipt is None:
         issues.append(dict(ref="<PCB>",issue="legacy unnumbered empty-net PAD_NET atoms; physical assignment unverified",count=board["unnumbered_pad_atoms"]["count"]))
     nets = defaultdict(list)
     for ref, item in sorted(sch.items()):
         for pin, name in sorted(item["pins"].items()):
             if isinstance(name, str) and name.strip():
                 nets[name].append(dict(ref=ref, pin=pin, sheet=item.get("pin_sheets",{}).get(pin,item["sheet"])))
-    return dict(networks=nets, passed=not issues, issues=issues, schematic=sch,
+    result=dict(networks=nets, passed=not issues, issues=issues, schematic=sch,
                 wire_diagnostics=wire_diagnostics,
                 summary=dict(pages=len(pages), schematic_parts=len(sch), pcb_parts=len(pcb),
                              single_part_fallbacks=sum(item["single_part_fallback"] for item in sch.values()),
                              matched_pins=matched, issues=len(issues)))
+    if legacy_receipt is not None:result["verified_nonlogical_pad_atoms"]=legacy_receipt
+    return result
 
 
 def impact(index, target):

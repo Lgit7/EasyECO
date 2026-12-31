@@ -76,7 +76,9 @@ def saved_identity(index):
     from pcb_visual import collect_visual
     idx,_,board,_=inspect_project(index)
     saved=read(idx)
-    _require(not saved.get("unnumbered_pad_atoms"),"unresolved unnumbered logical pad atoms")
+    from legacy_pad_atoms import verified_receipt
+    _require(not saved.get("unnumbered_pad_atoms") or verified_receipt(saved) is not None,
+             "unresolved unnumbered logical pad atoms")
     parts=saved["parts"]
     _require(bool(parts),"empty saved PCB")
     attrs=defaultdict(dict);components={}
@@ -234,7 +236,7 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
             raise ValueError("native authority: verified local issue cannot be waived: "+str(kind))
         resolved_issues.append(dict(issue))
     _require(type(local.get("passed")) is bool and local["passed"]==(not local["issues"]),"local audit pass flag mismatch")
-    return {
+    proof={
         "kind":"fresh native JLCEDA connectivity only",
         "passed":True,"project_id":s_id,
         "schematic_parts":len(sch),"pcb_parts":len(pcb),
@@ -252,6 +254,13 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
         "pcb_export_sha256":_hash(layout),
         "not_verified":["ERC","DRC","manufacturing","release","explicit NC unless local evidence supports it"],
     }
+    from legacy_pad_atoms import verified_receipt
+    saved_board=read(index)
+    legacy=verified_receipt(saved_board)
+    _require(not saved_board.get("unnumbered_pad_atoms") or legacy is not None,
+             "legacy nonlogical footprint proof changed during native identity review")
+    if legacy is not None:proof["verified_nonlogical_pad_atoms"]=legacy
+    return proof
 
 
 def build(index, source, layout, *, design_files, reopened_files, documents, tool, pcb_scope=True, original_source=None):
@@ -293,6 +302,11 @@ def require_current(index, proof, *, original_source=None):
              and type(proof.get("schematic_parts")) is int and proof["schematic_parts"]==proof.get("pcb_parts")
              and proof["schematic_parts"]>0 and isinstance(proof.get("resolved_local_issues"),list),
              "missing or stale fresh native evidence")
+    from legacy_pad_atoms import verified_receipt
+    saved=read(index)
+    legacy=verified_receipt(saved)
+    _require((not saved.get("unnumbered_pad_atoms") or legacy is not None)
+             and proof.get("verified_nonlogical_pad_atoms")==legacy,"missing or changed legacy nonlogical footprint proof")
     if original_source is not None:
         from dot_bridge import project_binding
         _require(proof.get("original_source")==project_binding({"dot_source":str(original_source)},index),"original archive changed")
@@ -311,6 +325,8 @@ def require_pair(base, candidate, baseline_report, candidate_report, *, original
     _require(old["documents"]==new["documents"],"document identities changed")
     _require(old["tool"]==new["tool"],"native tool changed between runs")
     _require(old["mapping_sha256"]==new["mapping_sha256"],"native before/after identity or net mapping changed")
+    _require(old.get("verified_nonlogical_pad_atoms")==new.get("verified_nonlogical_pad_atoms"),
+             "native before/after legacy nonlogical records or footprint graphics changed")
     return {"baseline":old,"candidate":new}
 
 

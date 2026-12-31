@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 
@@ -118,6 +119,8 @@ def board(path, *, allow_empty=False, allow_blank=False):
     parts, labels, pads, geometry = {}, {}, {}, []
     deleted, tombstones, pad_ids = set(), [], set()
     unnumbered = []
+    pad_atom_counts=Counter()
+    invalid_atom_parents=set()
     rows=[]
     for tag, ident, obj in records(path, "PCB"):
         if allow_blank: rows.append((tag,ident,obj))
@@ -148,6 +151,8 @@ def board(path, *, allow_empty=False, allow_blank=False):
             if ident in pad_ids:
                 raise ValueError("ambiguous PAD_NET history: re-save/export the project before editing")
             pad_ids.add(ident)
+            if len(key)==4 and ordinary_id(key[3]):pad_atom_counts[key[1],key[3]]+=1
+            else:invalid_atom_parents.add(key[1])
             if key[2]=="":
                 # Official legacy upgrades can produce unnumbered empty-net
                 # records for nonlogical footprint atoms. Preserve a digest and
@@ -198,6 +203,13 @@ def board(path, *, allow_empty=False, allow_blank=False):
     result={"parts":result,"geometry":digest(geometry),"geometry_count":len(geometry)}
     if unnumbered:
         result["unnumbered_pad_atoms"]={"count":len(unnumbered),"digest":digest([json.dumps(x,sort_keys=True) for x in unnumbered])}
+        # The original raw marker remains visible for auditing and editing
+        # restrictions. Verify only a complete exact nonlogical subset proof.
+        from legacy_pad_atoms import classify
+        try:
+            result["verified_nonlogical_pad_atoms"]=classify(Path(path),labels,unnumbered,pad_atom_counts,invalid_atom_parents)
+        except (ValueError,KeyError,TypeError,AttributeError,OSError,OverflowError) as exc:
+            result["unnumbered_pad_atoms"]["classification_error"]=str(exc)
     return result
 
 
