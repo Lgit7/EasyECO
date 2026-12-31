@@ -80,7 +80,8 @@ def audit(index,archive,policy,expected_binding,expected_cam_sha):
     if not expected_binding or binding(index)!=expected_binding or sha(archive)!=expected_cam_sha:
         raise ValueError('stale/unauthorized PCB-CAM binding')
     _,_,board,_=inspect_project(index);_,outline=region_model(board)
-    graph,_,ground,_,mapped=cam_capture(index,archive,policy,outline,include_nets=True)
+    graph,_,ground,_,mapped=cam_capture(index,archive,policy,outline,include_nets=True,
+        projection_binding={"design_files":expected_binding,"gerber_sha256":expected_cam_sha})
     if (graph['shorts'] or graph['splits'] or graph['ground_root_count']!=1 or any(v>.005 for v in graph['orphan_area_mm2'].values())):
         raise ValueError('strict full CAM graph fails; return diagnostic cannot be credible')
     probe=probe_index(archive)

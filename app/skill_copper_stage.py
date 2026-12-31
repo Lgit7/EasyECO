@@ -250,7 +250,25 @@ def drill_points(raw,slots=None):
     if len(set(pts))!=len(pts):raise ValueError("duplicate plated drill")
     return pts
 
-def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identity_diagnostic=None):
+def _bound_projection_archive(index,archive,receipt):
+    """Read only an exact previously captured design/archive pair.
+
+    Rectangular PTH attribution requires this binding from the native stage.
+    A caller without it can still use the existing strict CAM graph and
+    circular PTH diagnostic, but cannot credit rectangles.
+    """
+    from io import BytesIO
+    if (not isinstance(receipt,dict) or set(receipt)!={"design_files","gerber_sha256"}
+        or not receipt["design_files"] or binding(index)!=receipt["design_files"]):
+        raise ValueError("stale rectangular PTH projection design binding")
+    raw=Path(archive).read_bytes()
+    if sha(raw)!=receipt["gerber_sha256"]:
+        raise ValueError("stale rectangular PTH projection CAM binding")
+    return BytesIO(raw)
+
+
+def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identity_diagnostic=None,
+                projection_binding=None):
     """Actual manufacturing copper components, pad/probe binding, drilled vias,
     island detection and paired reference-plane projection. Strict subset only.
     No inferred connectivity from a nominal POUR ID or a visual image.
@@ -259,6 +277,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
     from shapely import STRtree,union_all
     from itertools import groupby
     from pcb_visual import collect_visual
+    if projection_binding is not None:
+        archive=_bound_projection_archive(index,archive,projection_binding)
     parser,parser_sha=cam_parser()
     _,_,board,_=inspect_project(index)
     model=read(index)["parts"];vis,_=collect_visual(board,model)
@@ -266,6 +286,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
     rows=list(records(board,"PCB"))
     if set(collect_regions(rows)["copper_layers"])!={1,2}:raise ValueError("CAM stage supports exactly two active copper layers")
     with zipfile.ZipFile(archive) as z:
+        if projection_binding is not None and len(z.namelist())!=len(set(z.namelist())):
+            raise ValueError("ambiguous manufacturing archive member for rectangular PTH projection")
         names={1:"Gerber_TopLayer.GTL",2:"Gerber_BottomLayer.GBL"}
         copper={}
         for layer,n in names.items():
@@ -303,6 +325,16 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         fields=probe["pins"]["fields"];known={f"{ref}_{num}":net for ref,o in model.items() for num,net in o["pins"].items()}
         seen={}
         raw_probes=[dict(zip(fields,row)) for row in probe["pins"]["rows"]]
+        # Actual PTH exports may duplicate an identical probe row, with
+        # distinct positive PIN_NO values (one or two such rows). The existing
+        # seen check below rejects conflicting duplicates. In addition,
+        # rectangular attribution requires unique native pad/drill ownership.
+        rect_probe_counts=Counter(p.get("PIN_NAME") for p in raw_probes)
+        probe_numbers=[p.get("PIN_NO") for p in raw_probes]
+        rect_probe_schema=(projection_binding is not None and len(fields)==len(set(fields))
+            and all(len(r)==len(fields) for r in probe["pins"]["rows"])
+            and all(type(i) is int and i>0 for i in probe_numbers)
+            and len(set(probe_numbers))==len(probe_numbers))
         from physical_pad_binding import bind_repeated_smd
         multi_seen,multi_native,multi_proof=bind_repeated_smd(board,model,vis,known,raw_probes)
         logical_present={p["PIN_NAME"] for p in raw_probes}
@@ -389,10 +421,12 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             slots.remove(matches[0])
         if slots:raise ValueError("unmapped plated slot")
         drill_matches=set();offset_pad_names=set()
+        drill_claims=Counter();rect_drill_candidates={}
         def hole(x,y,d):
             match=[i for i,(a,b,c) in enumerate(holes) if math.hypot(x-a,y-b)<.004 and abs(c-d)<.004]
             if len(match)!=1:raise ValueError("plated drill/pad/via mismatch")
-            drill_matches.add(match[0]);return holes[match[0]]
+            drill_matches.add(match[0]);actual=holes[match[0]]
+            drill_claims[actual]+=1;return actual
         polygons={layer:([g] if g.geom_type=="Polygon" else list(g.geoms) if g.geom_type=="MultiPolygon" else []) for layer,g in copper.items()}
         if any(not v for v in polygons.values()):raise ValueError("non-polygon physical copper")
         trees={layer:STRtree(v) for layer,v in polygons.items()}
@@ -428,8 +462,11 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
                         from offset_round_drill import unique_actual
                         off_index,offset_drill=unique_actual(native_pad,holes,drill_matches)
                         drill_matches.add(off_index);offset_pad_names.add(name)
+                        drill_claims[offset_drill]+=1
                     else:
-                        hole(x,y,p["HOLE_SIZE"]*MM)
+                        actual_drill=hole(x,y,p["HOLE_SIZE"]*MM)
+                        if rect_probe_schema and p.get("PAD_SHAPE")=="R" and rect_probe_counts[name] in (1,2):
+                            rect_drill_candidates[name]=actual_drill
                 else:
                     from shapely.geometry import LineString
                     a,b,d=slot_proof[name]
@@ -494,6 +531,10 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         gnd_roots=roots_by_net.get("GND",set())
         ground={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) in gnd_roots]) for layer in copper}
         orphan={layer:union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) not in nets_by_root]) for layer in copper}
+        # Only unique actual plated drill ownership in the complete graph may
+        # confer new rectangular-land attribution. Never infer from probe R.
+        rect_drills={name:d for name,d in rect_drill_candidates.items() if drill_claims[d]==1}
+        rect_pads={name:physical_pads[name][0] for name in rect_drills if len(physical_pads.get(name,[]))==1}
         # Projection is a geometric indicator only, not impedance/return proof.
         critical=policy.get("critical_nets",[])
         projection={}
@@ -504,7 +545,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             # Attribute only same-revision actual plated contact clearance.
             # A geometric diagnostic never changes uncovered_mm or a gate.
             from pth_projection import regions_for_net,detail
-            regions=(regions_for_net(net,{n:p for n,p in seen.items() if n not in offset_pad_names},known,contacts,polygons,pin_layers,ground)
+            regions=(regions_for_net(net,{n:p for n,p in seen.items() if n not in offset_pad_names},known,contacts,polygons,pin_layers,ground,
+                                    rectangular_pads=rect_pads,round_drills=rect_drills)
                      if not shorts and not splits and len(gnd_roots)==1 else {"1":[],"2":[]})
             projection[net].update(pth_regions_by_layer=regions,near_pth_mm=0.,away_from_pth_mm=0.,
                  path_basis="native LINE centreline; no zero-length return proof")
@@ -515,6 +557,8 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
         if milling_proof:report["milled_cutouts"]=milling_proof
+        if projection_binding is not None and binding(index)!=projection_binding["design_files"]:
+            raise ValueError("rectangular PTH projection design changed during CAM readback")
         if include_nets:
             netgeom={}
             for net,roots in roots_by_net.items():
@@ -522,7 +566,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
                     netgeom[(net,layer)]=union_all([g for i,g in enumerate(polygons[layer]) if find((layer,i)) in roots])
             return report,copper,ground,orphan,netgeom
         return report,copper,ground,orphan
-def cam_compare(source,candidate,pre,post,policy,power_proof=(),resolved_keepouts=()):
+def cam_compare(source,candidate,pre,post,policy,power_proof=(),resolved_keepouts=(),*,projection_bindings=(None,None)):
     from power_copper import assess_power
     if len(policy.get("ground_nets",[]))>1:
         if power_proof or resolved_keepouts:raise ValueError("unsupported combined domain/power/keepout CAM operation")
@@ -530,8 +574,8 @@ def cam_compare(source,candidate,pre,post,policy,power_proof=(),resolved_keepout
         return replay(source,candidate,pre,post,policy,region_model=region_model,geom_commands=geom_commands,cam_capture=cam_capture)
     _,_,b,_=inspect_project(candidate)
     _,outline=region_model(b)
-    a,c0,g0,o0,n0=cam_capture(source,pre,policy,outline,include_nets=True)
-    z,c1,g1,o1,n1=cam_capture(candidate,post,policy,outline,include_nets=True)
+    a,c0,g0,o0,n0=cam_capture(source,pre,policy,outline,include_nets=True,projection_binding=projection_bindings[0])
+    z,c1,g1,o1,n1=cam_capture(candidate,post,policy,outline,include_nets=True,projection_binding=projection_bindings[1])
     plan=policy.get("copper_plan",{})
     margin=plan.get("edge_clearance_mm",0)
     inner=outline.buffer(-margin,join_style=2)
@@ -738,11 +782,15 @@ def _run(index,context,trial=False,subset=None):
   ev["actual_copper"]=[{"id":p["parent_id"],"layer":p["layer"],"net":p["net"],"path_count":p["paths_count"]} for p in caches]
   # An explicit native full-board check may be valid evidence but is not enough
   # to certify independent CAM island continuity and sensitive return safety.
+  post_projection_binding={"design_files":after,"gerber_sha256":ev["post_gerber"]["sha256"]}
+  pre_projection_binding=({"design_files":old,"gerber_sha256":ev["pre_gerber"]["sha256"]}
+                          if copper_base==idx else None)
   try:
    if empty_pending is not None:
     from empty_net_normalization import finish
     ev["native_empty_net_normalization"],ev["cam"]=finish(empty_pending,policy=context.get("policy",{}),power_proof=before["power_proof"],resolved_keepouts=before["resolved_keepouts"])
-   else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"])
+   else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,stage/"after-copper.zip",context.get("policy",{}),before["power_proof"],before["resolved_keepouts"],
+                               projection_bindings=(pre_projection_binding,post_projection_binding))
   except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
    if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM") from exc
    if str(exc).startswith("probe/native named net mismatch: "):
@@ -773,7 +821,8 @@ def _run(index,context,trial=False,subset=None):
    # and keep removed routes in the projection denominator.
    from shapely.geometry import LineString
    _,outline=region_model(cb)
-   _,_,ground,_,mapped=cam_capture(candidate,stage/"after-copper.zip",policy,outline,include_nets=True)
+   _,_,ground,_,mapped=cam_capture(candidate,stage/"after-copper.zip",policy,outline,include_nets=True,
+                                     projection_binding=post_projection_binding)
    from rail_bank import project_removed_paths
    project_removed_paths(cr["reference_projection"],removed,mapped,ground)
    ev['rail_trial']['same_net_copper_verified']=True

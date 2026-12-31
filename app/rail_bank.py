@@ -245,7 +245,8 @@ def verify_change(before,after,evidence,policy,context=None):
     require(rats.get('total')==0 and rats.get('items')==[] and rats.get('hasMore') is False)
     require(evidence.get('post_rail_capture')==capture_receipt(after,post,drc,rats,evidence['post_native_netlist']))
     _,outline=region_model(b)
-    cr,_,ground,orphan,mapped=cam_capture(after,archive,policy,outline,include_nets=True)
+    cr,_,ground,orphan,mapped=cam_capture(after,archive,policy,outline,include_nets=True,
+        projection_binding={"design_files":evidence["candidate_binding"],"gerber_sha256":post["sha256"]})
     require(not cr['shorts'] and not cr['splits'] and cr['ground_root_count']==1
             and not any(float(x)>.005 for x in cr['orphan_area_mm2'].values()))
     require(surviving(removed,mapped)==set(removed))

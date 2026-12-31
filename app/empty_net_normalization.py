@@ -145,7 +145,9 @@ def finish(pending,*,policy,power_proof=(),resolved_keepouts=()):
         need(digest(pending.pre_path)==f['pre_gerber_sha256'] and digest(pending.post_path)==f['post_gerber_sha256'],'CAM changed after native')
     unchanged()
     from skill_copper_stage import cam_compare
-    cam=cam_compare(pending.source,pending.candidate,pending.pre_path,pending.post_path,policy,power_proof,resolved_keepouts)
+    cam=cam_compare(pending.source,pending.candidate,pending.pre_path,pending.post_path,policy,power_proof,resolved_keepouts,
+        projection_bindings=({"design_files":f["source_binding"],"gerber_sha256":f["pre_gerber_sha256"]},
+                             {"design_files":f["candidate_binding"],"gerber_sha256":f["post_gerber_sha256"]}))
     unchanged()
     need(isinstance(cam,dict) and isinstance(cam.get('before'),dict) and isinstance(cam.get('after'),dict),'no current independent CAM')
     for key in ('before','after'):

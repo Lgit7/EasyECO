@@ -83,11 +83,16 @@ class EmptyNetStrict(unittest.TestCase):
   with self.assertRaises(TypeError):e.finish(None,cam={'before':{'probe_pins':2}},policy={})
  def test_finish_requires_own_recomputed_cam_and_does_not_reuse_report(self):
   # Synthetic witness shape only. Mock verifies actual parser is called; never manufactures positive evidence.
-  a,ar=self.zip('before.zip');b,br=self.zip('after.zip');facts=dict(source_binding={},candidate_binding={},pre_gerber_sha256=ar['sha256'],post_gerber_sha256=br['sha256'],official_pin_count=2);pending=e._Pending(self.s,self.c,a,b,facts,ar,br,self.now-1000)
+  a,ar=self.zip('before.zip');b,br=self.zip('after.zip')
+  source_binding={'pcb/PCB1.epcb2':'a'*64};candidate_binding={'pcb/PCB1.epcb2':'b'*64}
+  facts=dict(source_binding=source_binding,candidate_binding=candidate_binding,pre_gerber_sha256=ar['sha256'],post_gerber_sha256=br['sha256'],official_pin_count=2)
+  pending=e._Pending(self.s,self.c,a,b,facts,ar,br,self.now-1000)
   import skill_copper_stage as copper
-  with patch.object(e,'binding',return_value={}),patch.object(copper,'cam_compare',side_effect=ValueError('synthetic invalid CAM')) as parser:
+  with patch.object(e,'binding',side_effect=lambda i: source_binding if i==self.s else candidate_binding),patch.object(copper,'cam_compare',side_effect=ValueError('synthetic invalid CAM')) as parser:
    with self.assertRaisesRegex(ValueError,'invalid CAM'):e.finish(pending,policy={})
-   parser.assert_called_once_with(self.s,self.c,a,b,{},(),())
+   parser.assert_called_once_with(self.s,self.c,a,b,{},(),(),projection_bindings=(
+      {"design_files":source_binding,"gerber_sha256":ar['sha256']},
+      {"design_files":candidate_binding,"gerber_sha256":br['sha256']}))
  def test_repeat_engine_depends_on_empty_net_helper(self):
   import skill_pipeline as sp,importlib.util
   from types import SimpleNamespace
