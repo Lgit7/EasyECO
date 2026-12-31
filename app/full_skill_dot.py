@@ -125,13 +125,20 @@ def audit_schema(payload):
     return result
 
 class FullSkillDot:
-    def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None):
+    def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
+                 effective_policy_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
         scope=dict(mode="route",skill_plan="full_skill",until_minutes=minutes,
                    policy_sha256=policy_sha,skill_snapshot_sha256=bridge._digest(skill_version["files"]),
                    pipeline_session_id=session_id)
+        # Optional trusted digest from the deterministic local policy
+        # derivation. Existing raw-file, source and request bindings remain.
+        if effective_policy_sha256 is not None:
+            from full_route_intent import hex_sha
+            require(hex_sha(effective_policy_sha256),"Invalid effective local policy digest")
+            scope["effective_policy_sha256"]=effective_policy_sha256
         self.receipts=[]
         self.layout_plans=[]
         self.last_plan=None

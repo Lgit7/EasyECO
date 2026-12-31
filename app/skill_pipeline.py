@@ -57,7 +57,7 @@ def layout_rules(policy):
     """Pass only validated engineering layout options, never execution/approval data."""
     if "rotate_components" in policy:
         must(type(policy["rotate_components"]) is bool,"rotate_components must be an explicit boolean")
-    result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","external_module_envelope","rotate_components"}}
+    result={k:v for k,v in policy.items() if k in {"board_mm","allow_benchmark_board_mm","edge_mm","assembly_gap_mm","width_mil","widths","clearance_mil","connectors","functional_links","functional_links_binding","power_copper_plan","keepout_plan","power_topology","mechanical_axis","external_module_envelope","rotate_components"}}
     from layout_copper_constraints import explicit_plan
     if (plan:=explicit_plan(policy)) is not None:result["copper_plan"]=plan
     return result
@@ -65,6 +65,7 @@ def layout_rules(policy):
 
 def policy_load(path, index, *, route_api_config_sha256=None,dot_authorized=False):
     raw=Path(path).read_bytes()
+    raw_policy_sha=hashlib.sha256(raw).hexdigest()
     must(0<len(raw)<=2*1024*1024,"设计约束文件为空或过大")
     policy=decode(raw.decode("utf-8-sig"))
     must(isinstance(policy,dict),"设计约束必须是 JSON 对象")
@@ -85,6 +86,8 @@ def policy_load(path, index, *, route_api_config_sha256=None,dot_authorized=Fals
     # Settings are engineering data, never code or acceptance / credentials.
     for k in ("passed","approve","approved","release_ready","publish","authorization","candidate","source","stage_dir","review_receipt","reviewer_receipt","external_ai","route_api_config_sha256","ask_ai","ask_dot","dot_authorized","dot_route_plan","dot_layout_request","dot_full_minutes","tool","command"):
         must(k not in policy,"设计约束不能替代阶段执行或审核授权: "+k)
+    must(not set(policy)&{"effective_power_width_policy","effective_policy_sha256","effective_power_widths"},
+         "policy cannot supply internally derived power-width receipts")
     must(not any(str(k).startswith("dot_") for k in policy),"设计约束不能设置 Dot 执行授权或回执")
     for k in ("width_mil","clearance_mil"):
         n=policy.get(k)
@@ -117,7 +120,9 @@ def policy_load(path, index, *, route_api_config_sha256=None,dot_authorized=Fals
     if 'ground_via_rework' in policy:
         from via_neck_stage import validate
         validate(policy,index)
-    return validate_full_route(policy,api_fingerprint=route_api_config_sha256,dot_authorized=dot_authorized),file_sha(Path(path))
+    effective=validate_full_route(policy,api_fingerprint=route_api_config_sha256,dot_authorized=dot_authorized)
+    must(file_sha(Path(path))==raw_policy_sha,"policy file changed during validation")
+    return effective,raw_policy_sha
 
 def preserved(base,candidate,original_files,original_parts,original_bom):
     idx,files,board,_=inspect_project(candidate)
@@ -499,7 +504,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
+    modules=('pcb_visual','pcb_visual_graphics','external_module_envelope','skill_layout_stage','skill_route_stage','local_planner','directed_paths','grid_route','route_screen','full_route_intent','skill_router','route_review','power_topology','power_route_minimum','multichannel_layout','power_bank_route_alignment','skill_copper_stage','power_copper','rail_bank','offset_round_drill','power_bank_preflight','power_bank_realization','power_witness_bank','power_rail_escape_refinement','single_driver_fanout','pth_projection','pour_return_diagnostic','native_drc','static_mechanical','empty_net_normalization','power_corridor','repeated_star_layout','mechanical_copper','milled_cutout','milled_layout','differential_cluster_layout','domain_layout','domain_copper','layout_copper_constraints','native_region_quantization','physical_pad_binding','via_neck_bound','cam_probe_identity','via_neck_stage','via_neck_trial','via_neck_flash','ground_corridor')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")
@@ -642,10 +647,18 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     skill_version=None
     study_snapshot=None
     dot=None
+    effective_policy_base=policy_original
+    power_width_receipt=None
+    from power_route_minimum import derive as derive_power_minimum,check_current as check_power_minimum
     def local_unchanged():
         if skill_version is not None:must(layout_skill.snapshot()==skill_version,"布局技能在执行中变化，需按新版本重新核验")
         if study_snapshot is not None:study_unchanged(study_snapshot)
         must(binding(index)==source_files and source_identity(index,original)==original_binding,"原工程已变化，停止；旧候选不可验收")
+        if power_width_receipt is not None:
+            must(digest(policy_original)==power_width_receipt["requested_normalized_policy_sha256"] and
+                 digest(effective_policy_base)==power_width_receipt["effective_policy_sha256"],
+                 "effective source-bound power-width policy changed")
+            check_power_minimum(effective_policy_base,power_width_receipt)
         must(file_sha(Path(policy_path))==policy_sha,"设计约束已变化，停止")
         if policy_original.get("local_reference_visual_receipt"):
             receipt=Path(policy_original["local_reference_visual_receipt"]).resolve(strict=True)
@@ -662,6 +675,8 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     def save_stage(key,title,status,issues,evidence,stage_dir,files=None,project=None,in_files=None,feedback=None):
         if study_snapshot is not None and not (status=='blocked' and not evidence):
             evidence=dict(evidence,study_reference_stage=stage_reference(study_snapshot,key,evidence,in_files,files))
+        if power_width_receipt is not None and key in ("layout","route","copper"):
+            evidence=dict(evidence,effective_power_width_policy=power_width_receipt)
         stage=dict(stage=key,title=title,status=status,issues=issues,evidence=evidence,feedback=feedback or [],
                    input_binding=in_files,output_binding=files,candidate=str(project) if project else None,
                    ended_utc=now(),artifacts=artifact_manifest(stage_dir))
@@ -675,6 +690,14 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     try:
         pre=run_dir/"stages"/"00-preflight"
         pre.mkdir()
+        # Only the original explicit engineering policy can authorize this
+        # prospective minimum; derive once against the protected source.
+        # All layout/route/copper rounds receive the same effective widths.
+        effective_policy_base,power_width_receipt=derive_power_minimum(index,policy_original,source_files,policy_sha)
+        if power_width_receipt is not None:
+            data["effective_power_width_policy"]=power_width_receipt
+            dump(manifest_path,data)
+        local_unchanged()
         skill_version=layout_skill.snapshot()
         data['layout_skill']=skill_version
         progress("读取布局技能、设计案例及原理图功能簇")
@@ -695,7 +718,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         preflight=data["stages"][0]
         if dot_requested:
             from full_skill_dot import FullSkillDot
-            dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged)
+            scope_width=({"effective_policy_sha256":power_width_receipt["effective_policy_sha256"]}
+                         if power_width_receipt is not None else {})
+            dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,**scope_width)
             data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
                                         origin="explicit_full_skill_dot",manufacturing_approval=False)
             dump(manifest_path,data)
@@ -704,7 +729,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         completed_layout_plans={}
         completed_copper_geometry_trials={}
         def run_round(iteration_index,iteration_feedback,stage_root):
-            policy=json.loads(canonical(policy_original))
+            policy=json.loads(canonical(effective_policy_base))
             diagnostic=bool(initial_diagnostic or continuation_diagnostic)
             data.update(state="running",diagnostic=diagnostic,stages=[preflight],candidate=None,issues=[],stopped_at=None,diagnostic_continuations=[],derived_power_policy=None,duplicate_layout=None)
             current=index
@@ -742,6 +767,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 result=None
                 try:
                     derived={}
+                    check_power_minimum(policy,power_width_receipt)
                     if dot is not None and key in ("layout","route"):
                         context["dot_authorized"]=True
                         # Local Skill reference extraction must remain local.
