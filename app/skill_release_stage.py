@@ -244,7 +244,11 @@ def verified_pad_geometry(board,padmap,*,allow_slots=False):
     Slots have a separate strict CAM adapter, offset/special/NPTH are blockers.
     """
     import math
-    parts=read(board)['parts'];visual,_=collect_visual(board,parts)
+    from component_npth_cam import padmap_locators
+    parts=read(board)['parts']
+    if any(not p.get("pins") for p in parts.values()) or any(not c.get("pads") for c in padmap):
+        padmap_locators(board,padmap)
+    visual,_=collect_visual(board,parts)
     if visual['omitted'] or visual['missing_footprints']:raise ValueError('unknown exact physical pad geometry')
     physical={};fixed={}
     if any(not p.get('ref') or not p.get('pin') for p in visual['pads']):
@@ -501,9 +505,11 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
         raise ValueError('stale slot-aware native/CAM/physical pad-map binding')
     padmap=json.loads(padmap_file.read_text('utf8'))
     if receipt.get('component_count')!=len(padmap) or receipt.get('pad_count')!=sum(len(c['pads']) for c in padmap):raise ValueError('native receipt pad/component coverage mismatch')
+    from component_npth_cam import padmap_locators,archive_members,NPTH,PTH,VIAS
+    locators=padmap_locators(idx,padmap) if any(not c.get("pads") for c in padmap) else {}
     geom=verified_pad_geometry(board,padmap,allow_slots=True)
     expected_slots=[(r+'_'+p,v['ends_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='slot']
-    if not expected_slots:raise ValueError('slot graph adapter requires actual source plated slot')
+    if not expected_slots and not locators:raise ValueError('slot graph adapter requires actual source plated slot or verified component NPTH')
     if any(v.get('offset_round') for v in geom.values()):raise ValueError('mixed slot/offset-round geometry needs separate complete profile proof')
     expected_round=[(r+'_'+p,*v['center_mm'],v['hole_mm']) for (r,p),v in geom.items() if v['kind']=='round']
     saved,_=saved_netlist(board,idx);exported={}
@@ -531,8 +537,12 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
     expected_round+=source_vias
     with zipfile.ZipFile(cam) as z:
         names=[n for n in z.namelist() if n.lower().endswith('.drl')]
-        allowed={'Drill_PTH_Through.DRL','Drill_PTH_Through_Via.DRL'}
-        if len(set(names))!=len(names) or not {'Drill_PTH_Through.DRL'}<=set(names) or not set(names)<=allowed:
+        allowed={PTH,VIAS}
+        if locators:
+            allowed.add(NPTH)
+            if NPTH not in archive_members(z):
+                raise ValueError("component NPTH release drill inventory missing")
+        if len(set(names))!=len(names) or not {PTH}<=set(names) or not set(names)<=allowed:
             raise ValueError('unknown NPTH/other drill profile needs a separate complete slot-aware adapter')
         sl=[];rh=drill_points(z.read('Drill_PTH_Through.DRL'),sl)
         rounds,slots=match_all_drills(expected_round,expected_slots,rh,sl)
@@ -548,6 +558,17 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
     # actual copper. No topology success if a count or full graph is missing.
     if set(copper)!={1,2} or graph.get('probe_pins')!=len(geom) or graph.get('components')!=len(saved) or graph.get('plated_holes')!=len(rounds) or graph.get('via_count')!=len(source_vias) or graph.get('embedded_vias')!=sum(map(len,embedded.values())):
         raise ValueError('slot-aware CAM full pad/hole/via coverage mismatch')
+    npth_proof=graph.get("component_mechanical_npth",{})
+    npth_holes=npth_proof.get("holes",[])
+    if locators:
+        if (len(npth_holes)!=len(locators) or {h.get("ref") for h in npth_holes}!=set(locators)
+            or npth_proof.get("conductive_graph_edges_from_npth")!=0
+            or graph.get("probe_components")!=len(saved)-len(locators)
+            or npth_proof.get("main_plated_round_count")!=len(rounds)
+            or npth_proof.get("main_plated_slot_count")!=len(slots)):
+            raise ValueError("component NPTH and full electrical graph coverage differ")
+    elif npth_proof:
+        raise ValueError("unexpected component NPTH graph proof")
     slotgraph=graph.get('plated_slots',{})
     def cs(m):return {k:(tuple(sorted(tuple(x) for x in val[:2])),val[2]) for k,val in m.items()}
     if cs(slotgraph)!=cs(slots):raise ValueError('slot-aware CAM graph did not bind every exact plated slot')
@@ -569,7 +590,7 @@ def slot_cam_connectivity(index,board,cam,padmap_file,receipt,policy):
     if binding(idx)!=files or sha(cam)!=receipt['gerber_sha256'] or sha(board)!=receipt['pcb_sha256'] or sha(padmap_file)!=receipt['pad_map_sha256']:
         raise ValueError('slot-aware evidence changed during proof')
     return dict(graph,pcb_sha256=sha(board),gerber_sha256=sha(cam),pad_map_sha256=sha(padmap_file),
-                component_pad_anchors=len(geom),native_pth_expected=len(rounds)+len(slots),actual_plated_drills=len(rounds)+len(slots),actual_npth_drills=0,
+                component_pad_anchors=len(geom),native_pth_expected=len(rounds)+len(slots),actual_plated_drills=len(rounds)+len(slots),actual_npth_drills=len(npth_holes),
                 source_round_drills=rounds,source_slot_drills=slots,issues=findings,
                 scope='fresh independent slot-aware topology proof; source plating/geometry, exact native pad map, actual full Excellon and both-side annulus graph; no electrical return, thermal, visual or manufacturing approval')
 
@@ -623,7 +644,10 @@ def reference_projection_capture(index,board,cam,receipt,policy,connectivity,*,c
                      all(type(v) is int and v>0 for v in connectivity['layers'].values()))
     # The verified slot adapter uses the full physical graph's copper areas
     # and exact G85/round drill maps instead of component-count-by-layer.
-    slot_layers=(isinstance(connectivity.get('source_slot_drills'),dict) and bool(connectivity['source_slot_drills'])
+    from component_npth_cam import padmap_locators
+    locators=padmap_locators(idx,padmap) if any(not c.get("pads") for c in padmap) else {}
+    slot_layers=(isinstance(connectivity.get('source_slot_drills'),dict)
+                 and (bool(connectivity['source_slot_drills']) or bool(locators))
                  and isinstance(connectivity.get('source_round_drills'),dict) and
                  set(connectivity.get('copper_area_mm2',{}))=={'1','2'} and
                  all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in connectivity['copper_area_mm2'].values()))
@@ -651,6 +675,15 @@ def reference_projection_capture(index,board,cam,receipt,policy,connectivity,*,c
          set(graph.get('orphan_area_mm2',{}))=={'1','2'} and
          all(type(v) in (int,float) and math.isfinite(v) and 0<=v<=1e-8 for v in graph['orphan_area_mm2'].values()),
          "opposite-plane projection physical graph is incomplete or conflicts with final topology")
+    if locators:
+        proof=graph.get("component_mechanical_npth",{})
+        holes=proof.get("holes",[])
+        need(proof==connectivity.get("component_mechanical_npth")
+             and len(holes)==len(locators) and {h.get("ref") for h in holes}==set(locators)
+             and connectivity.get("actual_npth_drills")==len(locators)
+             and proof.get("conductive_graph_edges_from_npth")==0
+             and graph.get("probe_components")==receipt["component_count"]-len(locators),
+             "final independent mechanical NPTH proof differs")
     if slot_layers:
         need(graph['plated_slots']==connectivity.get('plated_slots') and
              set(graph['plated_slots'])==set(connectivity['source_slot_drills']) and
@@ -793,7 +826,13 @@ def run(index:Path,context:dict)->dict:
                 if active():checkpoint('release-legacy-faces',*((row['path'],row['sha256']) for row in evidence['gerber_physical_faces'].values()))
         except Exception as exc:issues.append('actual Gerber face preview blocked: '+str(exc))
         try:
-            evidence['cam_connectivity']=cam_connectivity(board,cam,json.loads((evidence_dir/'native-component-pad-map.json').read_text('utf8')),root)
+            captured_padmap=json.loads((evidence_dir/'native-component-pad-map.json').read_text('utf8'))
+            if any(not c.get("pads") for c in captured_padmap):
+                # Full native pad map + exact main PTH/slots + separately
+                # verified NPTH, including a round-only locator board.
+                evidence['cam_connectivity']=slot_cam_connectivity(index,board,cam,evidence_dir/'native-component-pad-map.json',receipt,context.get('policy',{}))
+            else:
+                evidence['cam_connectivity']=cam_connectivity(board,cam,captured_padmap,root)
             from local_stage_progress import checkpoint,active
             if active():checkpoint('release-physical-graph',(cam,receipt['gerber_sha256']),
                                    (evidence_dir/'native-component-pad-map.json',receipt['pad_map_sha256']))

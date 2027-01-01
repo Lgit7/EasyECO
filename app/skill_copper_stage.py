@@ -237,6 +237,13 @@ def plan_regions(index,policy):
     action,regions,m=_legacy_plan_regions(index,policy)
     _,_,board,_=inspect_project(index)
     _,outline=region_model(board)
+    from component_npth_cam import planned_keepouts as component_npth_keepouts
+    loc_guard=component_npth_keepouts(index,list(records(board,"PCB")),outline,policy,resolved,read(index)["parts"])
+    if loc_guard:
+        if action!="create" or len(policy.get("ground_nets",[]))>1:
+            raise ValueError("component NPTH guard creation needs a fresh single-reference copper plan")
+        # Existing L1 and other user-requested body exclusions remain separate.
+        resolved=[*resolved,*loc_guard]
     violations=native_keepout_violations(index,resolved)
     if violations:raise PowerGeometryError("route/fill intersects planned component keepout",violations)
     power,proof=power_specs(index,policy,outline,resolved)
@@ -418,13 +425,28 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             raise ValueError("manufacturing/native board outline transform disagreement")
         from mechanical_copper import verify_and_remove
         copper,mechanical_copper=verify_and_remove(rows,outline,z,copper)
+        from component_npth_cam import locator_inventory,verify as verify_component_npth,NPTH
+        locators=locator_inventory(index,parts=model)
+        if locators and cuts:
+            raise ValueError("combined component NPTH and actual internal milling needs a separate complete proof")
+        component_npth=verify_component_npth(index,rows,outline,z,copper,parser,policy,standalone=bool(mechanical_copper)) if locators else {}
+        if not component_npth and not mechanical_copper and any(n.lower().endswith(".drl") and "NPTH" in n.upper() for n in z.namelist()):
+            raise ValueError("unmapped actual NON_PLATED drill")
         probe=decode(z.read("FlyingProbeTesting.json").decode("utf-8-sig"))
         if probe.get("lengthUnit")!="mil":raise ValueError("unexpected probe unit")
         if _probe_identity_diagnostic is not None:
             from cam_probe_identity import check_table
             check_table(probe['components']);check_table(probe['pins'])
         fields=probe["components"]["fields"];crows=[dict(zip(fields,r)) for r in probe["components"]["rows"]]
-        if len(crows)!=len(model) or {r["COMPONENT_NAME"] for r in crows}!=set(model):
+        expected_probe_refs=set(model)-set(locators)
+        if locators:
+            # Mechanical components remain in the design/native identity
+            # inventory but must have no electrical FlyingProbe rows.
+            nums=[r.get("COMPONENT_NO") for r in crows]
+            if (len(fields)!=len(set(fields)) or any(len(r)!=len(fields) for r in probe["components"]["rows"])
+                or any(type(n) is not int or n<=0 for n in nums) or len(nums)!=len(set(nums))):
+                raise ValueError("ambiguous component NPTH probe inventory")
+        if len(crows)!=len(expected_probe_refs) or {r["COMPONENT_NAME"] for r in crows}!=expected_probe_refs:
             raise ValueError("probe part inventory mismatch")
         for r in crows:
             part=model[r["COMPONENT_NAME"]]
@@ -439,6 +461,9 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         # rectangular attribution requires unique native pad/drill ownership.
         rect_probe_counts=Counter(p.get("PIN_NAME") for p in raw_probes)
         probe_numbers=[p.get("PIN_NO") for p in raw_probes]
+        if locators and (len(fields)!=len(set(fields)) or any(len(r)!=len(fields) for r in probe["pins"]["rows"])
+            or any(type(i) is not int or i<=0 for i in probe_numbers) or len(set(probe_numbers))!=len(probe_numbers)):
+            raise ValueError("ambiguous raw electrical probe inventory with mechanical locator")
         rect_probe_schema=(projection_binding is not None and ground_name=="GND" and len(fields)==len(set(fields))
             and all(len(r)==len(fields) for r in probe["pins"]["rows"])
             and all(type(i) is int and i>0 for i in probe_numbers)
@@ -505,6 +530,7 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
                 raise ValueError("probe/native physical pad transform mismatch: "+k)
         slots=[]
         holes=drill_points(z.read("Drill_PTH_Through.DRL"),slots)
+        actual_slots=list(slots)
         if cuts:
             verify_drill_members(z,holes,drill_points,bool(mechanical_copper))
             verify_drills(cuts,holes+[tuple(h["drill_mm"]) for h in mechanical_copper.get("holes",[])],slots)
@@ -659,12 +685,17 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
             projection[net].update(pth_regions_by_layer=regions,near_pth_mm=0.,away_from_pth_mm=0.,
                  path_basis="native LINE centreline; no zero-length return proof")
             for l,path in lines:detail(projection[net],path,ground[3-l],l)
-        report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(crows),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v==ground_name for v in known.values()),ground_root_count=len(gnd_roots),
+        report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(model),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v==ground_name for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
         if ground_name!="GND":report["reference_net"]=ground_name
         report["logical_probe_pins"]=logical_probe_count
         report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
+        if component_npth:
+            if component_npth["main_plated_round_count"]!=len(holes) or component_npth["main_plated_slot_count"]!=len(actual_slots):
+                raise ValueError("component NPTH proof contradicts actual plated inventory")
+            report["component_mechanical_npth"]=component_npth
+            report["probe_components"]=len(crows)
         if milling_proof:report["milled_cutouts"]=milling_proof
         if rounded_proof:
             # Include every actual plated and non-plated drill inventory.
@@ -677,10 +708,10 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
                 from mechanical_copper import drill_parse
                 npth=drill_parse(z.read('Drill_NPTH_Through.DRL'))
             else:npth=[]
-            verify_rounded_holes(rounded,holes+npth,slots)
+            verify_rounded_holes(rounded,holes+npth,actual_slots)
             rounded_proof["physical_holes_inside"]=True
             rounded_proof["actual_round_drill_count"]=len(holes)+len(npth)
-            rounded_proof["actual_slot_count"]=len(slots)
+            rounded_proof["actual_slot_count"]=len(actual_slots)
             report["physical_rounded_outline"]=rounded_proof
         if projection_binding is not None and binding(index)!=projection_binding["design_files"]:
             raise ValueError("rectangular PTH projection design changed during CAM readback")
@@ -732,7 +763,10 @@ def cam_compare(source,candidate,pre,post,policy,power_proof=(),resolved_keepout
         region=box(*r['bounds_mm']);l=r['layer']
         if {'TRACK','VIA','POUR','FILL'}<=set(r['flags']):
             overlap=c1[l].intersection(region).area
-            z['keepout_actual'].append(dict(ref=r['ref'],layer=l,overlap_mm2=overlap,status='geometry_supported' if overlap<=.005 else 'retryable_geometry'))
+            # A source-derived mechanical guard has no electrical pads; do
+            # not permit even the ordinary body keepout area tolerance.
+            limit=1e-8 if r.get("geometry")=="component_npth_guard" else .005
+            z['keepout_actual'].append(dict(ref=r['ref'],layer=l,overlap_mm2=overlap,status='geometry_supported' if overlap<=limit else 'retryable_geometry'))
         else:
             z['keepout_actual'].append(dict(ref=r['ref'],layer=l,status='evidence_blocker',reason='partial copper prohibition needs native cached-pour attribution'))
     return dict(before=a,after=z)
