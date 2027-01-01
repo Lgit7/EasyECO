@@ -1014,6 +1014,15 @@ def run(index:Path,context:dict):
                         if placement_key(alt,frame)<placement_key(pos,frame):pos=alt
                     else:pos=refine(m,frame,pos,pairs,edge,spacing)
                 metrics=assess(m,frame,pos,pairs,rules)
+                # Explicitly predictive; not an added electrical/native hard gate.
+                # Keep the source text unchanged and assess actual saved-pose proposal.
+                from layout_silk_reservation import assess as silk_slots,focus_refs
+                silk_focus=set(m.get('prior_silk_focus',()))|focus_refs(context.get('iteration_feedback',[]))
+                try:
+                    metrics['silk_reservations']=silk_slots(m,frame,pos,focus=silk_focus)
+                except (KeyError,TypeError,ValueError,RuntimeError,AttributeError) as exc:
+                    metrics['silk_reservations']={'unsupported':[str(exc)],'blocked':[],
+                        'prior_target_misses':[],'prior_target_unknown':sorted(silk_focus),'planning_error':True,'provisional_only':True,'manufacturing_approval':False}
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
                 metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb),frame=frame,layout_seed=style,feedback_refs=sorted(feedback_refs))
                 if dot_plans is not None:
@@ -1030,7 +1039,8 @@ def run(index:Path,context:dict):
             issues.append('Dot did not establish three independently feasible layouts and critical trials')
         from power_pin_contract import rank_prefix as pin_rank
         from joint_rail_feedback import rank as joint_bank_rank
-        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c)[:2],joint_bank_rank(c.get('power_bank_preflight',{})),pin_rank(c)[2:],c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
+        from layout_silk_reservation import ranking as silk_rank
+        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c)[:2],joint_bank_rank(c.get('power_bank_preflight',{})),pin_rank(c)[2:],c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),silk_rank(c)[0],c['study_cost'],c['hpwl_mm'],silk_rank(c)[1])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
         if dot_plans is not None and benchmark_index:

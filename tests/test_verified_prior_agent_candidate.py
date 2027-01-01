@@ -100,6 +100,37 @@ class Prior(unittest.TestCase):
         self.assertNotIn("result",captured[0][1]);self.assertNotIn("response",captured[0][1])
         self.assertEqual(captured[0][2]["properties"]["candidates"]["minItems"],3)
 
+
+    def test_provisional_silk_payload_unknown_preserves_review_targets(self):
+        facts={"board":"v"}; baseline=bridge._digest(facts)
+        p={"layout_binding_sha256":baseline,"components":[{"ref":"A","fixed_pose":None}],"frames":[[0,0,100,100]]}
+        seed_data={"previous_context_sha256":w.context_key(p),**seed()}
+        ctl=object.__new__(d.FullSkillDot);ctl.prior_agent_seed=seed_data;ctl.prior_round=None;ctl.bind=lambda index:facts
+        class Waiting(Exception):pass
+        captured=[]
+        def request(stage,payload,schema,instructions):
+            captured.append(payload);raise Waiting()
+        ctl.request=request
+        feedback=[{"source_stage":"finish","message":"silk mask overlap","refs":["A"]}]
+        for value in (None,[],{"requirements":None},{}):
+            q=copy.deepcopy(p)
+            q["silk_reservation_planning"]=value
+            with patch.object(d,"layout_payload",return_value=q),self.assertRaises(Waiting):
+                ctl.plan("current",{},[],[],{},feedback,facts)
+            plan=captured[-1]["silk_reservation_planning"]
+            self.assertTrue(plan["planning_error"]);self.assertTrue(plan["unsupported"]);self.assertEqual(plan["requirements"],{})
+            self.assertEqual(plan["prior_actual_preview_window_suspects"],["A"])
+            self.assertEqual(captured[-1]["prior_agent_candidate"],seed_data)
+            self.assertNotIn("reserved_count",plan)
+        # A valid inventory remains unmodified except new focus and instruction.
+        q=copy.deepcopy(p);q["silk_reservation_planning"]={"requirements":{"A":{"reservation_mm":[2.5,1.2]}},"unsupported":[]}
+        with patch.object(d,"layout_payload",return_value=q),self.assertRaises(Waiting):
+            ctl.plan("current",{},[],[],{},feedback,facts)
+        plan=captured[-1]["silk_reservation_planning"]
+        self.assertEqual(plan["requirements"],{"A":{"reservation_mm":[2.5,1.2]}})
+        self.assertEqual(plan["prior_actual_preview_window_suspects"],["A"]);self.assertNotIn("planning_error",plan)
+
+
 class PrecisionAcrossFreshSessions(unittest.TestCase):
     def pair(self):
         from precision_cam_scope import SCHEMA,digest

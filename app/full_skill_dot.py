@@ -51,6 +51,14 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
                                connector=m["ports"].get(ref),
                                function_group=m["owner"].get(ref),
                                **({"mechanical_locator":m["mechanical_locators"][ref]} if ref in m.get("mechanical_locators",{}) else {})))
+    from layout_silk_reservation import inventory as silk_inventory
+    try:
+        silk_requirements=silk_inventory(m)
+    except (KeyError,TypeError,ValueError,RuntimeError,AttributeError) as exc:
+        # An unsupported predictive font/geometry observation must not stop
+        # plan creation or replace the original native electrical checks.
+        silk_requirements=dict(requirements={},unsupported=[str(exc)],mechanical_invisible=[],
+            planning_error=True,scope='unsupported provisional source text reservation; native CAM still required')
     files=binding(index)
     prior={}
     if m.get("reference_profile"):
@@ -63,6 +71,7 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
         pcb_sha256=sha(m["pcb"]),layout_binding_sha256=bridge._digest(files),
         coordinate_frame="native absolute mil, x right/y up; pose is instance anchor, angle is native degrees; orientation box/pads are local offsets",
         components=components,frames=list(frames),critical_pairs=pairs,rules=rules,
+        silk_reservation_planning=silk_requirements,
         ground_nets=m["ground"],known_nets=sorted(m["known"]),functional_links=m["links"],
         power_topology=m["power_topology"],static_mechanical=m.get("static_mechanical",[]),
         mechanical_axis=m.get("mechanical_axis"),assembly_envelopes=m.get("assembly_envelopes",[]),
@@ -254,6 +263,16 @@ class FullSkillDot:
             payload["warm_start_objective"]="Use the previous AI-selected placement and measured rejection only as a baseline. Independently propose three material alternatives. Change problematic endpoints or actual surrounding pad/obstacle geometry to create better routing opportunities. Keeping endpoints in place is allowed for an explicit obstacle-routing hypothesis, never accepted as improvement without independent actual layout and routing assessment. Keep fixed features unchanged. Do not replay a response. Meet design budgets, not the relaxed screen."
             if "prior_actual_route_and_rejection" in seed:
                 payload["warm_start_objective"]+=" The prior actual route and independent rejected CAM observations are measurements only; compare nominal budgets and prioritize return coverage, compact banks, and real rejection blockers. Never copy prior track paths, reuse audit status, or treat geometry/identity HOLD as passed. When verified standalone finish diagnostics flag text-mask overlap, reserve real readable designator spaces during new placement. Treat preview-window suspect refs as hypotheses rather than literal glyph ownership."
+        from layout_silk_reservation import prior_focus,focus_refs
+        m['prior_silk_focus']=sorted(prior_focus(seed)|focus_refs(feedback))
+        silk_plan=payload.get('silk_reservation_planning')
+        if not isinstance(silk_plan,dict) or not isinstance(silk_plan.get('requirements'),dict):
+            # A missing or malformed provisional inventory is unknown, never evidence of available space.
+            silk_plan=dict(requirements={},unsupported=['provisional silk inventory unavailable'],
+                mechanical_invisible=[],planning_error=True,scope='unsupported provisional source text reservation; native CAM still required')
+            payload['silk_reservation_planning']=silk_plan
+        silk_plan['prior_actual_preview_window_suspects']=m['prior_silk_focus']
+        silk_plan['instruction']="Preserve visible source designators, native font and text size; mechanical hidden text stays hidden. Create clear nearby space for owner label rectangles, avoiding fixed silk, predicted openings, neighbor ownership and board contour. Prior actual preview-window overlap suspects have priority over generic nominal estimates; these are bounded planning hypotheses, not actual CAM failures or approval. Preserve already good actual nonoverlapping labels. Keep functional loops, valid placement and bank constraints first."
         if self.prior_round is not None:
             payload["previous_rejected_round"]=self.prior_round
         result,receipt=self.request("plan",payload,layout_schema(payload),
@@ -295,7 +314,7 @@ class FullSkillDot:
         require(len(selected)==1 and selected[0]["pcb_sha256"]==route["pcb_sha256"],
                 "Selected layout PCB differs from actual routing input")
         layout_facts=[{k:c[k] for k in ("pcb_sha256","issues","positions","frame","hpwl_mm",
-                       "power_quality","power_bank_preflight","trial_orders","dot_candidate_name","warm_start_change") if k in c}
+                       "power_quality","power_bank_preflight","trial_orders","dot_candidate_name","warm_start_change","silk_reservations") if k in c}
                       for c in evidence["candidates"]]
         payload=dict(route_geometry=route,layout_report_sha256=layout["report_sha256"],
                      layout_plan_receipt=evidence["dot_plan_receipt"],layout_trials=layout_facts,
