@@ -5,6 +5,7 @@ import base64,hashlib,json,math,os,stat,zipfile,time
 from pathlib import Path
 from collections import Counter
 from native import records,read,decode
+from joint_native_banks import JointBankHold
 from native_drc import cli,uuid,CODE
 from pcb_review import inspect_project
 from transaction import binding
@@ -969,6 +970,8 @@ def _run(index,context,trial=False,subset=None):
      verify_saved(p["groups"][0]["paths"][0],grid_matches[0])
     from power_witness_bank import verify_saved_witness
     verify_saved_witness(before['power_proof'],q,p,actual)
+   from joint_native_banks import verify_saved_peers
+   verify_saved_peers(before['power_proof'],added_pours,geom_commands)
    for p in defs:
     if p["id"] in old_pours and p["groups"]!=old_pours[p["id"]]["groups"]:raise ValueError("existing pour polygon changed")
   ev["saved_pours"]=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs]
@@ -1078,6 +1081,9 @@ def _run(index,context,trial=False,subset=None):
    feedback.extend(ev.get("pour_return_diagnostic",{}).get("feedback",[]))
    feedback.append(dict(kind="evidence_blocker",source_stage="copper",message="Current rating, copper thickness, actual temperature rise and return-path confirmation unavailable",refs=[],nets=[],metrics={"geometry_supported":True}))
   return dict(status="needs_review",diagnostic_safe=diagnostic_safe,issues=issues,evidence=ev,candidate_index=str(candidate),feedback=feedback)
+ except JointBankHold as e:
+  issues.append(str(e));ev['peer_bank_write_blockers']=e.findings
+  return dict(status='blocked',diagnostic_safe=False,issues=issues,evidence=ev,feedback=e.findings)
  except PowerGeometryError as e:
   issues.append(str(e));ev["keepout_violations"]=e.violations
   return dict(status="blocked",diagnostic_safe=False,issues=issues,evidence=ev,feedback=[

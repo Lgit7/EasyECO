@@ -161,6 +161,35 @@ def main_path_lines(lines,centres):
     return [LineString(e) for e in sorted(edges)]
 
 def power_specs(index,policy,outline,keepouts):
+    from joint_native_banks import DRAFT,Unsupported,certify_roster,select,check_emission,missing_spacing,clearance_for_draft
+    raw=policy.get('power_copper_plan',[])
+    if not isinstance(raw,list) or len(raw)<2:return _power_specs(index,policy,outline,keepouts)
+    _,_,board,_=inspect_project(index)
+    stamp=hashlib.sha256(board.read_bytes()).digest()
+    base=_power_specs(index,policy,outline,keepouts)
+    native_rows=list(records(board,'PCB'))
+    try:spacing=clearance_for_draft(native_rows,float(policy.get('clearance_mil',6))*MM)
+    except (ValueError,TypeError,KeyError) as e:raise missing_spacing(base[1],e) from e
+    try:
+        from reference_ground import _names
+        refs=_names(policy,'ground_nets') or _names(policy,'ground') or ['GND']
+        if len(set(refs))!=1:raise Unsupported('multiple return domains require separate arbitration')
+        if any(not q.get('anchors') for q in raw):raise Unsupported('explicit anchor set required for each peer rail')
+        vis,_=collect_visual(board,read(index)['parts'])
+        certify_roster(board,vis,native_rows,keepouts)
+    except (Unsupported,ValueError) as e:
+        for p in base[1]:p['peer_bank_trial']={'reason':str(e),'scope':'not promoted'}
+        return check_emission(base,spacing,str(e))
+    try:
+        draft=_power_specs(index,dict(policy,clearance_mil=spacing/MM),outline,keepouts,joint=DRAFT)
+    except (ValueError,RuntimeError) as e:
+        if stamp!=hashlib.sha256(board.read_bytes()).digest():raise ValueError('routed input changed during joint bank trial')
+        for p in base[1]:p['peer_bank_trial']={'reason':'post-route draft rejected: '+str(e),'scope':'no new promotion'}
+        return check_emission(base,spacing,str(e))
+    if stamp!=hashlib.sha256(board.read_bytes()).digest():raise ValueError('routed input changed during joint bank trial')
+    return check_emission(select(base,draft,spacing),spacing,'post-route arbitration')
+
+def _power_specs(index,policy,outline,keepouts,*,joint=None):
     """Explicit same-net corridor polygons from real routed centre lines.
     No whole SW fill, no guesses from unnamed nets or power names.
     """
@@ -239,19 +268,24 @@ def power_specs(index,policy,outline,keepouts):
                 from power_bank_realization import foreign_route_guard,promote_bank
                 q=next((x for x in bank_report['rails'] if (x['net'],x['layer'])==(net,l)),None)
                 conflicts=[x for x in bank_report['conflicts'] if x['layer']==l and net in x['nets']]
-                if conflicts:
+                if conflicts and joint is None:
                     bank_evidence={'accepted':False,'reason':'prospective conflicting rail banks','conflicts':conflicts}
                 else:
                     guard=foreign_route_guard(rows,net,l,float(policy.get('clearance_mil',6))*MM)
                     g,bank_evidence=promote_bank(q,centres,route,allowed,guard,w,n)
+                    if joint is not None and conflicts and (g is not None or bank_evidence.get('reason')=='actual main-route footprint is not inside prospective bank'):
+                        g=None;bank_evidence={'accepted':False,'reason':'prospective peer conflict; exact post-route re-fit required'}
                     if g is not None:strategy='prospective_anchor_bank'
-                    elif len(raw)==1 and item.get('anchors') and q and (q.get('status')=='unresolved' or (q.get('status')=='geometry_supported_prospective' and bank_evidence.get('reason')=='prospective bank conflicts with actual foreign route copper and clearance')) and all(pad.get('known') for pad in vis['pads']):
+                    elif (len(raw)==1 or joint is not None) and item.get('anchors') and q and (q.get('status')=='unresolved' or (q.get('status')=='geometry_supported_prospective' and (bank_evidence.get('reason')=='prospective bank conflicts with actual foreign route copper and clearance' or (joint is not None and (q.get('strategy')=='span_corridor' or bank_evidence.get('reason')=='prospective peer conflict; exact post-route re-fit required'))))) and all(pad.get('known') for pad in vis['pads']):
                         from power_bank_realization import native_pad_rectangles
                         from power_witness_bank import fit_native_pad_row_bank,physical_domain
                         pads=native_pad_rectangles(vis);clear=float(policy.get('clearance_mil',6))
                         tentative,post=fit_native_pad_row_bank(q,centres,route,allowed,guard,w,n,
-                            pad_rows=pads,clearance_mil=clear,single_explicit_rail=True)
+                            pad_rows=pads,clearance_mil=clear,single_explicit_rail=True if joint is None else joint)
                         decision=dict(post,prior_reason=bank_evidence.get('reason'))
+                        if joint is not None and tentative is None:
+                            from joint_native_banks import witness_obstacles
+                            decision['actual_witness_obstacles']=witness_obstacles(pads,rows,net,l,route,allowed,w,n,clear*MM)
                         if tentative is not None:
                             from shapely import wkb
                             domain=physical_domain(pads,net,l,clear,allowed,guard)

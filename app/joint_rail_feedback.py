@@ -145,5 +145,5 @@ def copper_findings(proof, plans):
         out.append(dict(kind="retryable_geometry",source_stage="copper",refs=sorted({p[0] for p in pins}),nets=[row["net"]],
            message="Actual post-route power-bank proposal did not promote a compact region: "+str(decision.get("reason","reason unavailable")),
            metrics=dict(net=row["net"],layer=row["layer"],pins=pins,fallback_strategy=row.get('strategy'),
-                        conflict_pairs=decision.get("conflicts",[]),route_length_mm=row.get("route_length_mm"),scope=SCOPE)))
+                        conflict_pairs=decision.get("conflicts",[]),actual_witness_obstacles=decision.get("actual_witness_obstacles"),route_length_mm=row.get("route_length_mm"),scope=SCOPE)))
     return out

@@ -19,11 +19,15 @@ def fit_trial_bank(prior,centres,route,allowed,foreign_guard,pad_guard,width,nec
     """
     scope='offline geometric proposal only; native repour, DRC, CAM and return verification still required'
     def refuse(reason):return None,{'accepted':False,'reason':reason,'scope':scope}
-    if single_explicit_rail is not True:return refuse('requires one explicit rail and no bank competition')
+    from joint_native_banks import DRAFT
+    drafting=single_explicit_rail is DRAFT
+    if single_explicit_rail is not True and not drafting:return refuse('requires one explicit rail or unpublished joint candidate')
     if not isinstance(prior,dict):return refuse('unsupported preflight status or missing physical binding')
     pending=(prior.get('status')=='unresolved' and prior.get('issues')==[SUPPORTED_REASON] and prior.get('bank_geometry_supported') is False)
     collision_retry=(prior.get('status')=='geometry_supported_prospective' and prior.get('bank_geometry_supported') is True and prior.get('issues')==[] and prior.get('strategy') in ('convex_anchor_bank','rectangular_anchor_bank'))
-    if not (pending or collision_retry):return refuse('unsupported preflight status or missing physical binding')
+    span_retry=(drafting and prior.get('status')=='geometry_supported_prospective' and prior.get('strategy')=='span_corridor'
+                and prior.get('bank_geometry_supported') is True and prior.get('issues')==[])
+    if not (pending or collision_retry or span_retry):return refuse('unsupported preflight status or missing physical binding')
     if prior.get('scope')!='prospective_geometry_not_copper_or_electrical_proof':return refuse('unknown preflight scope')
     if not isinstance(prior.get('net'),str) or not prior['net'] or prior['net'].upper() in ('GND','SW','SW_NODE','LX','PH','PHASE','BOOT','BST','FB') or prior.get('layer') not in (1,2):return refuse('sensitive or invalid net/layer')
     if any(type(a) not in (float,int) or not math.isfinite(a) for a in (width,neck)) or not .3<=neck<=width<=5:return refuse('unsupported width/neck')
@@ -36,7 +40,8 @@ def fit_trial_bank(prior,centres,route,allowed,foreign_guard,pad_guard,width,nec
             prior_shape,replay=promote_bank(prior,centres,route,allowed,foreign_guard,width,neck)
         except (KeyError,ValueError,TypeError,IndexError,ArithmeticError):
             return refuse('invalid bound native bank before retry')
-        if prior_shape is not None or replay.get('reason')!='prospective bank conflicts with actual foreign route copper and clearance':
+        can_joint_retry=(drafting and (prior_shape is not None or replay.get('reason')=='actual main-route footprint is not inside prospective bank'))
+        if not can_joint_retry and (prior_shape is not None or replay.get('reason')!='prospective bank conflicts with actual foreign route copper and clearance'):
             return refuse('bound same-revision rail did not fail the foreign-copper guard')
     try:
         pa=prior['anchors']; expected={(str(a['ref']),str(a['pin'])):tuple(a['xy_mm']) for a in pa}
