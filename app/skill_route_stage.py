@@ -700,6 +700,22 @@ def run(index:Path, context:dict)->dict:
         report=route_candidate(index,stage/'routing_candidates',policy,
             native_authority_context=context if all(k in context for k in ('native_baseline','baseline_index','source_binding')) else None,
             full_board=True,route_api_config_sha256=permission,dot_route_plan=dot_plan,dot_authorized=dot_authorized)
+        if dot_authorized and report.get('status')=='passed' and len(context.get('policy',{}).get('power_copper_plan',[]))>1:
+            from joint_rail_feedback import measured_route
+            lay=context['previous'][-1]
+            ev=lay['evidence']
+            selected=[x for x in ev['candidates'] if x['candidate']==ev['selected']]
+            evidence=report['evidence']; win=[a for a in evidence['attempts'] if a['name']==evidence['selected']]
+            layout_sha=sha(inspect_project(index)[2])
+            board=inspect_project(Path(report['candidate']))[2];routed_sha=sha(board)
+            if (lay['stage']!='layout' or lay['output_binding']!=binding(index)
+                    or len(selected)!=1 or selected[0]['pcb_sha256']!=layout_sha
+                    or len(win)!=1 or win[0]['errors'] or win[0]['pcb_sha256']!=routed_sha):
+                raise ValueError('multi-rail geometry not bound to actual selected saved layout and route')
+            prior=selected[0]['power_bank_preflight']
+            evidence['joint_route_bank_readback']=measured_route(prior,records(board,'PCB'),float(evidence['policy']['clearance_mil'])*MM,layout_sha,routed_sha)
+            if not evidence['joint_route_bank_readback']:raise ValueError('multi-rail planning evidence missing')
+            save(stage/'routing_candidates'/'routing-report.json',report)
         if context.get("routing_policy",{}).get("route_engine")=="local":
             report["evidence"]["planner"]="local_grid"
             save(stage/'routing_candidates'/'routing-report.json',report)

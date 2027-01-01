@@ -441,8 +441,16 @@ def measured_stage_feedback(key,result,evidence,policy,parts):
     elif key=="route":
         from joint_quality import route_quality_findings
         out.extend(route_quality_findings(evidence,policy,parts))
+        from joint_rail_feedback import route_findings
+        known_nets={n for p in parts.values() for n in p.get('pins',{}).values() if n}
+        out.extend(route_findings(evidence.get('joint_route_bank_readback'),known_nets))
     elif key=="copper":
         evidence["joint_quality_expected"]={"critical_nets":sorted(policy.get("critical_nets",[])),"power_nets":sorted({p["net"] for p in policy.get("power_copper_plan",[])})}
+        from joint_rail_feedback import copper_findings
+        joint=copper_findings(evidence.get('power_proof',[]),policy.get('power_copper_plan',[]))
+        if joint:
+            evidence["joint_copper_bank_findings"]=joint
+            out.extend(joint)
         cam=evidence.get("cam",{}).get("after",{})
         proj=cam.get("reference_projection",{})
         feedback_nets={v.get("feedback_net") for v in policy.get("power_topology",{}).get("stages",[]) if v.get("feedback_net")}
@@ -538,7 +546,7 @@ def layout_plan_signature(evidence,candidate):
 
 def copper_repeat_engine_sha256():
     from importlib.util import find_spec
-    modules=('pcb_visual', 'pcb_visual_graphics', 'external_module_envelope', 'rounded_outline', 'skill_layout_stage', 'skill_route_stage', 'local_planner', 'directed_paths', 'grid_route', 'route_screen', 'full_route_intent', 'skill_router', 'route_review', 'native', 'native_authority', 'legacy_pad_atoms', 'inherited_import_gate', 'power_device_roles', 'schematic_plan', 'power_pin_contract', 'power_trial_guides', 'full_skill_dot', 'power_topology', 'power_route_minimum', 'copper_generation_margin', 'multichannel_layout', 'power_bank_route_alignment', 'skill_copper_stage', 'power_copper', 'rail_bank', 'offset_round_drill', 'power_bank_preflight', 'power_bank_realization', 'power_witness_bank', 'power_rail_escape_refinement', 'single_driver_fanout', 'pth_projection', 'pour_return_diagnostic', 'native_drc', 'static_mechanical', 'empty_net_normalization', 'power_corridor', 'repeated_star_layout', 'mechanical_copper', 'milled_cutout', 'milled_layout', 'differential_cluster_layout', 'domain_layout', 'domain_copper', 'layout_copper_constraints', 'reference_ground', 'native_region_quantization', 'physical_pad_binding', 'via_neck_bound', 'cam_probe_identity', 'via_neck_stage', 'via_neck_trial', 'via_neck_flash', 'ground_corridor', 'ground_generation_grid', 'copper_initial_stability', 'controlled_copper_repour', 'power_repour_binding', 'local_stage_progress', 'precision_cam_scope', 'full_skill_precision_cam', 'skill_release_stage', 'derived_gerber_fs46', 'finish_gerber_bounds', 'finish_repour_proof', 'finish_common_material', 'skill_finish_stage', 'skill_finish_exec', 'silk_owner_planning')
+    modules=('pcb_visual', 'pcb_visual_graphics', 'external_module_envelope', 'rounded_outline', 'skill_layout_stage', 'skill_route_stage', 'local_planner', 'directed_paths', 'grid_route', 'route_screen', 'full_route_intent', 'skill_router', 'route_review', 'native', 'native_authority', 'legacy_pad_atoms', 'inherited_import_gate', 'power_device_roles', 'schematic_plan', 'power_pin_contract', 'power_trial_guides', 'joint_rail_feedback', 'full_skill_dot', 'power_topology', 'power_route_minimum', 'copper_generation_margin', 'multichannel_layout', 'power_bank_route_alignment', 'skill_copper_stage', 'power_copper', 'rail_bank', 'offset_round_drill', 'power_bank_preflight', 'power_bank_realization', 'power_witness_bank', 'power_rail_escape_refinement', 'single_driver_fanout', 'pth_projection', 'pour_return_diagnostic', 'native_drc', 'static_mechanical', 'empty_net_normalization', 'power_corridor', 'repeated_star_layout', 'mechanical_copper', 'milled_cutout', 'milled_layout', 'differential_cluster_layout', 'domain_layout', 'domain_copper', 'layout_copper_constraints', 'reference_ground', 'native_region_quantization', 'physical_pad_binding', 'via_neck_bound', 'cam_probe_identity', 'via_neck_stage', 'via_neck_trial', 'via_neck_flash', 'ground_corridor', 'ground_generation_grid', 'copper_initial_stability', 'controlled_copper_repour', 'power_repour_binding', 'local_stage_progress', 'precision_cam_scope', 'full_skill_precision_cam', 'skill_release_stage', 'derived_gerber_fs46', 'finish_gerber_bounds', 'finish_repour_proof', 'finish_common_material', 'skill_finish_stage', 'skill_finish_exec', 'silk_owner_planning')
     try:
         files={m:file_sha(Path(find_spec(m).origin)) for m in modules}
         files["LocalGrid.exe"]=file_sha(Path(find_spec("local_planner").origin).parent/"LocalGrid.exe")

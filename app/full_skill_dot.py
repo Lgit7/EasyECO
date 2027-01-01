@@ -232,6 +232,8 @@ class FullSkillDot:
         require(facts==expected_binding,"Actual staged layout input differs from pipeline binding")
         payload=layout_payload(index,m,frames,pairs,rules,feedback)
         require(payload["layout_binding_sha256"]==bridge._digest(facts),"Layout input changed during payload construction")
+        if len(rules.get("power_copper_plan",[]))>1:
+            payload["multi_rail_objective"]="Plan distinct nonoverlapping compact anchor banks for each independent rail on its actual layer. Align same-net terminals along a short corridor; leave a separate route for every other power group. A thin span corridor or ordinary trace is not a compact bank. Protect hot loops and all hard rules. Use measured prior rejection geometry when present."
         if self.prior_round is not None:
             payload["previous_rejected_round"]=self.prior_round
         result,receipt=self.request("plan",payload,layout_schema(payload),
@@ -286,6 +288,10 @@ class FullSkillDot:
         from power_trial_guides import selected_guides
         hints=selected_guides(selected[0],route,evidence['critical_pairs'],layout['report_sha256']) if selected[0].get('power_pin_geometry') else None
         if hints:payload['selected_power_trial_guides']=hints
+        from joint_rail_feedback import route_constraints
+        objective=route_constraints(selected[0].get("power_bank_preflight",{}))
+        if objective:
+            payload["selected_bank_route_constraints"]=dict(objective,layout_report_sha256=layout["report_sha256"],selected_pcb_sha256=route["pcb_sha256"])
         result,receipt=self.request("review",payload,review_schema(route),
             "Independently review the actual selected saved layout and trials. If genuinely infeasible, "
             "return revise=true, precise reason and no paths. Otherwise return explicit full-board route_paths "
@@ -334,8 +340,8 @@ class FullSkillDot:
         keys={
             "preflight":("matched_pins","baseline_errors","precision_cam_scope","inherited_import_changes_diagnostic_sha256"),
             "layout":("candidates","selected","critical_pairs","known_nets","blocked_nets","native_baseline_verified","power_topology","dot_plan_receipt","effective_power_width_policy","effective_copper_generation_guard"),
-            "route":("attempts","selected","route_plan","layout_feedback","dot_review","effective_power_width_policy","effective_copper_generation_guard"),
-            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","ground_generation_grid","precision_cam_scope","precision_cam_stage_binding","precision_cam_required","initial_copper_stability","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","effective_power_width_policy","effective_copper_generation_guard"),
+            "route":("attempts","selected","route_plan","layout_feedback","dot_review","joint_route_bank_readback","effective_power_width_policy","effective_copper_generation_guard"),
+            "copper":("actual_copper","saved_pours","native_operation","cam","copper_generation_guard","ground_generation_grid","precision_cam_scope","precision_cam_stage_binding","precision_cam_required","initial_copper_stability","domain_plan","joint_quality_expected","candidate_binding","rail_trial","power_plan","rail_plan","joint_copper_bank_findings","effective_power_width_policy","effective_copper_generation_guard"),
             "finish":("pcb_sha256","index_binding","teardrop_candidates","teardrop_coverage","contact_dispositions","finish_input_capture","finish_candidate","actual_finish_comparison","post_finish_legend","post_finish_teardrop_review","silk_review","board_preflight","precision_cam_required","precision_cam_before","precision_cam","precision_cam_scope","precision_cam_stage_binding","reference_projection_capture","silk_ownership_planning","silk_ownership_actual"),
             "release":("pcb_sha256","index_binding","native_capture","native_report","both_side_legend","milled_legend","physical_rounded_outline_cam","cam_connectivity","reference_projection_capture","domain_graph","teardrop_review","board_preflight","silk_review","gerber_physical_faces","precision_cam_required","precision_cam","fs46_both_side_legend","fs46_physical_faces","precision_cam_scope","precision_cam_stage_binding")}
         keys={k:(*v,"physical_rounded_outline_readback") if k!="preflight" else v for k,v in keys.items()}

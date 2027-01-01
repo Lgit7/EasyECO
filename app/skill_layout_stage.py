@@ -765,6 +765,9 @@ def assess(m,frame,pos,pairs,rules):
             bank_spread+=min(max(v)-min(v) for v in zip(*xy))*MM
     power['anchor_spread_mm']=bank_spread
     bank_prior=power_bank_prior(m,frame,pos,pads,rules,pairs)
+    from joint_rail_feedback import layout_objective
+    joint=layout_objective(bank_prior,rules.get('power_copper_plan',[]))
+    if joint is not None:bank_prior['joint_rail_objective']=joint
     from power_pin_contract import contract as pin_contract, geometry as pin_geometry
     pin_metrics=pin_geometry(pin_contract(m,rules),pos,pads)
     channel=MC.evaluate(m,frame,pos,rules,paths=paths,graph=m.get('multichannel_graph'))
@@ -981,7 +984,8 @@ def run(index:Path,context:dict):
         if dot_plans is not None and sum(not c['issues'] and bool(c['trial_paths']) and all(p['status']=='geometry_trial' for p in c['trial_paths']) for c in candidates)!=3:
             issues.append('Dot did not establish three independently feasible layouts and critical trials')
         from power_pin_contract import rank_prefix as pin_rank
-        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c),c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
+        from joint_rail_feedback import rank as joint_bank_rank
+        best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c)[:2],joint_bank_rank(c.get('power_bank_preflight',{})),pin_rank(c)[2:],c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
         if benchmark_index and best:

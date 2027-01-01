@@ -175,7 +175,8 @@ def evaluate_bank_geometry(pads,frame,power_plan,clearance_mil,*,edge_clearance_
         if not options:
             row.update(status='unresolved',cost_mm=compact_score+150,bank_geometry_supported=False,boundary_mm=[],issues=['no valid prospective region'])
         else:
-            score,strategy,ok,g,metrics=min(options,key=lambda q:(q[0],q[1]))
+            from joint_rail_feedback import option_order
+            score,strategy,ok,g,metrics=min(options,key=lambda q:option_order(q,len(power_plan)>1))
             row.update(metrics)
             row.update(status='geometry_supported_prospective' if ok else 'unresolved',strategy=strategy,cost_mm=score,
                        bank_geometry_supported=ok,boundary_mm=[list(k) for k in g.exterior.coords] if g.geom_type=='Polygon' and not g.is_empty else [],
