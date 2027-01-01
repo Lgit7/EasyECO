@@ -16,6 +16,12 @@ def seed():
 def plans(nos):
     return [{"positions":{"A":[v,0,0],"B":[100,0,0],"LED":[5,5,0]}} for v in nos]
 
+def physical_payload():
+    def comp(ref):
+        return {"ref":ref,"fixed_pose":None,"orientations":[
+            {"angle_deg":0,"box":[-10,-5,10,5],"pads":[{"pin":"1","net":"X","layers":[1],"box":[-5,-3,5,3],"xy":[0,0]}]}]}
+    return {"components":[comp(r) for r in ("A","B","LED")],"rules":{"width_mil":6,"clearance_mil":6}}
+
 class Prior(unittest.TestCase):
     def test_engineering_limits_not_the_screen(self):
         rows=[{"net":"X","role":"return","mandatory":True,"from":["A","1"],"to":["B","1"],
@@ -24,11 +30,32 @@ class Prior(unittest.TestCase):
         self.assertEqual([(v["excess_mm"],v["within_1p5x_screen_only"]) for v in o],[(2,True),(4.1,False)])
     def test_change_required(self):
         for vs in ([0,20,50],[1,20,50],[20,20,50],[20,20.02,50]):
-            with self.subTest(vs=vs),self.assertRaises(ValueError):w.require_change(seed(),plans(vs))
-        w.require_change(seed(),plans([20,40,60]))
-    def test_unrelated_led_movement_is_not_rework(self):
+            with self.subTest(vs=vs),self.assertRaises(ValueError):w.require_change(seed(),plans(vs),physical_payload())
+        w.require_change(seed(),plans([20,40,60]),physical_payload())
+    def test_nonendpoint_real_geometry_is_hypothesis_not_pass(self):
         p=plans([0])[0];p["positions"]["LED"][1]+=50
-        with self.assertRaises(ValueError):w.require_change(seed(),[p])
+        evidence=w.require_change(seed(),[p],physical_payload())[0]
+        self.assertEqual(evidence["kind"],"obstacle_or_route_hypothesis")
+        self.assertEqual(evidence["mandatory_endpoints_moved"],[])
+        self.assertEqual(evidence["material_envelope_shift_mil"],{"LED":50})
+        self.assertIn("Fresh placement, routing and independent review required",evidence["interpretation"])
+    def test_subcorridor_unrelated_movement_is_not_rework(self):
+        p=plans([0])[0];p["positions"]["LED"][1]+=11.999
+        with self.assertRaises(ValueError):w.require_change(seed(),[p],physical_payload())
+    def test_symmetrical_rotation_cannot_disguise_same_geometry(self):
+        p=plans([0])[0];p["positions"]["LED"][2]=180
+        payload=physical_payload();payload["components"][-1]["orientations"].append(
+            {**payload["components"][-1]["orientations"][0],"angle_deg":180})
+        with self.assertRaises(ValueError):w.require_change(seed(),[p],payload)
+    def test_cutoff_derived_from_route_geometry(self):
+        payload=physical_payload()
+        p=plans([12])[0];self.assertEqual(w.require_change(seed(),[p],payload)[0]["minimum_change_mil"],12)
+        payload["rules"]["clearance_mil"]=7
+        with self.assertRaises(ValueError):w.require_change(seed(),[p],payload)
+    def test_fixed_pose_cannot_change(self):
+        payload=physical_payload();payload["components"].append({"ref":"NPTH","fixed_pose":[9,9,0]})
+        p=plans([20])[0];p["positions"]["NPTH"]=[9,10,0]
+        with self.assertRaises(ValueError):w.require_change(seed(),[p],payload)
     def test_grounded_context_not_feedback(self):
         p={"components":[{"ref":"A","pins":{"1":"G"}}],"rules":{"w":6},"feedback":[]}
         s={"previous_context_sha256":w.context_key(p)}
@@ -104,5 +131,48 @@ class PrecisionAcrossFreshSessions(unittest.TestCase):
                 r["scope_sha256"]=digest({k:v for k,v in r.items() if k!="scope_sha256"})
                 y["precision_cam_scope_sha256"]=r["scope_sha256"]
                 with self.assertRaises(ValueError):w.compare_precision(a,x,b,y,files)
+
+
+class ExplicitCompletedRound(unittest.TestCase):
+    def make_manifest(self):
+        h=[]; rounds=[];prev=None
+        for n in (1,2):
+            feedback={"round":n,"state":"blocked"}
+            row=dict(round=n,status="rejected",stages_completed=["plan","review","audit"],stages_skipped=[],
+                     feedback=feedback,feedback_sha256=bridge._digest(feedback))
+            for stage in ("plan","review","audit"):
+                i=len(h)+1
+                h.append(dict(round=n,stage=stage,job_id=("%032x"%i),state="response_validated",
+                    workflow=dict(position=i,previous_feedback_sha256=prev),revise=False))
+            rounds.append(row);prev=row["feedback_sha256"]
+        return dict(state="timeout",history=h,rounds=rounds,current=None,
+                    session_id="a"*32,source_binding_sha256="b"*64,scope_sha256="c"*64)
+    def test_explicit_completed_audited_round(self):
+        m=self.make_manifest()
+        self.assertEqual(w.selected_round(m,2)[0]["round"],2)
+        for n in (0,3,None):
+            with self.assertRaises(ValueError):w.selected_round(m,n)
+    def test_waiting_or_missing_history_refuses(self):
+        for field in ("waiting","audit","unconsumed","feedback","position"):
+            with self.subTest(field=field):
+                m=self.make_manifest()
+                if field=="waiting":m["state"]="waiting"
+                elif field=="audit":m["rounds"][1]["stages_completed"]=["plan","review"]
+                elif field=="unconsumed":m["history"][-1]["state"]="waiting"
+                elif field=="feedback":m["history"][-1]["workflow"]["previous_feedback_sha256"]="bad"
+                elif field=="position":m["history"][-1]["workflow"]["position"]=5
+                with self.assertRaises(ValueError):w.selected_round(m,2)
+    def test_timed_out_unanswered_next_round_never_consumed(self):
+        m=self.make_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);i="d"*64;j="e"*32;f=root/i/j/"response.json"
+            f.parent.mkdir(parents=True)
+            wf=dict(stage="plan",round=3,position=7,previous_feedback_sha256=m["rounds"][-1]["feedback_sha256"],
+                    **{k:m[k] for k in ("session_id","source_binding_sha256","scope_sha256")})
+            m["current"]=dict(stage="plan",round=3,job_id=j,input_sha256=i,response_path=str(f),workflow=wf)
+            self.assertEqual(w.selected_round(m,2,root)[0]["round"],2)
+            with self.assertRaises(ValueError):w.selected_round(m,3,root)
+            f.write_bytes(b'{}')
+            with self.assertRaises(ValueError):w.selected_round(m,2,root)
 
 if __name__=="__main__":unittest.main()

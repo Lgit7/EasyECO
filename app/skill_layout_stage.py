@@ -1016,7 +1016,10 @@ def run(index:Path,context:dict):
                 metrics=assess(m,frame,pos,pairs,rules)
                 candidate,pcb=save_candidate(m,pos,frame,stage/f'candidate-{j+1}')
                 metrics.update(candidate=str(candidate),pcb_sha256=sha(pcb),frame=frame,layout_seed=style,feedback_refs=sorted(feedback_refs))
-                if dot_plans is not None:metrics.update(dot_candidate_name=dot_plans[j]['name'],dot_rationale=dot_plans[j]['rationale'])
+                if dot_plans is not None:
+                    metrics.update(dot_candidate_name=dot_plans[j]['name'],dot_rationale=dot_plans[j]['rationale'])
+                    if "warm_start_change" in dot_plans[j]:
+                        metrics["warm_start_change"]=dot_plans[j]["warm_start_change"]
                 candidates.append(metrics)
             except (RuntimeError,ValueError) as exc:issues.append('candidate %d: %s'%(j+1,exc))
         if m['missing']:issues.append('unverified connector/structure type '+', '.join(m['missing']))

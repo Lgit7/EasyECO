@@ -131,7 +131,7 @@ def audit_schema(payload):
 class FullSkillDot:
     def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
                  effective_policy_sha256=None,precision_cam_scope_sha256=None,
-                 inherited_import_changes_diagnostic_sha256=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_current_preflight_sha256=None):
+                 inherited_import_changes_diagnostic_sha256=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_current_preflight_sha256=None,prior_agent_round=None,prior_agent_rejected_cam_path=None,prior_agent_rejected_cam_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
@@ -157,7 +157,8 @@ class FullSkillDot:
             from prior_agent_candidate import load
             self.prior_agent_seed=load(prior_agent_candidate,prior_agent_manifest_sha256,index,original,scope,
                 current_preflight_path=Path(run_dir)/"stages"/"00-preflight"/"stage-result.json",
-                current_preflight_sha256=prior_agent_current_preflight_sha256)
+                current_preflight_sha256=prior_agent_current_preflight_sha256,round_number=prior_agent_round,
+                rejected_cam_path=prior_agent_rejected_cam_path,rejected_cam_sha256=prior_agent_rejected_cam_sha256)
             scope["prior_agent_candidate_sha256"]=bridge._digest(self.prior_agent_seed)
         self.receipts=[]
         self.layout_plans=[]
@@ -247,7 +248,9 @@ class FullSkillDot:
             from prior_agent_candidate import assert_current
             assert_current(seed,payload)
             payload["prior_agent_candidate"]=seed
-            payload["warm_start_objective"]="Use the previous AI-selected placement and measured rejection only as a baseline. Independently propose three material alternatives, changing implicated movable components. Keep fixed features unchanged. Do not replay a response. Meet design budgets, not the relaxed screen."
+            payload["warm_start_objective"]="Use the previous AI-selected placement and measured rejection only as a baseline. Independently propose three material alternatives. Change problematic endpoints or actual surrounding pad/obstacle geometry to create better routing opportunities. Keeping endpoints in place is allowed for an explicit obstacle-routing hypothesis, never accepted as improvement without independent actual layout and routing assessment. Keep fixed features unchanged. Do not replay a response. Meet design budgets, not the relaxed screen."
+            if "prior_actual_route_and_rejection" in seed:
+                payload["warm_start_objective"]+=" The prior actual route and independent rejected CAM observations are measurements only; compare nominal budgets and prioritize return coverage, compact banks, and real rejection blockers. Never copy prior track paths, reuse audit status, or treat geometry/identity HOLD as passed."
         if self.prior_round is not None:
             payload["previous_rejected_round"]=self.prior_round
         result,receipt=self.request("plan",payload,layout_schema(payload),
@@ -259,7 +262,8 @@ class FullSkillDot:
         if seed is not None:
             from prior_agent_candidate import require_change
             require(receipt["job_id"]!=seed["previous_job_id"] and receipt["result_sha256"]!=seed["old_plan_result_sha256"],"Prior response is not a new design")
-            require_change(seed,plans)
+            for plan,change in zip(plans,require_change(seed,plans,payload)):
+                plan["warm_start_change"]=change
         self.layout_plans.append(receipt)
         self.last_plan=dict(result=result,receipt=receipt)
         return plans,receipt
@@ -288,7 +292,7 @@ class FullSkillDot:
         require(len(selected)==1 and selected[0]["pcb_sha256"]==route["pcb_sha256"],
                 "Selected layout PCB differs from actual routing input")
         layout_facts=[{k:c[k] for k in ("pcb_sha256","issues","positions","frame","hpwl_mm",
-                       "power_quality","power_bank_preflight","trial_orders","dot_candidate_name") if k in c}
+                       "power_quality","power_bank_preflight","trial_orders","dot_candidate_name","warm_start_change") if k in c}
                       for c in evidence["candidates"]]
         payload=dict(route_geometry=route,layout_report_sha256=layout["report_sha256"],
                      layout_plan_receipt=evidence["dot_plan_receipt"],layout_trials=layout_facts,
