@@ -131,7 +131,7 @@ def audit_schema(payload):
 class FullSkillDot:
     def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
                  effective_policy_sha256=None,precision_cam_scope_sha256=None,
-                 inherited_import_changes_diagnostic_sha256=None):
+                 inherited_import_changes_diagnostic_sha256=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_current_preflight_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
@@ -152,6 +152,13 @@ class FullSkillDot:
             from full_route_intent import hex_sha
             require(hex_sha(inherited_import_changes_diagnostic_sha256),"Invalid inherited diagnostic scope digest")
             scope["inherited_import_changes_diagnostic_sha256"]=inherited_import_changes_diagnostic_sha256
+        self.prior_agent_seed=None
+        if prior_agent_candidate is not None or prior_agent_manifest_sha256 is not None:
+            from prior_agent_candidate import load
+            self.prior_agent_seed=load(prior_agent_candidate,prior_agent_manifest_sha256,index,original,scope,
+                current_preflight_path=Path(run_dir)/"stages"/"00-preflight"/"stage-result.json",
+                current_preflight_sha256=prior_agent_current_preflight_sha256)
+            scope["prior_agent_candidate_sha256"]=bridge._digest(self.prior_agent_seed)
         self.receipts=[]
         self.layout_plans=[]
         self.last_plan=None
@@ -235,6 +242,12 @@ class FullSkillDot:
         require(payload["layout_binding_sha256"]==bridge._digest(facts),"Layout input changed during payload construction")
         if len(rules.get("power_copper_plan",[]))>1:
             payload["multi_rail_objective"]="Plan distinct nonoverlapping compact anchor banks for each independent rail on its actual layer. Align same-net terminals along a short corridor; leave a separate route for every other power group. A thin span corridor or ordinary trace is not a compact bank. Protect hot loops and all hard rules. Use measured prior rejection geometry when present."
+        seed=getattr(self,"prior_agent_seed",None)
+        if seed is not None:
+            from prior_agent_candidate import assert_current
+            assert_current(seed,payload)
+            payload["prior_agent_candidate"]=seed
+            payload["warm_start_objective"]="Use the previous AI-selected placement and measured rejection only as a baseline. Independently propose three material alternatives, changing implicated movable components. Keep fixed features unchanged. Do not replay a response. Meet design budgets, not the relaxed screen."
         if self.prior_round is not None:
             payload["previous_rejected_round"]=self.prior_round
         result,receipt=self.request("plan",payload,layout_schema(payload),
@@ -243,6 +256,10 @@ class FullSkillDot:
             "They will be saved and evaluated unchanged (no local replacement). Fixed poses are not movable. "
             "Do not copy manual/reference coordinates. Revise actual rejected AI geometry using its measured feedback. Center all required groups within permitted frames.")
         plans=validate_layout(payload,result)
+        if seed is not None:
+            from prior_agent_candidate import require_change
+            require(receipt["job_id"]!=seed["previous_job_id"] and receipt["result_sha256"]!=seed["old_plan_result_sha256"],"Prior response is not a new design")
+            require_change(seed,plans)
         self.layout_plans.append(receipt)
         self.last_plan=dict(result=result,receipt=receipt)
         return plans,receipt

@@ -658,7 +658,7 @@ def material_improvement(rank, previous):
     return previous[-1]-rank[-1]>=max(.1,abs(previous[-1])*.005)
 
 def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None,dot_full_minutes=None,
-            diagnostic_inherited_import_changes=None):
+            diagnostic_inherited_import_changes=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None):
     index, source_files, _, _=inspect_project(index)
     original=Path(original_source or index).resolve(strict=True)
     run_dir=Path(run_dir).resolve(strict=True)
@@ -679,6 +679,13 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     manifest_path=run_dir/"skill-flow.json"
     must(not manifest_path.exists() and not (run_dir/"stages").exists(),"任务目录已有流程，不能复用旧报告")
     dot_requested=dot_full_minutes is not None
+    warm=prior_agent_candidate is not None or prior_agent_manifest_sha256 is not None
+    if warm:
+        from full_route_intent import hex_sha
+        must(dot_requested and prior_agent_candidate is not None and hex_sha(prior_agent_manifest_sha256),
+             "Verified prior Agent placement requires explicit full Dot, terminal manifest, and independent terminal SHA256")
+        from prior_agent_candidate import check_pin
+        check_pin(prior_agent_candidate,prior_agent_manifest_sha256)
     if dot_requested:
         from dot_flow_runtime import UNTIL_MINUTES
         must(type(dot_full_minutes) is int and dot_full_minutes in UNTIL_MINUTES,"Full-Skill Dot requires explicit authorized duration")
@@ -688,6 +695,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     known_refs=set(source_parts)
     known_nets={n for o in source_parts.values() for n in o["pins"].values() if n}
     source_bom=inventory(index)
+    if warm:
+        must(not any(policy.get(k) for k in ("layout_benchmark","prefer_verified_benchmark","preserve_layout")),
+             "Verified prior Agent placement cannot be combined with layout replacement")
     policy_original=dict(policy)
     (run_dir/"stages").mkdir()
     data=dict(protocol="easyeco-skill-flow-v1",session_id=uuid.uuid4().hex,created_utc=now(),
@@ -851,6 +861,10 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 scope_width["effective_policy_sha256"]=effective
             if inherited_diagnostic is not None:
                 scope_width["inherited_import_changes_diagnostic_sha256"]=digest(inherited_diagnostic)
+            if warm:
+                scope_width.update(prior_agent_candidate=prior_agent_candidate,
+                                   prior_agent_manifest_sha256=prior_agent_manifest_sha256,
+                                   prior_agent_current_preflight_sha256=preflight["report_sha256"])
             dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,precision_cam_scope_sha256=precision_scope['scope_sha256'],**scope_width)
             data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
                                         origin="explicit_full_skill_dot",manufacturing_approval=False)
@@ -1296,13 +1310,16 @@ def main():
     p.add_argument("--original-source",type=Path)
     p.add_argument("--route-api-config-sha256",help="explicitly authorized API profile fingerprint; only route stage receives authorization")
     p.add_argument("--dot-full-minutes",type=int,choices=(-1,30,60,120),help="explicit full Skill current-Dot handoff; -1 until accepted or genuine blocker")
+    p.add_argument("--prior-agent-candidate",type=Path,help="Explicit closed prior Dot workflow.json for a new independent plan (not a PCB or response)")
+    p.add_argument("--prior-agent-manifest-sha256",help="Independently known SHA256 of that terminal workflow.json")
     p.add_argument("--diagnostic",action="store_true",help="only collect downstream evidence when safe; never pass/release")
     p.add_argument("--diagnostic-inherited-import-changes",type=Path,
         help="diagnostic ONLY with a separate exact original native project, two fresh native captures; never release")
     args=p.parse_args()
     try:
         result=execute(args.index,args.run_dir,args.policy,args.original_source,diagnostic=args.diagnostic,route_api_config_sha256=args.route_api_config_sha256,dot_full_minutes=args.dot_full_minutes,
-                       diagnostic_inherited_import_changes=args.diagnostic_inherited_import_changes)
+                       diagnostic_inherited_import_changes=args.diagnostic_inherited_import_changes,
+                       prior_agent_candidate=args.prior_agent_candidate,prior_agent_manifest_sha256=args.prior_agent_manifest_sha256)
     except Exception as e:
         result=dict(state="blocked",issues=[str(e)],release_ready=False,published=False,error=str(e))
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))

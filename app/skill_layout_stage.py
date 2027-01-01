@@ -1030,6 +1030,8 @@ def run(index:Path,context:dict):
         best=min(candidates,key=lambda c:(len(c['issues']),len(c['power_quality']['mandatory_failures']),sum(p['status']!='geometry_trial' for p in c['trial_paths']),pin_rank(c)[:2],joint_bank_rank(c.get('power_bank_preflight',{})),pin_rank(c)[2:],c['power_quality']['weighted_pair_mm'],c.get('power_bank_preflight',{}).get('unresolved_count',0),c.get('power_bank_preflight',{}).get('conflicts_count',0),c.get('multichannel_layout',{}).get('penalty_mm',0.),c.get('power_bank_preflight',{}).get('cost_mm',0.),c['study_cost'],c['hpwl_mm'])) if candidates else None
         benchmark=None
         benchmark_index=context.get('layout_benchmark') or (index if policy.get('preserve_layout') is True and m['frame'] else None)
+        if dot_plans is not None and benchmark_index:
+            raise ValueError("Fresh Dot layout cannot be replaced by a preserved/benchmark project")
         if benchmark_index and best:
             benchmark_index=Path(benchmark_index).resolve()
             bm=model(benchmark_index,context)
@@ -1054,7 +1056,7 @@ def run(index:Path,context:dict):
                     # Preserve unresolved evidence; selecting an existing candidate is not an approval.
                     candidates.append(best) # selected retained benchmark remains in candidate evidence
                 else:issues.append('existing benchmark is better; preserve it, automatic re-layout not recommended')
-        if best and policy.get('route_engine')=='local' and native_bound and not m['missing'] and not m['reference']['blocked'] and not benchmark_index:
+        if dot_plans is None and best and policy.get('route_engine')=='local' and native_bound and not m['missing'] and not m['reference']['blocked'] and not benchmark_index:
             from local_planner import compare
             def feedback(c):
                 # Use actual failed branches first, then the longest routed chains.
