@@ -48,6 +48,8 @@ def board_model(index,domain_policy=None):
         raise ValueError('only unrouted candidate accepted; protected existing copper must not be erased')
     parts=read(pcb)['parts']; vis,libs=collect_visual(pcb,parts); g,_,_=skills()
     if vis['missing_footprints']: raise ValueError('missing footprint')
+    from mechanical_locator_geometry import envelopes as locator_envelopes
+    locators=locator_envelopes(idx,parts,vis,libs,raw_rows)
     from physical_pad_binding import bind_route_atoms
     repeated=bind_route_atoms(pcb,parts,vis)
     refs=[]
@@ -78,6 +80,8 @@ def board_model(index,domain_policy=None):
     bounds=tuple(spec['bounds_mil']);rounded=rounded_spec(raw_rows)
     if rounded and (mills or domain):raise ValueError('combined rounded outline/milling/electrical domain unsupported')
     statics,static_boxes=objects(raw_rows,bounds)
+    from mechanical_locator_geometry import boxes as locator_boxes
+    static_boxes.extend(locator_boxes(locators,bounds,rounded))
     frame_validate(mills,bounds)
     if domain:
         clear=float(domain_policy.get("clearance_mil",6))
@@ -90,7 +94,7 @@ def board_model(index,domain_policy=None):
     counts=collections.Counter(p['net'] for p in refs)
     nets=sorted(n for n,c in counts.items() if n and c>1 and n.upper() not in ('NC','N/C') and not n.startswith('NoNet'))
     ref=reference(idx,parts)
-    result=dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,milled_cutouts=mills,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
+    result=dict(idx=idx,pcb=pcb,parts=parts,files=files,refs=refs,bounds=bounds,static_mechanical=static_boxes,mechanical_locators=locators,milled_cutouts=mills,nets=nets,counts=counts,source_verified=ref['passed'],blocked=ref['blocked'],fallback=vis['device_fallback'])
     if rounded:result['rounded_outline']=rounded
     return result
 
@@ -127,7 +131,15 @@ def normalize_policy(raw, m):
             if kind=='keepout' and d.get('nets'):raise ValueError('net-specific keepout not supported; cannot silently ignore')
             rects.append(dict(d,kind=kind,layers=ls))
     from static_mechanical import route_keepouts
-    rects.extend(route_keepouts(m.get('static_mechanical',[])))
+    fixed=m.get('static_mechanical',[])
+    rects.extend(route_keepouts([q for q in fixed if q.get('kind')!='mechanical_locator']))
+    from mechanical_locator_geometry import route_obstacles
+    locator_masks=route_obstacles(fixed,p['clearance_mil'])
+    for item in locator_masks:
+        region=box(*item['rect_mm'])
+        if any(box(*(v*MM for v in r['bbox'])).intersects(region) for r in m['refs']):
+            raise ValueError('actual electrical pad enters fixed mechanical locator clearance '+item['label'])
+    rects.extend(locator_masks)
     if m.get('milled_cutouts'):
         from milled_layout import protected_boxes,validate_route_pads
         fixed=protected_boxes(m['milled_cutouts'],m['bounds'],p['mechanical_keepouts'],p['edge_mil']*MM)
@@ -141,7 +153,7 @@ def normalize_policy(raw, m):
         # mechanical atoms still must lie within real board material.
         if any(not box_inside(rounded,r['bbox'],p['edge_mil'] if r['net'] else 0.) for r in m['refs']):
             raise ValueError('actual electrical pad or mechanical hole crosses rounded board edge')
-        if any(not box_inside(rounded,q['box']) for q in m.get('static_mechanical',[])):
+        if any(not box_inside(rounded,q['box']) for q in m.get('static_mechanical',[]) if q.get('kind')!='mechanical_locator'):
             raise ValueError('fixed mechanical keepout crosses rounded board edge')
         rects.extend(corner_keepouts(rounded,p['edge_mil']*MM))
     p['rectangles']=rects
@@ -383,7 +395,8 @@ def metrics(m,p,tracks,vias,selected):
         for r in p['rectangles']:
             if lid not in r['layers']:continue
             region=box(*r['rect_mm'])
-            if r['kind']=='keepout' and shape.intersects(region):bad_regions.append(dict(net=t['net'],kind='track',region=r))
+            hit=(line(t).distance(region)<=t['w']/2+1e-9 if r.get('label','').startswith('mechanical-locator:') else shape.intersects(region))
+            if r['kind']=='keepout' and hit:bad_regions.append(dict(net=t['net'],kind='track',region=r))
             if r['kind']=='allowed_zone' and t['net'] in r['nets'] and not region.buffer(0.00001).covers(shape):bad_regions.append(dict(net=t['net'],kind='track',region=r))
     for v in vias:
         if set(p['net_layers'].get(v['net'],[1,2]))!={1,2}:bad_layers.append(v)
@@ -393,7 +406,8 @@ def metrics(m,p,tracks,vias,selected):
         elif not board_edge.buffer(.00001).covers(shape):bad_edges.append(dict(net=v['net'],kind='via'))
         for r in p['rectangles']:
             region=box(*r['rect_mm'])
-            if r['kind']=='keepout' and shape.intersects(region):bad_regions.append(dict(net=v['net'],kind='via',region=r))
+            hit=(Point(v['x'],v['y']).distance(region)<=v['pad']/2+1e-9 if r.get('label','').startswith('mechanical-locator:') else shape.intersects(region))
+            if r['kind']=='keepout' and hit:bad_regions.append(dict(net=v['net'],kind='via',region=r))
             if r['kind']=='allowed_zone' and v['net'] in r['nets'] and not region.buffer(.00001).covers(shape):bad_regions.append(dict(net=v['net'],kind='via',region=r))
     terminal_hits=[];rangles=list(corners(tracks,vias,pads,terminal_hits));chain=[]
     for pair in p['critical_pairs']:

@@ -32,6 +32,11 @@ def engine(text):
         return (root/"result.ses").read_text("utf8")
 
 def solve(doc,args,bounds,refs,whole,warnings):
+    # The legacy solver has no source-bound zero-pin NPTH obstacle model.
+    # Do not route such projects through this bypass of the standard flow.
+    from native import read
+    if any(not p['pins'] for p in read(doc.path)['parts'].values()):
+        raise ValueError('zero-pin components require verified standard Skill routing')
     root=Path(__file__).resolve().parent.parent/"skills"/"pcb/scripts/routing"
     sys.path.insert(0,str(root))
     import dsn_rewrite,ses_import,route_accept

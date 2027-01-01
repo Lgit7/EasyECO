@@ -52,6 +52,12 @@ def component_keepouts(model,positions,rules):
 
 def bank_constraints(model,positions,rules,plan):
     out=component_keepouts(model,positions,rules)
+    # Prospective power bank geometry must also respect independent physical
+    # locator masks on both layers, without inventing a copper pad.
+    from mechanical_locator_geometry import route_obstacles
+    for q in route_obstacles(model.get('static_mechanical',[]),float(rules.get('clearance_mil',6))):
+        for layer in q['layers']:
+            out.append(dict(layer=layer,flags=['POUR','FILL','TRACK','VIA'],bounds_mm=q['rect_mm']))
     # Both actual GND creation and power_specs clip POUR geometry with these
     # layer-specific exclusions. They are NOT signal/track routing barriers.
     if plan:

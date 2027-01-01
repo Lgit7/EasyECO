@@ -65,6 +65,9 @@ def model(index,context):
     pcb=get_board(index);doc=Document(pcb,'PCB');parts=read(pcb)['parts']
     visual,libs=collect_visual(pcb,parts)
     if visual['missing_footprints']: raise ValueError('missing physical footprints '+str(visual['missing_footprints']))
+    from mechanical_locator_geometry import envelopes as locator_envelopes
+    raw_rows=[(t,i,o) for _,t,i,o in doc.rows]
+    locators=locator_envelopes(index,parts,visual,libs,raw_rows)
     ref=reference(index,parts);rules=context.get('rules',{});policy=context.get('policy',{})
     known={n for p in parts.values() for n in p['pins'].values() if netvalid(n) and n not in ref['blocked']}
     ground=[n for n in policy.get('ground',[]) if n in known]
@@ -113,6 +116,17 @@ def model(index,context):
         except ValueError: fixed[r]=(p['x'],p['y'],p['angle'] or 0);c={}
         if c.get('groupId') or any(t=='ATTR' and o and o.get('parentId')==cid and o.get('locked') for _,t,_,o in doc.rows):fixed[r]=(p['x'],p['y'],p['angle'] or 0)
         fp=visual['footprint_bindings'][r]
+        if r in locators:
+            if r in rules.get('connectors',{}):raise ValueError('mechanical locator cannot also be a connector '+r)
+            # The part exists as a fixed, independently proven NPTH body,
+            # not a connector or an electrical endpoint.
+            fixed[r]=(p['x'],p['y'],p['angle'] or 0)
+            hole=locators[r]
+            a=p['angle'] or 0
+            b=shift(hole['box'],-p['x'],-p['y'])
+            orientations[r]={a:dict(box=b,padbox=None,pads=[],stitch_drill_boxes=[],
+                 stitch_holes_supported=False,mechanical_locator=True)}
+            continue
         rule=rules.get('connectors',{}).get(r)
         if rule:
             if rule.get('footprint')!=fp or not rule.get('evidence') or rule.get('kind') not in ('side','vertical'):
@@ -177,6 +191,8 @@ def model(index,context):
         from rounded_outline import box_inside
         if any(not box_inside(rounded,v['box']) for v in static_boxes):
             raise ValueError('fixed mechanical keepout crosses actual rounded board')
+    from mechanical_locator_geometry import boxes as locator_boxes
+    static_boxes.extend(locator_boxes(locators,frame,rounded))
     if mills:
         static.update(fixed_mills)
         static_boxes=[*static_boxes,*protected_boxes(mills,frame,policy.get('mechanical_keepouts',[]),rules.get('edge_mm',3))]
@@ -190,7 +206,7 @@ def model(index,context):
     if any(geometry(t,o) and (t!='POURED' or hasp) and (t,i) not in static for _,t,i,o in doc.rows):
         raise ValueError('existing active copper/regions protected: this global placement tool will not move them')
     m=dict(index=index,pcb=pcb,parts=parts,o=orientations,groups=groups,owner=owner,peers=peers,known=known,
-                ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links,static_mechanical=static_boxes)
+                ground=ground,supply=supply,ports=ports,missing=missing,fixed=fixed,frame=frame,reference=ref,visual=visual,links=links,static_mechanical=static_boxes,mechanical_locators=locators)
     if rounded:
         from rounded_outline import fixed_marker_radius
         markers={}
@@ -242,7 +258,7 @@ def model(index,context):
 
 def realised(m,r,pos):
     x,y,a=pos;o=m['o'][r][a]
-    return shift(o['box'],x,y),shift(o['padbox'],x,y),[dict(p,xy=(p['xy'][0]+x,p['xy'][1]+y),box=shift(p['box'],x,y)) for p in o['pads']]
+    return shift(o['box'],x,y),shift(o['padbox'],x,y) if o['padbox'] is not None else None,[dict(p,xy=(p['xy'][0]+x,p['xy'][1]+y),box=shift(p['box'],x,y)) for p in o['pads']]
 def side_opening(m,r,pos,frame,edge):
     rule=m['ports'].get(r,{})
     if rule.get('kind')!='side': return None
@@ -665,14 +681,21 @@ def power_bank_prior(m,frame,pos,pads,rules,pairs,quick=False):
 def assess(m,frame,pos,pairs,rules):
     bb={};pads=[];mechanical={};issues=[];edge=rules.get('edge_mm',3)/MM;spacing=rules.get('assembly_gap_mm',1.0)/MM
     marker_checks={}
+    for r in m.get('mechanical_locators',{}):
+        if r not in pos:raise ValueError('missing fixed mechanical locator '+r)
+    if m.get('mechanical_locators') and tuple(frame)!=tuple(m['frame']):raise ValueError('fixed mechanical locator frame changed')
     for r,p in pos.items():
         b,pb,pp=realised(m,r,p);bb[r]=b;pads.extend(pp)
-        if m.get("domain_layout"):
+        if m.get("domain_layout") and r not in m.get('mechanical_locators',{}):
             from domain_layout import legal as domain_legal
             if not domain_legal(m["domain_layout"],m["o"][r][p[2]],p,m["domain_clear_mil"]):
                 issues.append("actual pad crosses explicit domain "+r)
         mech=side_opening(m,r,p,frame,edge)
         if mech:mechanical[r]=mech
+        elif r in m.get('mechanical_locators',{}):
+            # Board containment was established from the actual radial body,
+            # not the square corners of its conservative routing obstacle.
+            if tuple(p)!=tuple(m['fixed'][r]):issues.append('fixed mechanical locator moved '+r)
         elif r in m.get('rounded_fixed_markers',{}):
             from rounded_outline import point_inside
             marker=m['rounded_fixed_markers'][r]
@@ -680,7 +703,7 @@ def assess(m,frame,pos,pairs,rules):
             marker_checks[r]=dict(marker,inside_physical_rounded_outline=inside_marker)
             if not inside_marker:issues.append('actual fixed circular marker crosses rounded edge '+r)
         elif not board_inside(m,b,frame,edge):issues.append('edge/body '+r)
-        if m.get('rounded_outline') and not board_inside(m,pb,frame,edge if not mech else m['ports'][r].get('pad_edge_mil',edge)):
+        if pb is not None and m.get('rounded_outline') and not board_inside(m,pb,frame,edge if not mech else m['ports'][r].get('pad_edge_mil',edge)):
             issues.append('actual rounded edge/pad '+r)
         if m['ports'].get(r,{}).get('kind')=='side' and not mech:issues.append('connector opening '+r)
         rule=m['ports'].get(r,{})
@@ -695,7 +718,13 @@ def assess(m,frame,pos,pairs,rules):
         for e in m.get('assembly_envelopes',()):
             if not external_clear(b,r,e,spacing):issues.append('external assembly body clearance '+r+' '+e['id'])
         for h in m.get('static_mechanical',[]):
+            if h.get('owner_ref')==r:continue
             if gap(b,tuple(h['box']))<spacing-1e-6:issues.append('fixed '+h.get('kind','NPTH')+' mechanical clearance '+r+' '+h['id'])
+            if h.get('kind')=='mechanical_locator':
+                from mechanical_locator_geometry import expanded_box
+                protected=expanded_box(h,float(rules.get('clearance_mil',6)))
+                if any(p['ref']==r and gap(p['box'],protected)<1e-8 for p in pads):
+                    issues.append('electrical pad crosses verified locator clearance '+r+' '+h['id'])
     for r,q in itertools.combinations(bb,2):
         if gap(bb[r],bb[q])<spacing-1e-6:issues.append('assembly gap '+r+' '+q)
     for r,v in mechanical.items():
@@ -740,8 +769,18 @@ def assess(m,frame,pos,pairs,rules):
     track_keepouts=layer_keepouts(m,pos,rules)
     if m.get("domain_layout"):
         for layer in (1,2):track_keepouts[layer]=[ *track_keepouts.get(layer,[]), *m["domain_layout"]["barriers"] ]
+    # The probe itself expands ordinary obstacles by route clearance and
+    # half width. Supplement that with the native SAFE lower bound at NPTH.
+    from mechanical_locator_geometry import clearance_mil
+    clear=float(rules.get('clearance_mil',6));static=[]
+    for h in m.get('static_mechanical',[]):
+        b=h['box']
+        if h.get('kind')=='mechanical_locator':
+            add=clearance_mil(h,clear)-clear
+            b=(b[0]-add,b[1]-add,b[2]+add,b[3]+add)
+        static.append(b)
     def try_order(order):
-        return probe(pads,frame,order,float(rules.get('width_mil',6)),float(rules.get('clearance_mil',6)),[v['corridor'] for v in mechanical.values()]+[v['box'] for v in m.get('static_mechanical',[])],widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts,rounded_outline=m.get('rounded_outline'))
+        return probe(pads,frame,order,float(rules.get('width_mil',6)),clear,[v['corridor'] for v in mechanical.values()]+static,widths=rules.get('widths',{}),net_layers=rules.get('net_layers'),route_layers=rules.get('route_layers'),layer_keepouts=track_keepouts,rounded_outline=m.get('rounded_outline'))
     paths=try_order(pairs) if not issues else []
     trials=[paths]
     if paths and any(p['status']!='geometry_trial' for p in paths):
@@ -805,6 +844,9 @@ def save_candidate(m,pos,frame,out):
     from schematic_plan import add_frame
     from native import read
     from output_paths import copy_project
+    for r in m.get('mechanical_locators',{}):
+        if r not in pos or tuple(pos[r])!=tuple(m['fixed'][r]):raise ValueError('mechanical locator candidate pose changed '+r)
+    if m.get('mechanical_locators') and tuple(frame)!=tuple(m['frame']):raise ValueError('fixed mechanical locator board frame changed')
     out.mkdir();copy_project(m['index'].parent,out/'Project',symlinks=False)
     index=out/'Project'/m['index'].name;pcb=get_board(index);doc=Document(pcb,'PCB')
     ids={}

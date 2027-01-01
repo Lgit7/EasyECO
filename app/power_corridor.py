@@ -86,7 +86,12 @@ def screen(pads,frame,pairs,rules,layered=None,common=()):
 def placement_screen(m,frame,pos,graph,rules):
     from skill_layout_stage import realised,side_opening
     pads=[p for r,z in pos.items() for p in realised(m,r,z)[2]]
-    common=[v['box'] for v in m.get('static_mechanical',[])]
+    from mechanical_locator_geometry import clearance_mil
+    clear=float(rules.get('clearance_mil',6));common=[]
+    for v in m.get('static_mechanical',[]):
+        a,b,c,d=v['box']
+        add=clearance_mil(v,clear)-clear if v.get('kind')=='mechanical_locator' else 0.
+        common.append((a-add,b-add,c+add,d+add))
     for r,z in pos.items():
         hit=side_opening(m,r,z,frame,float(rules.get('edge_mm',3))/MM)
         if hit:common.append(hit['corridor'])

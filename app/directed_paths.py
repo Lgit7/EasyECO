@@ -125,6 +125,7 @@ def dot_route_payload(model,policy):
         coordinate_frame="absolute native PCB mm; y up; layer 1 top, 2 bottom; bend exit layer inserts 24/12 mil plated via",
         bounds_mm=[v*MM for v in model["bounds"]],target_nets=targets,
         pads=pads,rules={k:v for k,v in policy.items() if k!="route_paths"},
+        **({"mechanical_locators":model["mechanical_locators"]} if model.get("mechanical_locators") else {}),
         **({"physical_rounded_outline":model["rounded_outline"]} if model.get("rounded_outline") else {})))
     facts["route_geometry_sha256"]=bridge._digest(facts)
     require(binding(index)==files and hashlib.sha256(pcb.read_bytes()).hexdigest()==pcb_sha,

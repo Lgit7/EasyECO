@@ -49,7 +49,8 @@ def layout_payload(index,m,frames,pairs,rules,feedback):
                                orientations=options,
                                fixed_pose=m["fixed"].get(ref),
                                connector=m["ports"].get(ref),
-                               function_group=m["owner"].get(ref)))
+                               function_group=m["owner"].get(ref),
+                               **({"mechanical_locator":m["mechanical_locators"][ref]} if ref in m.get("mechanical_locators",{}) else {})))
     files=binding(index)
     prior={}
     if m.get("reference_profile"):
