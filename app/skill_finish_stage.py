@@ -53,9 +53,12 @@ def inventory(board,root):
         live=rows(board); data=read(board); parts=data['parts']; visual,padlib=collect_visual(board,parts)
         layers={int(json.loads(k)[1]) for k,r in live['LAYER'].items() if r.get('use') is True and r.get('layerType') in ('TOP','BOTTOM','SIGNAL','PLANE','POWER')}
         if not layers: raise ValueError('missing conductor stack')
+        from finish_native_compat import mechanical,pad_kind
+        mechanics=mechanical(board,parts)
         objects=[]; omitted=[]
         # Actual saved net and actual footprint resolution; every pad checked.
         for ref,c in parts.items():
+            if ref in mechanics:continue
             f=c['footprint']; lib=padlib.get(f)
             if not lib:
                 f=visual.get('footprint_bindings',{}).get(ref,f); lib=padlib.get(f)
@@ -63,11 +66,12 @@ def inventory(board,root):
                 omitted.append(['pad_library',ref]); continue
             part=dict(x=c['x'],y=c['y'],angle=c['angle'],layerId=c['layerId'])
             for ident,p in lib.items():
-                pin=str(p['num']); net=c['pins'].get(pin,''); kind='PTH' if p.get('hole') else 'SMD'
+                pin=str(p['num']); net=c['pins'].get(pin,'')
                 if not net: continue
                 try:
+                    kind,ls=pad_kind(p,c['layerId'],layers)
                     g,_=padgeom(p); g=transform(g,part)
-                    objects.append((kind,ref+'.'+pin,net,layers if kind=='PTH' else {c['layerId']},g))
+                    objects.append((kind,ref+'.'+pin,net,ls,g))
                 except Exception as e: omitted.append([ref,pin,str(e)])
         for vid,v in live['VIA'].items():
             try:
@@ -107,11 +111,11 @@ def inventory(board,root):
                 vid,vw,vl,vn,vg,vxy=tracks[k]
                 if not (vl==l and vn==n and vw>w+.0001) or (tid,vid) in seen_width:continue
                 p=min(xy,key=lambda p:Point(*p).distance(vg));seen_width.add((tid,vid));candidates.append(dict(kind='width',target=vid,track=tid,net=n,layer=l,end_mm=p,track_width_mm=w,wide_mm=vw,contact='edge_or_T',decision='unreviewed'))
-        return dict(candidates=candidates,counts=dict(Counter(c['kind'] for c in candidates)),pad_reference_objects=sum(o[0]!='via' for o in objects),omitted=omitted,scope='native_geometry_screen_only_no_authoritative_pad_map_or_disposition')
+        return dict(excluded_verified_pinless_locators={r:q['uid'] for r,q in mechanics.items()},candidates=candidates,counts=dict(Counter(c['kind'] for c in candidates)),pad_reference_objects=sum(o[0]!='via' for o in objects),omitted=omitted,scope='native_geometry_screen_only_no_authoritative_pad_map_or_disposition')
     finally:sys.path.remove(str(root/'scripts'))
 
 
-def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
+def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=False):
     """One bounded real Designator-only pass on separate copy.
 
     Conservative Qt text/body envelopes; optional actual same-revision mask
@@ -132,15 +136,13 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
     os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
     app=QApplication.instance() or QApplication([])
     b=read(board);parts=b['parts'];v,_=collect_visual(board,parts)
-    rects=[q['path'] for t,k,q in records(board,'PCB') if t=='POLY' and q.get('layerId')==11 and q.get('polyType')=='BOARD_OUTLINE']
-    if len(rects)!=1 or rects[0][0]!='R' or rects[0][5]!=0 or rects[0][6]!=0:raise ValueError('unsupported PCB outline for silk placement')
-    _,x,y,w,h,*_=rects[0];bounds=box(x,-y,x+w,-y+h)
-    from milled_cutout import native_cutouts
-    if native_cutouts(list(records(board,'PCB'))):
-        from skill_copper_stage import region_model
-        _,effective=region_model(board)
-        # Qt text paths use y-flipped native mil; preserve actual circular void.
-        bounds=affinity.scale(effective,1/.0254,-1/.0254,origin=(0,0))
+    from finish_native_compat import mechanical,designator_scope,physical_silk_bounds
+    if cam is not None:
+        from skill_finish_exec import capture_binding
+        capture_binding(index,cam,proof)
+    rows=list(records(board,'PCB'))
+    mechanics=mechanical(board,parts);hidden,fixed_mechanical_attrs=designator_scope(rows,mechanics)
+    bounds=physical_silk_bounds(board,cam)
     def qbox(r,pad=0):return box(r.left()-pad,r.top()-pad,r.right()+pad,r.bottom()+pad)
     envelopes={};obstacles=defaultdict(list)
     for ref,c in parts.items():
@@ -158,6 +160,12 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
                 if not r.isEmpty():shapes.append(qbox(r,3))
         if not shapes:raise ValueError('empty layout envelope '+ref)
         e=union_all(shapes).envelope;envelopes[ref]=e;obstacles[side].append(e)
+        if ref in mechanics:
+            m=mechanics[ref];cx,cy=m['center_mil'];radius=m['diameter_mil']/2
+            # Both faces must avoid a through mechanical hole, including where
+            # an exported solder-mask has no corresponding artwork. The square
+            # conservatively encloses the entire physical drill circle.
+            for lid in (3,4):obstacles[lid].append(box(cx-radius,-cy-radius,cx+radius,-cy+radius))
     # Exact current mask, if same-run native capture was obtained. Only used
     # as a placement obstacle; all outputs remain provisional until fresh CAM.
     if cam:
@@ -181,9 +189,10 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
         return qbox(r,t.get('stroke_width',0)/2+2)
     attr_records={i:o for typ,i,o in records(board,'PCB') if typ=='ATTR'}
     labels=[t for t in v['texts'] if t.get('source_type')=='ATTR' and t.get('key')=='Designator' and t.get('ref') in envelopes and t['layer'] in (3,4)]
-    if len(labels)!=len(parts) or len({t['ref'] for t in labels})!=len(parts):raise ValueError('incomplete visible designator coverage')
+    refs=[t['ref'] for t in labels]
+    if len(refs)!=len(set(refs)) or set(refs)!=set(parts)-hidden:raise ValueError('incomplete visible designator coverage')
     fixed=defaultdict(list)
-    locked={t['id'] for t in labels if attr_records.get(t['id'],{}).get('locked')}
+    locked=fixed_mechanical_attrs | {t['id'] for t in labels if attr_records.get(t['id'],{}).get('locked')}
     for t in v['texts']:
         if (t not in labels or t['id'] in locked) and t.get('layer') in (3,4):fixed[t['layer']].append(text_geom(t))
     original={t['id']:text_geom(t) for t in labels};layout={s:union_all(obstacles[s]) for s in (3,4)}
@@ -191,8 +200,10 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
     # Hardest original label intersections first; prioritize proximity and
     # unambiguous reference ownership, not an arbitrary grid alignment.
     labels.sort(key=lambda t:(not original[t['id']].intersects(layout[t['layer']]),-len(t['text']),t['ref']))
+    pending={t['id']:t for t in labels if t['id'] not in locked}
     for t in labels:
-        side=t['layer'];ref=t['ref'];own=envelopes[ref];a,bx,c,d=own.bounds;orig=original[t['id']];cx=(a+c)/2;cy=(bx+d)/2;others=fixed[side]+placed[side]
+        pending.pop(t['id'],None)
+        side=t['layer'];ref=t['ref'];own=envelopes[ref];a,bx,c,d=own.bounds;orig=original[t['id']];cx=(a+c)/2;cy=(bx+d)/2;others=fixed[side]+placed[side]+[original[k] for k,q in pending.items() if q['layer']==side]
         if t['id'] in locked:
             audit.append(dict(ref=ref,unresolved='locked native designator; independent review required'));continue
         best=None
@@ -206,6 +217,11 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
             temp=dict(t,x=0,y=0,angle=angle);shape=text_geom(temp);aa,bb,cc,dd=shape.bounds;tw=cc-aa;th=dd-bb
             centers=[]
             for gap in (6,10,16,24,36,50,70):
+                # Also approach the four corners of the owner's envelope;
+                # cardinal-only search misses legal nearby 45-degree label slots.
+                for dx in (-1,1):
+                    for dy in (-1,1):
+                        centers.append(((a if dx<0 else c)+dx*(gap+tw/2),(bx if dy<0 else d)+dy*(gap+th/2)))
                 for frac in (0,.25,.5,.75,1):
                     centers.extend([(a+(c-a)*frac,bx-gap-th/2),(a+(c-a)*frac,d+gap+th/2),(a-gap-tw/2,bx+(d-bx)*frac),(c+gap+tw/2,bx+(d-bx)*frac)])
             if angle==t['angle']:centers.append((orig.centroid.x,orig.centroid.y))
@@ -222,7 +238,10 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
         _,xx,yy,ang,g,gap,mis=best
         # Never swap pad or device ownership. A failed label remains a review
         # candidate rather than being hidden or shrunk.
-        if best[0][0] and not best[0][1]<orig.intersection(layout[side]).area:xx,yy,ang,g,gap,mis=t['x'],t['y'],t['angle'],orig,0,True
+        if best[0][0]:
+            placed[side].append(orig);audit.append(dict(ref=ref,unresolved='no candidate without mask/body/ink envelope collision; unchanged'));continue
+        if mis:
+            placed[side].append(orig);audit.append(dict(ref=ref,unresolved='candidate nearer another body; original retained'));continue
         placed[side].append(g);changes[t['id']]=(round(xx,6),round(yy,6),ang)
         audit.append(dict(ref=ref,overlap_bbox_mil2=g.intersection(layout[side]).area,gap_mil=gap,ownership_ambiguous=mis))
     ownership=dict(mode='not_selected',reason='real native capture identity unavailable',ownership_verified=False,release_authorized=False)
@@ -246,6 +265,9 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None):
                                ownership_ambiguous=ref in ownership['unresolved'])
                     if ref in ownership['unresolved']:row['unresolved']='no clear-owner candidate; native placement retained'
     before=sum(g.intersects(layout[t['layer']]) for t in labels for g in [original[t['id']]])
+    if plan_only:
+        return dict(changes=changes,audit=audit,hidden_verified_mechanical=sorted(hidden),baseline_envelope_intersections=before,
+                    ownership_planning=ownership,scope='read-only proposal; no board or CAM change, no approval')
     if not changes:raise ValueError('no safe silk candidates')
     if stage==index.parent or index.parent in stage.parents:raise ValueError('silk stage inside source')
     dest=stage/('silk-candidate-'+uuid.uuid4().hex)/index.name;copy_project(index.parent,dest.parent)

@@ -90,19 +90,21 @@ def _target_objects(board,root):
     refs={b['value']:b['parentId'] for t,i,b in live if t=='ATTR' and b.get('key')=='Designator'}
     parts=data['parts'];visual,lib=collect_visual(board,parts)
     if visual['omitted'] or visual['missing_footprints']:raise ValueError('unresolved physical pad geometry')
+    from finish_native_compat import pad_kind,mechanical
+    mechanics=mechanical(board,parts)
     by=defaultdict(list);objects=[]
     for ref,c in parts.items():
+        if ref in mechanics:continue
         fp=visual['footprint_bindings'].get(ref,c['footprint'])
         if fp not in lib or ref not in refs:raise ValueError('missing pad geometry identity '+ref)
         for ident,p in lib[fp].items():
             num=str(p['num']);net=c['pins'].get(num,'')
             # Distinguish real PTH from mechanical unplated holes. Still
             # retain every pad as an obstacle even if it has no known net.
-            kind='PTH' if p.get('hole') else 'SMD'
+            kind,ls=pad_kind(p,c['layerId'],{1,2})
             supported=not p.get('specialPad') and abs(p.get('padOffsetX',0) or 0)<=.02 and abs(p.get('padOffsetY',0) or 0)<=.02
             if kind=='PTH':
                 supported=bool(supported and p.get('plated') in (True,1) and p['hole'].get('holeType')=='ROUND')
-            ls={1,2} if kind=='PTH' else {c['layerId']}
             try:
                 pg,ctr=padgeom(p);pg=transform(pg,c);ctr=transform(ctr,c)
                 # Shrink slightly for small source offset and polygon tessellation;
