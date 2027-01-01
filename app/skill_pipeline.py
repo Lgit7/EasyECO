@@ -659,7 +659,8 @@ def material_improvement(rank, previous):
 
 def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=False, route_api_config_sha256=None,dot_full_minutes=None,
             diagnostic_inherited_import_changes=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_round=None,
-            prior_agent_rejected_cam_path=None,prior_agent_rejected_cam_sha256=None):
+            prior_agent_rejected_cam_path=None,prior_agent_rejected_cam_sha256=None,prior_agent_finish_history_stage=None,
+            prior_agent_finish_history_stage_sha256=None,prior_agent_finish_history_qa=None,prior_agent_finish_history_qa_sha256=None):
     index, source_files, _, _=inspect_project(index)
     original=Path(original_source or index).resolve(strict=True)
     run_dir=Path(run_dir).resolve(strict=True)
@@ -680,7 +681,7 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
     manifest_path=run_dir/"skill-flow.json"
     must(not manifest_path.exists() and not (run_dir/"stages").exists(),"任务目录已有流程，不能复用旧报告")
     dot_requested=dot_full_minutes is not None
-    warm=any(x is not None for x in (prior_agent_candidate,prior_agent_manifest_sha256,prior_agent_round,prior_agent_rejected_cam_path,prior_agent_rejected_cam_sha256))
+    warm=any(x is not None for x in (prior_agent_candidate,prior_agent_manifest_sha256,prior_agent_round,prior_agent_rejected_cam_path,prior_agent_rejected_cam_sha256,prior_agent_finish_history_stage,prior_agent_finish_history_stage_sha256,prior_agent_finish_history_qa,prior_agent_finish_history_qa_sha256))
     if warm:
         from full_route_intent import hex_sha
         must(dot_requested and prior_agent_candidate is not None and hex_sha(prior_agent_manifest_sha256),
@@ -690,6 +691,10 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
         if prior_agent_rejected_cam_path is not None or prior_agent_rejected_cam_sha256 is not None:
             must(prior_agent_round is not None and prior_agent_rejected_cam_path is not None and hex_sha(prior_agent_rejected_cam_sha256),"Rejected CAM requires a round, exact receipt path and pin")
             check_pin(prior_agent_rejected_cam_path,prior_agent_rejected_cam_sha256)
+        if any(x is not None for x in (prior_agent_finish_history_stage,prior_agent_finish_history_stage_sha256,prior_agent_finish_history_qa,prior_agent_finish_history_qa_sha256)):
+            must(prior_agent_round==1 and prior_agent_finish_history_stage is not None and prior_agent_finish_history_qa is not None and hex_sha(prior_agent_finish_history_stage_sha256) and hex_sha(prior_agent_finish_history_qa_sha256),"Standalone finish requires explicit audited round 1 and both independent receipt pins")
+            check_pin(prior_agent_finish_history_stage,prior_agent_finish_history_stage_sha256)
+            check_pin(prior_agent_finish_history_qa,prior_agent_finish_history_qa_sha256)
     if dot_requested:
         from dot_flow_runtime import UNTIL_MINUTES
         must(type(dot_full_minutes) is int and dot_full_minutes in UNTIL_MINUTES,"Full-Skill Dot requires explicit authorized duration")
@@ -869,7 +874,9 @@ def execute(index, run_dir, policy_path, original_source=None, *, diagnostic=Fal
                 scope_width.update(prior_agent_candidate=prior_agent_candidate,
                                    prior_agent_manifest_sha256=prior_agent_manifest_sha256,
                                    prior_agent_current_preflight_sha256=preflight["report_sha256"],prior_agent_round=prior_agent_round,
-                                   prior_agent_rejected_cam_path=prior_agent_rejected_cam_path,prior_agent_rejected_cam_sha256=prior_agent_rejected_cam_sha256)
+                                   prior_agent_rejected_cam_path=prior_agent_rejected_cam_path,prior_agent_rejected_cam_sha256=prior_agent_rejected_cam_sha256,
+                                   prior_agent_finish_history_stage=prior_agent_finish_history_stage,prior_agent_finish_history_stage_sha256=prior_agent_finish_history_stage_sha256,
+                                   prior_agent_finish_history_qa=prior_agent_finish_history_qa,prior_agent_finish_history_qa_sha256=prior_agent_finish_history_qa_sha256)
             dot=FullSkillDot(index,original,run_dir,policy_sha,skill_version,dot_full_minutes,data["session_id"],local_guard=local_unchanged,precision_cam_scope_sha256=precision_scope['scope_sha256'],**scope_width)
             data["dot_full_skill"]=dict(workflow_path=dot.manifest,until_minutes=dot_full_minutes,
                                         origin="explicit_full_skill_dot",manufacturing_approval=False)
@@ -1320,6 +1327,10 @@ def main():
     p.add_argument("--prior-agent-round",type=int,help="Explicit completed rejected round with actual route and consumed independent audit")
     p.add_argument("--prior-agent-rejected-cam-path",type=Path,help="Optional independently verified rejected CAM readback receipt")
     p.add_argument("--prior-agent-rejected-cam-sha256",help="Independent pin for the rejected CAM receipt")
+    p.add_argument("--prior-agent-finish-history-stage",type=Path,help="Optional separately verified standalone held finish report")
+    p.add_argument("--prior-agent-finish-history-stage-sha256",help="Independent pin of standalone held finish stage")
+    p.add_argument("--prior-agent-finish-history-qa",type=Path,help="Its independent actual finish diagnostic receipt, not approval")
+    p.add_argument("--prior-agent-finish-history-qa-sha256",help="Independent pin of held finish QA receipt")
     p.add_argument("--diagnostic",action="store_true",help="only collect downstream evidence when safe; never pass/release")
     p.add_argument("--diagnostic-inherited-import-changes",type=Path,
         help="diagnostic ONLY with a separate exact original native project, two fresh native captures; never release")
@@ -1329,7 +1340,9 @@ def main():
                        diagnostic_inherited_import_changes=args.diagnostic_inherited_import_changes,
                        prior_agent_candidate=args.prior_agent_candidate,prior_agent_manifest_sha256=args.prior_agent_manifest_sha256,
                        prior_agent_round=args.prior_agent_round,prior_agent_rejected_cam_path=args.prior_agent_rejected_cam_path,
-                       prior_agent_rejected_cam_sha256=args.prior_agent_rejected_cam_sha256)
+                       prior_agent_rejected_cam_sha256=args.prior_agent_rejected_cam_sha256,
+                       prior_agent_finish_history_stage=args.prior_agent_finish_history_stage,prior_agent_finish_history_stage_sha256=args.prior_agent_finish_history_stage_sha256,
+                       prior_agent_finish_history_qa=args.prior_agent_finish_history_qa,prior_agent_finish_history_qa_sha256=args.prior_agent_finish_history_qa_sha256)
     except Exception as e:
         result=dict(state="blocked",issues=[str(e)],release_ready=False,published=False,error=str(e))
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))

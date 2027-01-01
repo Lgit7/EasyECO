@@ -182,13 +182,122 @@ def diagnostic_cam(path,pin,copper,copper_sha,stage_root,index_name,route_sha,ef
     need(sha(path)==pin and binding(post)==saved,"physical diagnostic changed during read")
     return out
 
-def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,m,last,aq,audit,audid,cam_path,cam_pin):
+def finish_diagnostic(stage_path,stage_pin,qa_path,qa_pin,copper_binding,index_name):
+    """Independent standalone finish; history only, never a consumed workflow stage."""
+    from native_authority import saved_identity
+    from bom import inventory
+    from native import read as native_read
+    stage_path=check_pin(stage_path,stage_pin); qa_path=check_pin(qa_path,qa_pin)
+    q=read(qa_path,db.MAX_REQUEST); st=read(stage_path,16*1024*1024); ev=st["evidence"]
+    root=stage_path.parent/"standalone-finish"
+    ci=regular(root/"input"/index_name); fi=regular(Path(st["candidate_index"]))
+    pk=only([k for k in copper_binding if k.endswith(".epcb2")],"copper PCB")
+    cs=copper_binding[pk]; after=binding(fi); fs=after[pk]
+    cap0=ev["finish_input_capture"]; candidate=ev["finish_candidate"];cap1=candidate["native_capture"]
+    comp=ev["actual_finish_comparison"]
+    need(Path(st["index"])==ci and fi.parent.parent==root and fi!=ci
+         and st["status"]=="needs_review" and st["diagnostic_safe"] is False
+         and binding(ci)==copper_binding==ev["index_binding"]==comp["before_binding"]==cap0["design_files"]
+         and cs==ev["pcb_sha256"]==candidate["input_pcb_sha256"]==cap0["pcb_sha256"]
+         and Path(candidate["candidate_index"])==fi and after=={**copper_binding,pk:fs}==candidate["candidate_binding"]==comp["after_binding"]==cap1["design_files"]
+         and fs==candidate["candidate_pcb_sha256"]==cap1["pcb_sha256"] and fs!=cs
+         and cap0["gerber_sha256"]==comp["before_gerber_sha256"] and cap1["gerber_sha256"]==comp["after_gerber_sha256"]
+         and saved_identity(ci)==saved_identity(fi) and inventory(ci)==inventory(fi) and native_read(ci)["parts"]==native_read(fi)["parts"],
+         "standalone finish is not the same saved copper placement and real diagnostic output")
+    # Verify exact actual capture archives and report bytes within this explicitly
+    # nominated standalone task only. Never scan other workflows or source projects.
+    candidates=[p for p in root.glob("native-evidence-*/capture-receipt.json")]
+    for cap in (cap0,cap1):
+        hits=[p for p in candidates if same(read(p,db.MAX_RESPONSE),cap)]
+        d=only(hits,"standalone native capture").parent
+        for name,key in (("native-gerber.zip","gerber_sha256"),("native-drc.json","drc_sha256"),
+                         ("native-component-pad-map.json","pad_map_sha256"),("native-netlists.json","netlists_sha256")):
+            need(sha(regular(d/name))==cap[key],"standalone raw native capture changed")
+        if cap is cap1:need(d==Path(candidate["artifact_dir"]),"standalone final artifact location differs")
+    verified_status=re.fullmatch("[A-Z_]*VERIFIED_([1-9][0-9]*)_ACTUAL_ADDITIVE_CONTACTS_REVIEW_HOLD_REMAINS",q["status"])
+    verified_count=q["ledger_counts"]["verified_actual_added_copper"]
+    need(verified_status is not None and int(verified_status.group(1))==verified_count==sum(q["teardrops"].values())==len(comp["teardrop_created"])
+         and q["stage_sha"]==stage_pin and q["stage_status"]=="needs_review" and q["diagnostic_safe"] is False
+         and q["manufacturing_approval"] is False and q["native_and_manufacturing_gate_remain"] is True
+         and len(q["raw_drc_readbacks"])==2
+         and all(r["candidate_sha"]==c["pcb_sha256"] and r["archive_sha"]==c["gerber_sha256"]
+                 and r["reopened_binding_matches"] is True for r,c in zip(q["raw_drc_readbacks"],(cap0,cap1)))
+         and q["actual_fixed_silk_unchanged"] is True,"independent finish diagnostic identity/gates differ")
+    take=lambda o,ks:{k:o[k] for k in ks if k in o}
+    label=q["label_diagnostic"]
+    need(sha(stage_path)==stage_pin and sha(qa_path)==qa_pin and binding(ci)==copper_binding and binding(fi)==after,
+         "standalone diagnostic changed while reading")
+    return dict(scope="Independent rejected standalone finish after same copper input; not a consumed Dot stage; not final native/visual/manufacturing approval",
+        stage_sha256=stage_pin,independent_qa_sha256=qa_pin,input_pcb_sha256=cs,finish_pcb_sha256=fs,
+        before_gerber_sha256=cap0["gerber_sha256"],after_gerber_sha256=cap1["gerber_sha256"],
+        teardrop_verified_counts=q["teardrops"],ledger_counts=q["ledger_counts"],actual_silk_moved=q["actual_silk_moved"],
+        actual_silk_overlap_mm2=q["actual_silk_overlap"],label_diagnostic=take(label,("scope","authority_result","preview_window_suspects","ambiguous_mm2","unassigned_mm2")),
+        quality_recommendation=q["quality_recommendation"],remaining_native_and_manufacturing_gate=True)
+
+def progressed_copper(stage,stage_root,index,target,route_bind,route_sha,cu,cu_sha,facts,finish_args):
+    from native import read as native_read
+    from pcb_review import inspect_project
+    from native_authority import saved_identity
+    from bom import inventory
+    from mechanical_locator import locators
+    pk=only([k for k in route_bind if k.endswith(".epcb2")],"route PCB")
+    cp=regular(stage_root/"03-copper"/"CopperCandidate"/index.name); cb=binding(cp); cs=cb[pk]
+    e=cu["evidence"]; n=e["native_empty_net_normalization"]
+    ft,fsha=stage("finish","04-finish","needs_review"); fi=regular(stage_root/"04-finish"/"input"/index.name); fb=binding(fi)
+    need(cu["status"]=="needs_review" and Path(cu["candidate"])==cp and cb==cu["output_binding"]==e["candidate_binding"]
+         and cb=={**route_bind,pk:cs} and cs!=route_sha and cu["input_binding"]==route_bind
+         and saved_identity(cp)==saved_identity(target) and inventory(cp)==inventory(target)
+         and native_read(cp)["parts"]==native_read(target)["parts"] and locators(cp)==locators(target)
+         and Path(ft["candidate"])==fi and fb==ft["input_binding"]==ft["output_binding"]==cb
+         and ft["evidence"]["index_binding"]==cb and ft["evidence"]["pcb_sha256"]==cs,
+         "saved copper and held finish must be the same own routed placement and unchanged non-PCB source")
+    need(n["status"]=="verified_only_empty_net_metadata" and n["source_binding"]==route_bind and n["candidate_binding"]==cb
+         and n["explicit_nc"] is False and n["unknown_design_intent_unchanged"] is True and n["manufacturing_approval"] is False,
+         "native copper identity exception not proven or changed floating intent")
+    ark={}
+    for tag,filename in (("pre","before-copper.zip"),("post","after-copper.zip")):
+        f=regular(stage_root/"03-copper"/filename);h=sha(f);v=e[tag+"_gerber"]
+        need(Path(v["path"])==f and h==v["sha256"]==cu["artifacts"][filename]==n[tag+"_gerber_sha256"],"actual native copper Gerber binding differs")
+        ark[tag]=h
+    need(cu["artifacts"]["CopperCandidate/"+pk]==cs,"saved copper artifact digest differs")
+    audit_c=only([x for x in facts if x["stage"]=="copper"],"audited actual copper")
+    audit_f=only([x for x in facts if x["stage"]=="finish"],"audited held finish")
+    need(audit_c["output_binding"]==audit_f["output_binding"]==cb and
+         all(same(audit_c["evidence"][k],e[k]) for k in ("cam","actual_copper","native_operation","candidate_binding","joint_copper_bank_findings"))
+         and audit_f["evidence"]["pcb_sha256"]==cs and audit_f["evidence"]["index_binding"]==cb,
+         "independent audit did not see actual saved copper and held finish")
+    cam=e["cam"]["after"]; ret=e["pour_return_diagnostic"];take=lambda x,names:{k:x[k] for k in names if k in x}
+    need(ret["pcb_binding"]==cb and ret["cam_sha256"]==ark["post"] and ret["electrical_return_verified"] is False
+         and ret["release_authorized"] is False,"actual return evidence scope changed")
+    history=dict(scope="Actual prior saved copper identity checked and physical CAM measured; needs_review, independently rejected; not final manufacturing evidence",
+        pcb_sha256=cs,copper_report_sha256=cu_sha,finish_report_sha256=fsha,gerber_sha256=ark["post"],identity_evidence=n["status"],
+        totals=take(cam,("probe_pins","logical_probe_pins","via_count","ground_root_count","reference_net","ground_area_mm2","copper_area_mm2","orphan_area_mm2")),
+        shorts_count=len(cam["shorts"]),split_net_count=len(cam["splits"]),
+        reference_projection={k:take(v,("length_mm","opposite_ground_projection_mm","uncovered_mm","near_pth_mm","away_from_pth_mm")) for k,v in cam["reference_projection"].items()},
+        keepout_actual=[take(x,("ref","layer","overlap_mm2","status")) for x in cam["keepout_actual"]],
+        power_regions=[take(x,("net","layer","added_mm2","total_area_mm2","trial_min_neck_mm","neck_connected_lower_bound_mm","status","caveat")) for x in cam["power_regions"]],
+        compact_bank_rejections=[take(x,("kind","refs","nets","message")) for x in e["joint_copper_bank_findings"]],
+        return_status=ret["status"],thermal_status=e["thermal_review"],finish_blockers=ft["issues"],
+        finish_before_legend={k:take(v,("overlap_mm2","minimum_separation_mm","scope")) for k,v in ft["evidence"]["before_legend"].items()})
+    if any(x is not None for x in finish_args):
+        need(all(x is not None for x in finish_args),"standalone finish stage and independent QA require separate exact digest pins")
+        history["independent_standalone_finish"]=finish_diagnostic(*finish_args,cb,index.name)
+    need(binding(cp)==cb and binding(fi)==cb,"historical copper or held finish changed while verifying")
+    return fi,cb,history
+
+def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,m,last,aq,audit,audid,cam_path,cam_pin,finish_args=(None,None,None,None)):
     from native import records,read as native_read
     from pcb_review import inspect_project
     from native_authority import saved_identity
     from bom import inventory
     from mechanical_locator import locators
-    rt,rt_sha=stage("route","02-route","passed"); cu,cu_sha=stage("copper","03-copper","blocked")
+    rt,rt_sha=stage("route","02-route","passed")
+    cstatus=only([r["status"] for r in last["feedback"]["stage_reports"] if r["stage"]=="copper"],"copper status")
+    progressed=cstatus=="needs_review"
+    need(cstatus=="blocked" or (progressed and last["round"]==1),"only explicit first completed saved-copper diagnostic round is currently supported")
+    need(progressed or not any(x is not None for x in finish_args),"standalone finish feedback requires actual held copper and finish")
+    need(not progressed or (cam_path is None and cam_pin is None),"use pinned saved-stage physical CAM for actual held copper")
+    cu,cu_sha=stage("copper","03-copper",cstatus)
     ev=rt["evidence"]; plan=ev["route_plan"]
     expected=dict(revid,layout_binding_sha256=db._digest(layout_binding),
                   route_geometry_sha256=review["route_geometry_sha256"],route_paths_sha256=db._digest(review["route_paths"]))
@@ -214,9 +323,14 @@ def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,
     # No placement change during actual route execution.
     need(same(native_read(board)["parts"],native_read(inspect_project(layout)[2])["parts"]),"routed placement changed")
     ap=aq["payload"]; facts=ap["stages"]
+    if progressed:
+        audit_index,audit_bind,copper_history=progressed_copper(stage,stage_root,index,target,route_bind,route_sha,cu,cu_sha,facts,finish_args)
+        audit_board=inspect_project(audit_index)[2]; audit_sha=audit_bind[pk]
+    else:
+        audit_board=board; audit_bind=route_bind; audit_sha=route_sha
     need(audit["accept"] is False and db._digest(audit)==audid["result_sha256"] and db._digest(dict(result=audit,receipt=audid))==last["feedback"]["audit_result_sha256"]
-         and audit["candidate_pcb_sha256"]==ap["candidate_pcb_sha256"]==route_sha
-         and ap["candidate_binding_sha256"]==db._digest(route_bind)
+         and audit["candidate_pcb_sha256"]==ap["candidate_pcb_sha256"]==audit_sha
+         and ap["candidate_binding_sha256"]==db._digest(audit_bind)
          and db._digest(facts)==ap["stage_evidence_sha256"]==audit["stage_evidence_sha256"],
          "actual independent audit is not a rejected audit of this routing result")
     reports=last["feedback"]["stage_reports"]
@@ -224,9 +338,9 @@ def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,
          [(p["stage"],p["status"],p["report_sha256"]) for p in reports],"audit used different stage reports")
     rr=only([x for x in facts if x["stage"]=="route"],"audited actual route")
     need(rr["output_binding"]==route_bind and same(rr["evidence"]["attempts"],ev["attempts"])
-         and same(rr["evidence"]["route_plan"],plan) and cu["output_binding"] is None and cu["candidate"] is None,
+         and same(rr["evidence"]["route_plan"],plan) and (progressed or (cu["output_binding"] is None and cu["candidate"] is None)),
          "audit did not bind genuine accepted route and rejected copper")
-    physical=[dict(type=t,id=i,body=o) for t,i,o in records(board,"PCB")
+    physical=[dict(type=t,id=i,body=o) for t,i,o in records(audit_board,"PCB")
               if o and t in ("COMPONENT","ATTR","LINE","VIA","POLY","FILL","REGION","POUR","POURED","PAD","ARC")]
     need(same(physical,ap["actual_pcb_records"]) and any(t["type"]=="LINE" and t["body"].get("netName") for t in physical),
          "audit native geometry differs or has no actual saved track")
@@ -239,6 +353,7 @@ def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,
                        for x in ev["joint_route_bank_readback"]["rails"]],
         audit_result_sha256=audid["result_sha256"],audit_findings=audit["findings"],audit_reason=audit["reason"],
         copper_blockers=cu["issues"])
+    if progressed:result["actual_copper_and_held_finish"]=copper_history
     if cam_path is not None or cam_pin is not None:
         need(cam_path is not None and cam_pin is not None,"independent rejected CAM path and pin both required")
         result["independent_rejected_cam"]=diagnostic_cam(cam_path,cam_pin,cu,cu_sha,stage_root,index.name,route_sha,m["scope"]["effective_policy_sha256"])
@@ -246,7 +361,8 @@ def routed_history(stage,stage_root,index,layout,layout_binding,review,rq,revid,
     return result
 
 def load(manifest,pin,index,original,scope,*,current_preflight_path=None,current_preflight_sha256=None,
-         round_number=None,rejected_cam_path=None,rejected_cam_sha256=None):
+         round_number=None,rejected_cam_path=None,rejected_cam_sha256=None,finish_history_stage=None,finish_history_stage_sha256=None,
+         finish_history_qa=None,finish_history_qa_sha256=None):
     """Verify from immutable local native evidence; consume only its selected agent pose."""
     import full_skill_dot as dot
     from bom import inventory
@@ -269,7 +385,8 @@ def load(manifest,pin,index,original,scope,*,current_preflight_path=None,current
          and scope["pipeline_session_id"]!=m["scope"]["pipeline_session_id"],"old session or policy/Skill scope differs")
     last,pair=selected_round(m,round_number,root)
     n=last["round"]; advanced=round_number is not None
-    need(advanced or (rejected_cam_path is None and rejected_cam_sha256 is None),"CAM feedback requires explicit completed round")
+    finish_args=(finish_history_stage,finish_history_stage_sha256,finish_history_qa,finish_history_qa_sha256)
+    need(advanced or (rejected_cam_path is None and rejected_cam_sha256 is None and not any(x is not None for x in finish_args)),"physical feedback requires explicit completed round")
     q,design,planid=receipt(root,m,pair[0]); rq,review,revid=receipt(root,m,pair[1])
     aq,audit,audid=receipt(root,m,pair[2]) if advanced else (None,None,None)
     if "prior_agent_candidate" in q["payload"] or "prior_agent_candidate_sha256" in m["scope"]:
@@ -339,7 +456,7 @@ def load(manifest,pin,index,original,scope,*,current_preflight_path=None,current
     movable={z["ref"] for z in q["payload"]["components"] if z["fixed_pose"] is None}
     positions={r:list(proposal["positions"][r]) for r in sorted(movable)}
     missed=geometry_feedback(cm["power_quality"]["rows"])
-    actual_history=routed_history(stage,stage_root,index,ci,saved,review,rq,revid,m,last,aq,audit,audid,rejected_cam_path,rejected_cam_sha256) if advanced else None
+    actual_history=routed_history(stage,stage_root,index,ci,saved,review,rq,revid,m,last,aq,audit,audid,rejected_cam_path,rejected_cam_sha256,finish_args) if advanced else None
     if actual_history is not None:
         chains=actual_history["actual_routing"]["critical_chains"]
         def identity(v):return (v["net"],frozenset((tuple(v["from"]),tuple(v["to"]))))

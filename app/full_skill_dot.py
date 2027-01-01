@@ -131,7 +131,8 @@ def audit_schema(payload):
 class FullSkillDot:
     def __init__(self,index,original,run_dir,policy_sha,skill_version,minutes,session_id,*,local_guard=None,
                  effective_policy_sha256=None,precision_cam_scope_sha256=None,
-                 inherited_import_changes_diagnostic_sha256=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_current_preflight_sha256=None,prior_agent_round=None,prior_agent_rejected_cam_path=None,prior_agent_rejected_cam_sha256=None):
+                 inherited_import_changes_diagnostic_sha256=None,prior_agent_candidate=None,prior_agent_manifest_sha256=None,prior_agent_current_preflight_sha256=None,prior_agent_round=None,prior_agent_rejected_cam_path=None,prior_agent_rejected_cam_sha256=None,prior_agent_finish_history_stage=None,prior_agent_finish_history_stage_sha256=None,
+                 prior_agent_finish_history_qa=None,prior_agent_finish_history_qa_sha256=None):
         require(type(minutes) is int and minutes in UNTIL_MINUTES,"Explicit full-Dot duration required")
         config=dict(enabled=True,mode="dot",dot_wait=True,
                     dot_dir=str(Path(run_dir)/"dot-tasks"),dot_source=str(original))
@@ -158,7 +159,9 @@ class FullSkillDot:
             self.prior_agent_seed=load(prior_agent_candidate,prior_agent_manifest_sha256,index,original,scope,
                 current_preflight_path=Path(run_dir)/"stages"/"00-preflight"/"stage-result.json",
                 current_preflight_sha256=prior_agent_current_preflight_sha256,round_number=prior_agent_round,
-                rejected_cam_path=prior_agent_rejected_cam_path,rejected_cam_sha256=prior_agent_rejected_cam_sha256)
+                rejected_cam_path=prior_agent_rejected_cam_path,rejected_cam_sha256=prior_agent_rejected_cam_sha256,
+                finish_history_stage=prior_agent_finish_history_stage,finish_history_stage_sha256=prior_agent_finish_history_stage_sha256,
+                finish_history_qa=prior_agent_finish_history_qa,finish_history_qa_sha256=prior_agent_finish_history_qa_sha256)
             scope["prior_agent_candidate_sha256"]=bridge._digest(self.prior_agent_seed)
         self.receipts=[]
         self.layout_plans=[]
@@ -250,7 +253,7 @@ class FullSkillDot:
             payload["prior_agent_candidate"]=seed
             payload["warm_start_objective"]="Use the previous AI-selected placement and measured rejection only as a baseline. Independently propose three material alternatives. Change problematic endpoints or actual surrounding pad/obstacle geometry to create better routing opportunities. Keeping endpoints in place is allowed for an explicit obstacle-routing hypothesis, never accepted as improvement without independent actual layout and routing assessment. Keep fixed features unchanged. Do not replay a response. Meet design budgets, not the relaxed screen."
             if "prior_actual_route_and_rejection" in seed:
-                payload["warm_start_objective"]+=" The prior actual route and independent rejected CAM observations are measurements only; compare nominal budgets and prioritize return coverage, compact banks, and real rejection blockers. Never copy prior track paths, reuse audit status, or treat geometry/identity HOLD as passed."
+                payload["warm_start_objective"]+=" The prior actual route and independent rejected CAM observations are measurements only; compare nominal budgets and prioritize return coverage, compact banks, and real rejection blockers. Never copy prior track paths, reuse audit status, or treat geometry/identity HOLD as passed. When verified standalone finish diagnostics flag text-mask overlap, reserve real readable designator spaces during new placement. Treat preview-window suspect refs as hypotheses rather than literal glyph ownership."
         if self.prior_round is not None:
             payload["previous_rejected_round"]=self.prior_round
         result,receipt=self.request("plan",payload,layout_schema(payload),

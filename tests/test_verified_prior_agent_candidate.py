@@ -175,4 +175,16 @@ class ExplicitCompletedRound(unittest.TestCase):
             f.write_bytes(b'{}')
             with self.assertRaises(ValueError):w.selected_round(m,2,root)
 
+class ProgressedCopperHold(unittest.TestCase):
+    def test_quarantined_later_round_not_used_for_saved_copper(self):
+        last={"round":3,"feedback":{"stage_reports":[{"stage":"copper","status":"needs_review"}]}}
+        def stage(*args):return {},'unused'
+        with self.assertRaisesRegex(ValueError,"only explicit first completed"):
+            w.routed_history(stage,None,None,None,None,None,None,None,None,last,None,None,None,None,None)
+    def test_copper_blocked_has_no_finish_diagnostic(self):
+        last={"round":2,"feedback":{"stage_reports":[{"stage":"copper","status":"blocked"}]}}
+        def stage(*args):return {},'unused'
+        with self.assertRaisesRegex(ValueError,"requires actual held copper"):
+            w.routed_history(stage,None,None,None,None,None,None,None,None,last,None,None,None,None,None,("fake",None,None,None))
+
 if __name__=="__main__":unittest.main()
