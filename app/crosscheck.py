@@ -229,6 +229,11 @@ def audit(index,*,pcb_scope=False):
     if not sch:
         raise ValueError("no schematic designators")
     issues, matched = [], 0
+    mechanical={}
+    if any(p.get("pins")=={} for p in pcb.values()):
+        from mechanical_locator import locators
+        try:mechanical=locators(index)
+        except ValueError:pass # Unknown empty symbols retain the existing hard issue.
     for diagnostic in wire_diagnostics:
         if diagnostic["no_live_wire_evidence"]:
             issues.append(dict(ref="<SCH>",sheet=diagnostic["sheet"],
@@ -240,7 +245,7 @@ def audit(index,*,pcb_scope=False):
             continue
         if not a["footprint"] or a["footprint"] != b["footprint"]:
             issues.append(dict(ref=ref, issue="footprint", schematic=a["footprint"], pcb=b["footprint"]))
-        if not a["pins"]:
+        if not a["pins"] and ref not in mechanical:
             issues.append(dict(ref=ref, issue="no symbol pins"))
         for pin in sorted(a["pins"].keys() | b["pins"].keys()):
             left, right = a["pins"].get(pin), b["pins"].get(pin)
@@ -270,6 +275,7 @@ def audit(index,*,pcb_scope=False):
                              single_part_fallbacks=sum(item["single_part_fallback"] for item in sch.values()),
                              matched_pins=matched, issues=len(issues)))
     if legacy_receipt is not None:result["verified_nonlogical_pad_atoms"]=legacy_receipt
+    if mechanical:result["mechanical_locator_sources"]=mechanical
     return result
 
 

@@ -43,14 +43,14 @@ def _hash(obj):
     return hashlib.sha256(raw).hexdigest()
 
 
-def parse_export(raw):
+def parse_export(raw, *, index=None):
     """Strict official 2.0 export reader; reject ambiguous identities/maps."""
     data=decode(raw) if isinstance(raw,str) else raw
     _require(isinstance(data,dict) and data.get("version")=="2.0.0","unsupported netlist version")
     project=_str(data.get("projectId"),"missing project identity")
     components=data.get("components")
     _require(isinstance(components,dict) and bool(components),"empty components")
-    parts={}
+    parts={};mechanical=None
     for uid,item in components.items():
         _str(uid,"empty UID")
         _require(isinstance(item,dict) and isinstance(item.get("props"),dict),"missing component properties")
@@ -59,13 +59,24 @@ def parse_export(raw):
         _require(ref not in parts and p.get("Unique ID")==uid,"duplicate or mismatched UID/designator")
         footprint=_str(p.get("Footprint"),"missing footprint "+ref)
         pinmap=item.get("pinInfoMap")
-        _require(isinstance(pinmap,dict) and bool(pinmap),"empty pin map "+ref)
+        _require(isinstance(pinmap,dict),"invalid pin map "+ref)
+        if not pinmap:
+            _require(index is not None,"empty pin map "+ref)
+            if mechanical is None:
+                from mechanical_locator import locators
+                mechanical=locators(index)
+            q=mechanical.get(ref)
+            _require(q is not None and q["uid"]==uid and q["footprint"]==footprint,
+                     "unverified empty native mechanical pin map "+ref)
         pins={}
         for pin,row in pinmap.items():
             _str(pin,"empty pin number")
             _require(isinstance(row,dict) and row.get("number")==pin,"mismatched pin number "+ref+"."+pin)
             pins[pin]=_str(row.get("net"),"missing net "+ref+"."+pin,allow_blank=True)
         parts[ref]={"uid":uid,"footprint":footprint,"pins":pins}
+    if mechanical is not None:
+        _require(set(mechanical)<=set(parts) and all(parts[r]["pins"]=={} for r in mechanical),
+                 "native mechanical inventory/pin coverage mismatch")
     return project,parts
 
 
@@ -101,6 +112,10 @@ def saved_identity(index):
     _require(not visual.get("missing_footprints"),"missing actual embedded footprint")
     devices_by_id=devices(board)
     normalized={};fallback={};uids=set()
+    mechanical={}
+    if any(p.get("pins")=={} for p in parts.values()):
+        from mechanical_locator import locators
+        mechanical=locators(idx)
     for ref,part in parts.items():
         ident=ref_to_id[ref];row=attrs[ident];obj=components[ident]
         fields=obj.get("attrs") or {}
@@ -112,7 +127,11 @@ def saved_identity(index):
         _require(uid not in uids,"duplicate saved UID "+uid);uids.add(uid)
         f=part["footprint"]
         f_visual=visual["footprint_bindings"].get(ref)
-        _require(isinstance(part.get("pins"),dict) and bool(part["pins"]),"empty saved pin map "+ref)
+        _require(isinstance(part.get("pins"),dict),"invalid saved pin map "+ref)
+        if not part["pins"]:
+            q=mechanical.get(ref)
+            _require(q is not None and q["uid"]==uid and q["footprint"]==f_visual,
+                     "unverified empty saved mechanical pin map "+ref)
         for p,n in part["pins"].items():
             _str(p,"missing saved pin")
             _str(n,"unresolved saved pad "+ref+"."+p,allow_blank=True)
@@ -181,7 +200,7 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
     empty strings stay empty strings; this is not proof of explicit NC.
     """
     from crosscheck import audit
-    s_id,sch=parse_export(source);p_id,pcb=parse_export(layout)
+    s_id,sch=parse_export(source,index=index);p_id,pcb=parse_export(layout,index=index)
     _require(s_id==p_id,"exports are from different native projects")
     saved,fallback=saved_identity(index)
     _require(sch.keys()==pcb.keys()==saved.keys(),"native SCH/PCB/saved ref coverage mismatch")
@@ -260,6 +279,14 @@ def reconcile(index, source, layout, local=None, *, pcb_scope=True):
     _require(not saved_board.get("unnumbered_pad_atoms") or legacy is not None,
              "legacy nonlogical footprint proof changed during native identity review")
     if legacy is not None:proof["verified_nonlogical_pad_atoms"]=legacy
+    if any(q["pins"]=={} for q in saved.values()):
+        from mechanical_locator import locators
+        mechanical=locators(index)
+        _require(set(mechanical)=={r for r,q in saved.items() if q["pins"]=={}},
+                 "unverified mechanical source identity")
+        if local.get("mechanical_locator_sources") is not None:
+            _require(local["mechanical_locator_sources"]==mechanical,"local mechanical proof differs")
+        proof["mechanical_locator_sources"]=mechanical
     return proof
 
 
@@ -307,6 +334,11 @@ def require_current(index, proof, *, original_source=None):
     legacy=verified_receipt(saved)
     _require((not saved.get("unnumbered_pad_atoms") or legacy is not None)
              and proof.get("verified_nonlogical_pad_atoms")==legacy,"missing or changed legacy nonlogical footprint proof")
+    mechanical={}
+    if any(q.get("pins")=={} for q in saved.get("parts",{}).values()):
+        from mechanical_locator import locators
+        mechanical=locators(index)
+    _require(proof.get("mechanical_locator_sources",{})==mechanical,"missing or changed mechanical source proof")
     if original_source is not None:
         from dot_bridge import project_binding
         _require(proof.get("original_source")==project_binding({"dot_source":str(original_source)},index),"original archive changed")
@@ -325,6 +357,8 @@ def require_pair(base, candidate, baseline_report, candidate_report, *, original
     _require(old["documents"]==new["documents"],"document identities changed")
     _require(old["tool"]==new["tool"],"native tool changed between runs")
     _require(old["mapping_sha256"]==new["mapping_sha256"],"native before/after identity or net mapping changed")
+    _require(old.get("mechanical_locator_sources",{})==new.get("mechanical_locator_sources",{}),
+             "native before/after mechanical source identity/geometry changed")
     _require(old.get("verified_nonlogical_pad_atoms")==new.get("verified_nonlogical_pad_atoms"),
              "native before/after legacy nonlogical records or footprint graphics changed")
     return {"baseline":old,"candidate":new}

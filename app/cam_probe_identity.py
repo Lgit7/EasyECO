@@ -32,7 +32,7 @@ def witness(index,baseline,proof,live_raw=None):
     if live_raw is not None:
         # Only the parent production flow supplies this just-read official export.
         N.require_current(baseline,proof)
-        _,fresh=N.parse_export(live_raw)
+        _,fresh=N.parse_export(live_raw,index=index)
         need(fresh==b,'fresh PCB export differs from the official pair')
     return b,dict(mapping_sha256=proof['mapping_sha256'],official_schematic_export_sha256=proof['schematic_export_sha256'],
         official_pcb_export_sha256=proof['pcb_export_sha256'],actual_pcb_export_sha256=N._hash(live_raw) if live_raw is not None else None,

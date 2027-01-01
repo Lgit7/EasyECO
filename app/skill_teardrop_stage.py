@@ -218,7 +218,10 @@ def compare_official(source,target,pre_raw,post_raw):
                 ref_uid[refs[i]]=value
     if set(ref_uid)!=set(parts):raise ValueError("saved native UID inventory incomplete")
     from native_authority import embedded_vias,parse_export
-    exported=parse_export(pre_raw)[1]
+    exported=parse_export(pre_raw,index=src)[1]
+    if any(q.get("pins")=={} for q in parts.values()):
+        from mechanical_locator import locators
+        if locators(src)!=locators(dst):raise ValueError("mechanical locator identity changed")
     if exported.keys()!=parts.keys():raise ValueError("official component coverage mismatch")
     vias=embedded_vias(src,parts,exported)
     if vias!=embedded_vias(dst,parts,exported):raise ValueError("embedded via mapping changed")

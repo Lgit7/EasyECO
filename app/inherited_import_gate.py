@@ -88,6 +88,13 @@ def verify(original,index,original_report,current_report,original_exports,curren
                 and a['mapping_sha256']==b['mapping_sha256']
                 and a.get('verified_nonlogical_pad_atoms')==b.get('verified_nonlogical_pad_atoms'),
                 "independent actual documents/tool/pin/legacy identity changed")
+        # A privately verified reference may predate the explicit lock on the
+        # independent working locators; no geometry, UID, extent or pin change.
+        if a.get("mechanical_locator_sources") or b.get("mechanical_locator_sources"):
+            ma=a.get("mechanical_locator_sources",{});mb=b.get("mechanical_locator_sources",{})
+            unlabel=lambda m:{r:{k:v for k,v in q.items() if k!="locked"} for r,q in m.items()}
+            require(same(unlabel(ma),unlabel(mb)) and all(q["locked"] is True for q in mb.values()),
+                    "reference/working mechanical identity differs or working locator unlocked")
         # Do not weaken to a comparison of pin counts or selected metadata.
         # Full actual exported component properties and rules must agree between
         # runs, excluding only the temporary native project's own projectId.
