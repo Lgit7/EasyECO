@@ -689,6 +689,18 @@ def cam_capture(index,archive,policy,outline,*,include_nets=False,_probe_identit
         report=dict(parser_sha256=parser_sha,probe_pins=len(seen),components=len(model),plated_holes=len(holes),plated_slots=slot_proof,embedded_vias=sum(map(len,via_atoms.values())),via_count=len(vis["vias"]),ground_pads=sum(v==ground_name for v in known.values()),ground_root_count=len(gnd_roots),
                     shorts=shorts,splits=splits,copper_area_mm2={str(l):g.area for l,g in copper.items()},ground_area_mm2={str(l):g.area for l,g in ground.items()},orphan_area_mm2={str(l):g.area for l,g in orphan.items()},reference_projection=projection)
         if ground_name!="GND":report["reference_net"]=ground_name
+        # Report private physical terminals without marking them logical NC. A
+        # raw manufacturing label never joins nets or excuses a named mismatch.
+        if any(not v for v in known.values()):
+            from shapely import normalize,to_wkb
+            report["unnamed_land_evidence"]={}
+            for name,net in known.items():
+                if net:continue
+                root=find(contacts[name][0])
+                members=sorted(n for n,keys in contacts.items() if find(keys[0])==root)
+                shapes={str(l):sha(to_wkb(normalize(union_all([g for i,g in enumerate(ps) if find((l,i))==root])),byte_order=1))
+                        for l,ps in polygons.items()}
+                report["unnamed_land_evidence"][name]=dict(contacts=members,copper_shape_sha256=shapes)
         report["logical_probe_pins"]=logical_probe_count
         report["multi_physical_pad_bindings"]=multi_proof
         if mechanical_copper:report["fixed_mechanical_copper"]=mechanical_copper
@@ -918,11 +930,17 @@ def _run(index,context,trial=False,subset=None):
   if old_noncopper!=new_noncopper:
    # Narrowly witness native serialization of a single true-NC empty NET row.
    # No rail-trial/keepout/track-edit exception and no user-provided evidence.
-   if trial or removed or new_ids or copper_base!=idx:raise ValueError("non-copper geometry changed")
-   from empty_net_normalization import begin
-   empty_pending=begin(idx,candidate,old_noncopper,new_noncopper,native_operation=result,
-       pre_native=a,post_native=b,pre_gerber=ev["pre_gerber"],post_gerber=ev["post_gerber"],
-       pre_path=baseline_cam,post_path=post_cam,started_ms=began_ms)
+   if context.get("inherited_import_changes_verified") is not None:raise ValueError("non-copper geometry changed")
+   if trial or removed or copper_base!=idx:raise ValueError("non-copper geometry changed")
+   args=dict(native_operation=result,pre_native=a,post_native=b,pre_gerber=ev["pre_gerber"],
+             post_gerber=ev["post_gerber"],pre_path=baseline_cam,post_path=post_cam,started_ms=began_ms)
+   if new_ids:
+    from floating_keepout_serialization import begin
+    empty_pending=begin(idx,candidate,old_noncopper,new_noncopper,context=context,
+                        specs=before["keepout_specs"],ids=new_ids,**args)
+   else:
+    from empty_net_normalization import begin
+    empty_pending=begin(idx,candidate,old_noncopper,new_noncopper,**args)
    ev["native_empty_net_normalization"]=empty_pending.facts
   if any(old[k]!=after.get(k) for k in old if k.startswith("sch/")):raise ValueError("schematic changed")
   try:post,_=region_model(cb)
@@ -988,7 +1006,7 @@ def _run(index,context,trial=False,subset=None):
    else:ev["cam"]=cam_compare(copper_base,candidate,baseline_cam,post_cam,context.get("policy",{}),before["power_proof"],before["resolved_keepouts"],
                                projection_bindings=(pre_projection_binding,post_projection_binding))
   except (OSError,ValueError,KeyError,TypeError,ImportError,RuntimeError) as exc:
-   if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM") from exc
+   if empty_pending is not None:raise ValueError("empty NET normalization requires independent current CAM: "+str(exc)) from exc
    if str(exc).startswith("probe/native named net mismatch: "):
     # Advisory sidecar only. Always retain the original error below.
     try:

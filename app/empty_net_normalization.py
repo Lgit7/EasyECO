@@ -119,6 +119,10 @@ class _Pending:
 def begin(source,candidate,before,after,*,native_operation,pre_native,post_native,pre_gerber,post_gerber,pre_path,post_path,started_ms):
     """Called only after direct live native calls in the copper stage, not from a receipt."""
     facts=static_delta(source,candidate,before,after)
+    return live_witness(source,candidate,facts,native_operation=native_operation,pre_native=pre_native,post_native=post_native,
+                        pre_gerber=pre_gerber,post_gerber=post_gerber,pre_path=pre_path,post_path=post_path,started_ms=started_ms)
+def live_witness(source,candidate,facts,*,native_operation,pre_native,post_native,pre_gerber,post_gerber,pre_path,post_path,started_ms):
+    """Requires a live pair of raw exports; static replay never calls this."""
     need(isinstance(native_operation,dict) and native_operation.get('saved') is True and type(native_operation.get('rebuilt')) is int and native_operation['rebuilt']>0,'no fresh native save/rebuild')
     now=time.time_ns()//1_000_000
     need(type(started_ms) is int and now-900000<=started_ms<=now,'fresh local stage start missing')
@@ -155,4 +159,7 @@ def finish(pending,*,policy,power_proof=(),resolved_keepouts=()):
         ids=f.get('fixed_mechanical_ids',[])
         actual=c.get('fixed_mechanical_copper',{}).get('holes',[])
         need(sorted(h.get('id') for h in actual)==ids,'standalone mechanical hole fresh CAM scope mismatch')
+    if f.get('float_endpoint'):
+        from floating_keepout_serialization import isolated_lands
+        f=dict(f,retained_float_topology=isolated_lands(cam,f))
     return dict(f,status='verified_only_empty_net_metadata',scope='native serialization only; not board acceptance'),cam
