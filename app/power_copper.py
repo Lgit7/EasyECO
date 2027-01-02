@@ -179,15 +179,24 @@ def power_specs(index,policy,outline,keepouts):
         certify_roster(board,vis,native_rows,keepouts)
     except (Unsupported,ValueError) as e:
         for p in base[1]:p['peer_bank_trial']={'reason':str(e),'scope':'not promoted'}
-        return check_emission(base,spacing,str(e))
+        from peer_generation_margin import annotate_unmodified
+        return annotate_unmodified(check_emission(base,spacing,str(e)),spacing,str(e))
     try:
         draft=_power_specs(index,dict(policy,clearance_mil=spacing/MM),outline,keepouts,joint=DRAFT)
     except (ValueError,RuntimeError) as e:
         if stamp!=hashlib.sha256(board.read_bytes()).digest():raise ValueError('routed input changed during joint bank trial')
         for p in base[1]:p['peer_bank_trial']={'reason':'post-route draft rejected: '+str(e),'scope':'no new promotion'}
-        return check_emission(base,spacing,str(e))
+        from peer_generation_margin import annotate_unmodified
+        return annotate_unmodified(check_emission(base,spacing,str(e)),spacing,str(e))
     if stamp!=hashlib.sha256(board.read_bytes()).digest():raise ValueError('routed input changed during joint bank trial')
-    return check_emission(select(base,draft,spacing),spacing,'post-route arbitration')
+    selected=check_emission(select(base,draft,spacing),spacing,'post-route arbitration')
+    from peer_generation_margin import apply_margin,annotate_unmodified
+    from rounded_outline import rounded
+    try:adjusted=apply_margin(selected,spacing,vis,native_rows,outline,policy,keepouts,rounded(native_rows))
+    except (ValueError,KeyError,TypeError,RuntimeError) as e:
+        adjusted=annotate_unmodified(selected,spacing,'optional margin computation declined: '+str(e))
+    if stamp!=hashlib.sha256(board.read_bytes()).digest():raise ValueError('routed input changed during soft peer margin trial')
+    return check_emission(adjusted,spacing,'soft peer margin arbitration; original hard clearance unchanged')
 
 def _power_specs(index,policy,outline,keepouts,*,joint=None):
     """Explicit same-net corridor polygons from real routed centre lines.

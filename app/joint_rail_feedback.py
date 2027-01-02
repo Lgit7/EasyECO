@@ -146,4 +146,15 @@ def copper_findings(proof, plans):
            message="Actual post-route power-bank proposal did not promote a compact region: "+str(decision.get("reason","reason unavailable")),
            metrics=dict(net=row["net"],layer=row["layer"],pins=pins,fallback_strategy=row.get('strategy'),
                         conflict_pairs=decision.get("conflicts",[]),actual_witness_obstacles=decision.get("actual_witness_obstacles"),route_length_mm=row.get("route_length_mm"),scope=SCOPE)))
+    margin=[p.get("peer_generation_margin") for p in proof]
+    if all(margin) and all(q.get("status")=="needs_review_margin" for q in margin):
+        # Soft geometry target is not a changed SAFE rule or a failed native
+        # DRC. Preserve valid legacy copper for review; feedback may improve it.
+        m=margin[0]
+        for q in m.get("insufficient_pairs",[]):
+            refs=sorted({a["ref"] for (n,l),row in rr.items() if n in q["nets"] and l==q["layer"] for a in row["anchors"]})
+            out.append(dict(kind="retryable_geometry",source_stage="copper",nets=q["nets"],refs=refs,
+                message="Hard native peer clearance unchanged; optional robust power-region generation margin is still below target. Keep this valid candidate for review; improve separation without losing anchors or neck.",
+                metrics=dict(**q,soft_target_mm=m["target_mm"],hard_native_guard_mm=m["hard_native_guard_mm"],
+                    scope="unmet design preference, not a native DRC or thermal finding")))
     return out

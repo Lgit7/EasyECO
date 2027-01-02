@@ -990,6 +990,9 @@ def _run(index,context,trial=False,subset=None):
     verify_saved_witness(before['power_proof'],q,p,actual)
    from joint_native_banks import verify_saved_peers
    verify_saved_peers(before['power_proof'],added_pours,geom_commands)
+   from peer_generation_margin import verify_saved as verify_saved_peer_margin
+   margin=verify_saved_peer_margin(before['power_proof'],added_pours,geom_commands)
+   if margin is not None:ev['peer_generation_margin_saved']=margin
    for p in defs:
     if p["id"] in old_pours and p["groups"]!=old_pours[p["id"]]["groups"]:raise ValueError("existing pour polygon changed")
   ev["saved_pours"]=[{k:p[k] for k in ("id","net","layer","keep_island","groups")} for p in defs]

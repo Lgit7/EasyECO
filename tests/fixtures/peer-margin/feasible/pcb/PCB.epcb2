@@ -1,0 +1,33 @@
+{"type": "DOCHEAD", "id": "fp"}||{"docType": "FOOTPRINT", "uuid": "FP"}|
+{"type": "PAD", "id": "p"}||{"layerId": 1, "num": "1", "centerX": 0, "centerY": 0, "defaultPad": {"padType": "RECT", "width": 7.086614173228346, "height": 7.086614173228346}}|
+{"type": "DOCHEAD", "id": "board"}||{"docType": "PCB", "uuid": "CB"}|
+{"type": "RULE", "id": "[\"RULE\",\"SAFE\",\"default\"]"}||{"ruleState": "DEFAULT", "ruleContext": {"unit": "mil", "isForAll": "ALL", "safeSpacing": [{"layerId": 1, "isOpen": true, "columnNames": [], "content": [[6.0], [6.0, 6.0], [6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0]]}]}}|
+{"type": "LAYER", "id": "[\"LAYER\", 1]"}||{"layerId": 1, "layerType": "TOP", "use": true}|
+{"type": "LAYER", "id": "[\"LAYER\", 2]"}||{"layerId": 2, "layerType": "BOTTOM", "use": true}|
+{"type": "POLY", "id": "outline"}||{"layerId": 11, "polyType": "BOARD_OUTLINE", "width": 0.1, "path": [0, 0, "L", 629.9212598425197, 0, 629.9212598425197, 472.4409448818898, 0, 472.4409448818898, 0, 0]}|
+{"type": "COMPONENT", "id": "RA0"}||{"x": 118.11023622047244, "y": 118.11023622047244, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "RA0_D"}||{"key": "Designator", "value": "RA0", "parentId": "RA0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "RA0_F"}||{"key": "Footprint", "value": "FP", "parentId": "RA0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"RA0\", \"1\", \"p\"]"}||{"padNet": "RA"}|
+{"type": "COMPONENT", "id": "RA1"}||{"x": 275.5905511811024, "y": 118.11023622047244, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "RA1_D"}||{"key": "Designator", "value": "RA1", "parentId": "RA1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "RA1_F"}||{"key": "Footprint", "value": "FP", "parentId": "RA1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"RA1\", \"1\", \"p\"]"}||{"padNet": "RA"}|
+{"type": "LINE", "id": "RA_line"}||{"netName": "RA", "layerId": 1, "startX": 118.11023622047244, "startY": 118.11023622047244, "endX": 275.5905511811024, "endY": 118.11023622047244, "width": 5.905511811023622}|
+{"type": "COMPONENT", "id": "RB0"}||{"x": 118.11023622047244, "y": 171.65354330708664, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "RB0_D"}||{"key": "Designator", "value": "RB0", "parentId": "RB0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "RB0_F"}||{"key": "Footprint", "value": "FP", "parentId": "RB0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"RB0\", \"1\", \"p\"]"}||{"padNet": "RB"}|
+{"type": "COMPONENT", "id": "RB1"}||{"x": 275.5905511811024, "y": 171.65354330708664, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "RB1_D"}||{"key": "Designator", "value": "RB1", "parentId": "RB1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "RB1_F"}||{"key": "Footprint", "value": "FP", "parentId": "RB1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"RB1\", \"1\", \"p\"]"}||{"padNet": "RB"}|
+{"type": "LINE", "id": "RB_line"}||{"netName": "RB", "layerId": 1, "startX": 118.11023622047244, "startY": 171.65354330708664, "endX": 275.5905511811024, "endY": 171.65354330708664, "width": 5.905511811023622}|
+{"type": "COMPONENT", "id": "G0"}||{"x": 472.4409448818898, "y": 118.11023622047244, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "G0_D"}||{"key": "Designator", "value": "G0", "parentId": "G0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "G0_F"}||{"key": "Footprint", "value": "FP", "parentId": "G0", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"G0\", \"1\", \"p\"]"}||{"padNet": "PGND"}|
+{"type": "COMPONENT", "id": "G1"}||{"x": 472.4409448818898, "y": 236.2204724409449, "angle": 0, "layerId": 1}|
+{"type": "ATTR", "id": "G1_D"}||{"key": "Designator", "value": "G1", "parentId": "G1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "ATTR", "id": "G1_F"}||{"key": "Footprint", "value": "FP", "parentId": "G1", "layerId": 3, "keyVisible": false, "valueVisible": false}|
+{"type": "PAD_NET", "id": "[\"PAD_NET\", \"G1\", \"1\", \"p\"]"}||{"padNet": "PGND"}|
