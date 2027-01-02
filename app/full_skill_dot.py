@@ -164,8 +164,8 @@ class FullSkillDot:
             scope["inherited_import_changes_diagnostic_sha256"]=inherited_import_changes_diagnostic_sha256
         self.prior_agent_seed=None
         if prior_agent_candidate is not None or prior_agent_manifest_sha256 is not None:
-            from prior_agent_candidate import load
-            self.prior_agent_seed=load(prior_agent_candidate,prior_agent_manifest_sha256,index,original,scope,
+            from prior_agent_candidate import load_isolated
+            self.prior_agent_seed=load_isolated(prior_agent_candidate,prior_agent_manifest_sha256,index,original,scope,
                 current_preflight_path=Path(run_dir)/"stages"/"00-preflight"/"stage-result.json",
                 current_preflight_sha256=prior_agent_current_preflight_sha256,round_number=prior_agent_round,
                 rejected_cam_path=prior_agent_rejected_cam_path,rejected_cam_sha256=prior_agent_rejected_cam_sha256,

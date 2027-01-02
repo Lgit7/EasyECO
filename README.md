@@ -599,3 +599,16 @@ Run `python -B tests/test_single_driver_fanout.py --app app` (22 synthetic tests
 命令行同一入口：`python app/skill_pipeline.py run <native-project.eprj3> <existing-empty-independent-output> --policy <engineering-policy.json> --dot-full-minutes=-1`（工程约束须明确指定 `"route_engine":"specified"`；保持 stdin 控制管道打开，关闭即取消；也可明确授权 30、60、120 分钟）。
 
 三套完整器件位姿由 Dot 规划，原生几何引擎保存并按真实约束选优。独立复核请求绑定选中实际 PCB、全物理焊盘和路径规则，返回所有网络的具体线段拐点和换层，而非算法模式；无授权、回执错误或路径不通都不会静默切到传统路由。真实局部试布后逐阶段铺铜、精修及制造层检查，另一个独立审查请求包含当前同版实际 PCB、阶段证据和已生成的 CAM 图面。返工从未修改的同一来源开始，按可执行真实反馈重规划，重复几何、无进展、工程或证据阻塞、取消或到期停止。Dot 回执只表示建议/审查，不是制造批准；旧默认本地与 API/只读预览流程保持不变。
+
+
+### 隔离历史验证（源码运行环境）
+
+显式传入已结束的本地 Dot 工作流和独立核对的清单 SHA256 时，先由单个 Python 子进程执行原有完整历史验证，成功退出收回子进程内存后，才允许建立新的规划流程。原有历史验收条件不变；超时、子进程错误、输入改变、输出超限或绑定失败均停止，不回退到缓存或主进程验证，不批准任何设计或制造结果。
+
+源码入口：
+
+    python app/skill_pipeline.py run <project.eprj3> <empty-independent-output> --policy <policy.json> --dot-full-minutes=60 --prior-agent-candidate <terminal-workflow.json> --prior-agent-manifest-sha256 <sha256>
+
+仍需满足原有项目和显式授权约束。当前源码入口依赖实际 Python 解释器及完整 app/ 模块；桌面源码通过 local Python CLI 运行。旧版构建脚本和未验证的冻结可执行文件不属于此项支持承诺，冻结运行显式拒绝；未制作新版安装包。 公开源码的现有完整路由适配测试仍需 dsn_rewrite、ses_import、route_accept 等路由模块；本项隔离验证不补齐该依赖或证明完整布线。
+
+离线软件回归：python -B tests/test_bounded_warm_worker.py，使用公开匿名合成的工程和实际子进程，不调用原生 EDA。

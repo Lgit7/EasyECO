@@ -541,3 +541,177 @@ def require_change(seed,plans,payload):
                   any_over_budget_endpoints_moved=sorted(affected & moved.keys()),
                   interpretation="Novel geometry only; not measured loop improvement, clearance or acceptance. Fresh placement, routing and independent review required."))
     return evidence
+
+# One-shot source-runtime verifier. Keep the historical load() above unchanged:
+# the subprocess changes memory lifetime, not which historical facts pass.
+_WORK_REQUEST="easyeco-warm-history-request-v1"
+_WORK_RESULT="easyeco-warm-history-result-v1"
+_WORK_IN_CAP=128*1024
+_WORK_OUT_CAP=4*1024*1024
+_WORK_ERR_CAP=4096
+_WORK_TIMEOUT=120
+_WORK_PINS=(("current_preflight_path","current_preflight_sha256"),
+            ("rejected_cam_path","rejected_cam_sha256"),
+            ("finish_history_stage","finish_history_stage_sha256"),
+            ("finish_history_qa","finish_history_qa_sha256"))
+_WORK_OPTIONS={k for pair in _WORK_PINS for k in pair}|{"round_number"}
+_WORK_HASHES={"manifest_sha256","scope_sha256","stage_result_sha256","previous_project_binding_sha256",
+              "selected_pcb_sha256","old_plan_result_sha256","old_review_result_sha256","previous_context_sha256"}
+_WORK_SEED_REQUIRED=_WORK_HASHES|{"kind","round","previous_job_id","positions_mil","guide_over_budget",
+                               "prior_review_observations","prior_review_status","limitations"}
+_WORK_SEED_OPTIONAL={"prior_actual_route_and_rejection"}
+
+def _worker_json(raw,cap):
+    import json
+    need(type(raw) is bytes and 0<len(raw)<=cap,"worker IPC byte limit")
+    value=json.loads(raw.decode("utf8"),object_pairs_hook=db._pairs,parse_constant=db._no_constant)
+    need(type(value) is dict and db._json_bytes(value)==raw,"worker IPC JSON not canonical")
+    return value
+
+def _worker_witness(req):
+    manifest=check_pin(req["manifest"],req["manifest_sha256"])
+    m=read(manifest,db.MAX_REQUEST)
+    need(m.get("scope_sha256")==req["prior_scope_sha256"],"worker historical scope changed")
+    original,index=regular(req["original"]),regular(req["index"])
+    options=req["options"]
+    need(type(options) is dict and set(options)==_WORK_OPTIONS,"worker options differ")
+    need(options["round_number"] is None or type(options["round_number"]) is int,"worker round invalid")
+    pins={}
+    for path_key,hash_key in _WORK_PINS:
+        p,s=options[path_key],options[hash_key]
+        if p is None and s is None and path_key!="current_preflight_path":
+            continue
+        need(type(p) is str and type(s) is str and re.fullmatch("[0-9a-f]{64}",s),"worker evidence pin invalid")
+        need(sha(regular(p))==s,"worker "+path_key+" changed")
+        pins[path_key]=s
+    return dict(source=db.project_binding({"dot_source":str(original)},index),scope_sha256=db._digest(req["scope"]),
+                manifest_sha256=sha(manifest),evidence=pins,verifier_sha256=sha(Path(__file__).resolve(strict=True)))
+
+def _worker_result(raw,req,pid):
+    row=_worker_json(raw,_WORK_OUT_CAP)
+    need(set(row)=={"protocol","request_sha256","worker_pid","seed_sha256","seed"} and
+         row["protocol"]==_WORK_RESULT and type(row["worker_pid"]) is int and row["worker_pid"]==pid and
+         row["request_sha256"]==db._digest(req),"worker response not bound to this child/request")
+    seed=row["seed"]
+    need(type(seed) is dict and _WORK_SEED_REQUIRED<=seed.keys()<=_WORK_SEED_REQUIRED|_WORK_SEED_OPTIONAL and
+         row["seed_sha256"]==db._digest(seed),"worker seed fields/digest differ")
+    need(all(type(seed[k]) is str and re.fullmatch("[0-9a-f]{64}",seed[k]) for k in _WORK_HASHES)
+         and seed["manifest_sha256"]==req["manifest_sha256"] and seed["scope_sha256"]==req["prior_scope_sha256"]
+         and seed["kind"]=="verified_prior_agent_selected_layout"
+         and type(seed["round"]) is int and seed["round"]>=1 and req["options"]["round_number"] in (None,seed["round"])
+         and type(seed["previous_job_id"]) is str and re.fullmatch("[0-9a-f]{32}",seed["previous_job_id"]),
+         "worker seed identity differs")
+    need(type(seed["positions_mil"]) is dict and all(type(k) is str and bool(k) and type(v) is list and len(v)==3
+        and all(type(x) in (int,float) and math.isfinite(x) for x in v) for k,v in seed["positions_mil"].items())
+        and type(seed["guide_over_budget"]) is list and all(type(v) is dict for v in seed["guide_over_budget"])
+        and type(seed["prior_review_observations"]) is str and type(seed["limitations"]) is str
+        and seed["prior_review_status"] in ("rejected","trial_routed_audit_rejected")
+        and (seed["prior_review_status"]=="trial_routed_audit_rejected")==("prior_actual_route_and_rejection" in seed)
+        and all(type(seed[k]) is dict for k in seed.keys()&_WORK_SEED_OPTIONAL),"worker seed values differ")
+    return seed
+
+def _worker_exchange(proc,request,seconds):
+    """Read at most cap+1 bytes per pipe. One deadline includes writes and reads."""
+    import threading,time
+    deadline=time.monotonic()+seconds
+    errors=[];short_input=[];buffers={}
+    wake=threading.Event()
+    def drain(label,pipe,cap):
+        data=bytearray();buffers[label]=data
+        try:
+            while len(data)<=cap:
+                chunk=pipe.read(min(65536,cap+1-len(data)))
+                if not chunk:break
+                data.extend(chunk)
+                if len(data)>cap:
+                    errors.append(label+" limit exceeded");break
+        except Exception:errors.append(label+" pipe failed")
+        finally:wake.set()
+    def feed():
+        try:
+            pending=memoryview(request)
+            while pending:
+                count=proc.stdin.write(pending)
+                if not count:raise BrokenPipeError("incomplete input")
+                pending=pending[count:]
+        except (OSError,ValueError):short_input.append(True)
+        except Exception:errors.append("input pipe failed")
+        finally:
+            try:proc.stdin.close()
+            except (OSError,ValueError):short_input.append(True)
+            wake.set()
+    threads=[threading.Thread(target=drain,args=("stdout",proc.stdout,_WORK_OUT_CAP),daemon=True),
+             threading.Thread(target=drain,args=("stderr",proc.stderr,_WORK_ERR_CAP),daemon=True),
+             threading.Thread(target=feed,daemon=True)]
+    started=[]
+    try:
+        for t in threads:t.start();started.append(t)
+        while True:
+            need(not errors,"worker "+("; ".join(errors)))
+            need(time.monotonic()<deadline,"worker timed out")
+            if proc.poll() is not None and not any(t.is_alive() for t in started):
+                need(not errors,"worker "+("; ".join(errors)))
+                need(proc.returncode!=0 or not short_input,"worker input incomplete")
+                return bytes(buffers["stdout"]),bytes(buffers["stderr"])
+            wake.wait(max(0,min(.02,deadline-time.monotonic())));wake.clear()
+    finally:
+        # Never terminate any process other than the one returned by this Popen.
+        if proc.poll() is None:
+            try:proc.kill()
+            except OSError:
+                if proc.poll() is None:raise
+        reap_deadline=time.monotonic()+5
+        proc.wait(timeout=max(0,reap_deadline-time.monotonic()))
+        for t in started:t.join(max(0,reap_deadline-time.monotonic()))
+        need(not any(t.is_alive() for t in started),"worker pipes not closed after reap")
+        for channel in (proc.stdin,proc.stdout,proc.stderr):channel.close()
+
+def _worker_main():
+    import os,sys
+    try:
+        need(sys.argv[1:]==["--warm-worker"],"unsupported worker command")
+        req=_worker_json(sys.stdin.buffer.read(_WORK_IN_CAP+1),_WORK_IN_CAP)
+        need(set(req)=={"protocol","nonce","manifest","manifest_sha256","prior_scope_sha256","scope",
+                        "index","original","options","witness"} and req["protocol"]==_WORK_REQUEST
+             and type(req["nonce"]) is str and db.HEX.fullmatch(req["nonce"]) and type(req["scope"]) is dict
+             and _worker_witness(req)==req["witness"],"worker request or evidence changed")
+        seed=load(req["manifest"],req["manifest_sha256"],req["index"],req["original"],req["scope"],**req["options"])
+        need(_worker_witness(req)==req["witness"],"worker evidence changed during validation")
+        raw=db._json_bytes(dict(protocol=_WORK_RESULT,request_sha256=db._digest(req),worker_pid=os.getpid(),
+                                seed_sha256=db._digest(seed),seed=seed))
+        need(len(raw)<=_WORK_OUT_CAP,"worker result byte limit")
+        sys.stdout.buffer.write(raw);sys.stdout.buffer.flush()
+        return 0
+    except Exception as exc:
+        sys.stderr.buffer.write((type(exc).__name__+": "+str(exc)).encode("utf8","replace")[:1024])
+        return 1
+
+def load_isolated(manifest,pin,index,original,scope,**options):
+    """Verify the exact original history in a new source Python process; no cache/fallback."""
+    import os,subprocess,sys,uuid
+    need(set(options)<=_WORK_OPTIONS,"unknown worker option")
+    need(not getattr(sys,"frozen",False),"warm worker needs source Python runtime; frozen executable unsupported")
+    normal={k:options.get(k) for k in _WORK_OPTIONS}
+    for path_key,_ in _WORK_PINS:
+        if normal[path_key] is not None:normal[path_key]=str(Path(normal[path_key]))
+    old=read(check_pin(manifest,pin),db.MAX_REQUEST)
+    req=dict(protocol=_WORK_REQUEST,nonce=uuid.uuid4().hex,manifest=str(Path(manifest)),manifest_sha256=pin,
+             prior_scope_sha256=old["scope_sha256"],index=str(Path(index)),original=str(Path(original)),
+             scope=db._normal(scope),options=normal)
+    req["witness"]=_worker_witness(req);raw=db._json_bytes(req)
+    need(len(raw)<=_WORK_IN_CAP,"worker request byte limit")
+    script=Path(__file__).resolve(strict=True);python=Path(sys.executable)
+    if python.name.lower()=="pythonw.exe":python=python.with_name("python.exe")
+    need(script.suffix==".py" and script.is_file() and python.is_file(),"worker source runtime unavailable")
+    proc=subprocess.Popen([str(python),"-B","-X","utf8",str(script),"--warm-worker"],cwd=script.parent,
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,
+                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    out,err=_worker_exchange(proc,raw,_WORK_TIMEOUT)
+    need(type(proc.pid) is int and proc.pid!=os.getpid() and proc.returncode==0 and not err,
+         "history worker failed: "+err[:1024].decode("utf8","replace"))
+    seed=_worker_result(out,req,proc.pid)
+    need(_worker_witness(req)==req["witness"],"worker evidence changed before adoption")
+    return seed
+
+if __name__=="__main__":
+    raise SystemExit(_worker_main())
