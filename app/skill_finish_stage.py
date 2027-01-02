@@ -115,7 +115,7 @@ def inventory(board,root):
     finally:sys.path.remove(str(root/'scripts'))
 
 
-def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=False):
+def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=False,previous=(),explicit_handoff=None):
     """One bounded real Designator-only pass on separate copy.
 
     Conservative Qt text/body envelopes; optional actual same-revision mask
@@ -196,13 +196,26 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
     for t in v['texts']:
         if (t not in labels or t['id'] in locked) and t.get('layer') in (3,4):fixed[t['layer']].append(text_geom(t))
     original={t['id']:text_geom(t) for t in labels};layout={s:union_all(obstacles[s]) for s in (3,4)}
-    changes={};placed=defaultdict(list);audit=[]
+    changes={};placed=defaultdict(list);audit=[];handoff=None;reserved={}
+    if cam is not None and proof is not None:
+        from finish_reserved_silk import prepare as prepare_slots
+        handoff=prepare_slots(index,cam,proof,previous,explicit_handoff)
+        if handoff is not None:
+            reserved={r:affinity.scale(box(*q),1/.0254,-1/.0254,origin=(0,0)) for r,q in handoff['slots'].items()}
+            for ident,q in handoff['moves'].items():
+                if ident in locked or q['ref'] not in reserved:raise ValueError('reserved label identity changed')
+                changes[ident]=tuple(q['pose']);placed[3].append(reserved[q['ref']])
+
     # Hardest original label intersections first; prioritize proximity and
     # unambiguous reference ownership, not an arbitrary grid alignment.
     labels.sort(key=lambda t:(not original[t['id']].intersects(layout[t['layer']]),-len(t['text']),t['ref']))
-    pending={t['id']:t for t in labels if t['id'] not in locked}
+    pending={t['id']:t for t in labels if t['id'] not in locked and t['id'] not in changes}
     for t in labels:
         pending.pop(t['id'],None)
+        if handoff is not None and t['id'] in handoff['moves']:
+            h=handoff['moves'][t['id']]
+            audit.append(dict(ref=t['ref'],provisional_actual_reservation=True,source=h['source'],overlap_bbox_mil2=0.0,gap_mil=min(h['metrics'][k] for k in ('mask_mm','fixed_mm','peer_mm','board_mm','owner_edge_mm'))/.0254,ownership_ambiguous=False))
+            continue
         side=t['layer'];ref=t['ref'];own=envelopes[ref];a,bx,c,d=own.bounds;orig=original[t['id']];cx=(a+c)/2;cy=(bx+d)/2;others=fixed[side]+placed[side]+[original[k] for k,q in pending.items() if q['layer']==side]
         if t['id'] in locked:
             audit.append(dict(ref=ref,unresolved='locked native designator; independent review required'));continue
@@ -211,6 +224,7 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
         window=own.buffer(480).envelope
         nearby=[q for q in others if q.intersects(window)]
         nearby_parts=[ob for name,ob in envelopes.items() if name!=ref and ob.intersects(window)]
+        peer_reserved=[g for name,g in reserved.items() if name!=ref] if side==3 else []
         local=layout[side].intersection(window)
         safe_bounds=bounds.buffer(-6)
         for angle in tuple(dict.fromkeys([t['angle'],0,90])):
@@ -227,7 +241,7 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
             if angle==t['angle']:centers.append((orig.centroid.x,orig.centroid.y))
             for x1,y1 in centers:
                 dx=x1-shape.centroid.x;dy=y1-shape.centroid.y;g=affinity.translate(shape,dx,dy)
-                if not safe_bounds.covers(g) or not window.buffer(-90).covers(g):continue
+                if not safe_bounds.covers(g) or not window.buffer(-90).covers(g) or any(g.intersects(q) for q in peer_reserved):continue
                 ov=g.intersection(local).area+sum(g.intersection(q).area for q in nearby)
                 nearest=own.distance(g);mis=min((ob.distance(g) for ob in nearby_parts),default=99999)<nearest
                 gap=min([g.distance(local),*(g.distance(q) for q in nearby)]);move=orig.centroid.distance(g.centroid)
@@ -245,7 +259,9 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
         placed[side].append(g);changes[t['id']]=(round(xx,6),round(yy,6),ang)
         audit.append(dict(ref=ref,overlap_bbox_mil2=g.intersection(layout[side]).area,gap_mil=gap,ownership_ambiguous=mis))
     ownership=dict(mode='not_selected',reason='real native capture identity unavailable',ownership_verified=False,release_authorized=False)
-    if cam is not None and proof is not None:
+    if handoff is not None:
+        ownership=dict(mode='not_selected',reason='exclusive native glyph reservation candidates retained for fresh actual verification',ownership_verified=False,release_authorized=False)
+    elif cam is not None and proof is not None:
         from silk_owner_planning import refine
         legacy=changes
         changes,ownership,_=refine(index,cam,proof,changes)
@@ -267,7 +283,7 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
     before=sum(g.intersects(layout[t['layer']]) for t in labels for g in [original[t['id']]])
     if plan_only:
         return dict(changes=changes,audit=audit,hidden_verified_mechanical=sorted(hidden),baseline_envelope_intersections=before,
-                    ownership_planning=ownership,scope='read-only proposal; no board or CAM change, no approval')
+                    ownership_planning=ownership,reservation_handoff=handoff,scope='read-only proposal; no board or CAM change, no approval')
     if not changes:raise ValueError('no safe silk candidates')
     if stage==index.parent or index.parent in stage.parents:raise ValueError('silk stage inside source')
     dest=stage/('silk-candidate-'+uuid.uuid4().hex)/index.name;copy_project(index.parent,dest.parent)
@@ -287,7 +303,7 @@ def optimize_silk(index,board,files,stage,root,cam=None,proof=None,*,plan_only=F
     target.write_bytes(updated)
     # Native parser and full record byte/order difference protect every other object.
     if read(target)!=b or binding(index)!=files:raise ValueError('silk-only electrical scope mismatch')
-    out=dict(candidate_index=str(dest),input_pcb_sha256=sha(board),candidate_pcb_sha256=sha(target),changed_designators=len(changes),baseline_envelope_intersections=before,remaining_envelope_intersections=sum(x.get('overlap_bbox_mil2',1)>0 for x in audit),under6mil_or_unresolved=sum(x.get('gap_mil',0)<6 for x in audit),audit=audit,ownership_planning=ownership,scope='provisional native ATTR geometry only; real CAM re-export and reviewer required')
+    out=dict(candidate_index=str(dest),input_pcb_sha256=sha(board),candidate_pcb_sha256=sha(target),changed_designators=len(changes),baseline_envelope_intersections=before,remaining_envelope_intersections=sum(x.get('overlap_bbox_mil2',1)>0 for x in audit),under6mil_or_unresolved=sum(x.get('gap_mil',0)<6 for x in audit),audit=audit,ownership_planning=ownership,reservation_handoff=handoff,scope='provisional native ATTR geometry only; real CAM re-export and reviewer required')
     return out
 
 def contact_feedback(rows,parts,counts):
@@ -394,7 +410,7 @@ def run(index:Path,context:dict)->dict:
                 evidence['before_legend']=both_side_legend(cam,root)
                 planned,ledger=plan(index,cam,policy,inv,proof)
                 evidence['contact_dispositions']=ledger
-                silk=optimize_silk(index,board,files,stage,root,cam,proof)
+                silk=optimize_silk(index,board,files,stage,root,cam,proof,previous=prior,explicit_handoff=context.get('finish_silk_handoff'))
                 silk['mask_sha256']=sha(cam)
                 evidence['silk_candidate']=silk
                 ownership=silk.get('ownership_planning',{})
@@ -443,6 +459,9 @@ def run(index:Path,context:dict)->dict:
                     else:
                         comparison=verify_delta(index,w,cam,ac,items,policy,proof,receipt,silk_index=silk_index,repour=repour)
                     after=both_side_legend(ac,root)
+                    if silk.get('reservation_handoff') is not None:
+                        from finish_reserved_silk import verify as verify_slots
+                        attempt['actual_reservation_verification']=verify_slots(w,ac,receipt,silk['reservation_handoff'])
                     legend_cutout=milled_legend(wboard,ac,root)
                     if legend_cutout:attempt['actual_milled_legend']=legend_cutout
                     if any(after[k]['overlap_mm2']>evidence['before_legend'][k]['overlap_mm2']+1e-7 for k in after):
@@ -511,6 +530,15 @@ def run(index:Path,context:dict)->dict:
                 if use_precise:
                     candidate['precision_cam']=comparison['precision_captures']['after'];evidence['precision_cam']=candidate['precision_cam']
                 evidence['finish_candidate']=candidate
+                actual_slots=[q['actual_reservation_verification'] for q in evidence['teardrop_attempts']
+                              if q.get('capture')==receipt and 'actual_reservation_verification' in q]
+                if silk.get('reservation_handoff') is not None:
+                    if len(actual_slots)!=1:raise ValueError('missing unique actual reservation verification')
+                    actual_reservation=actual_slots[0];evidence['actual_reservation_verification']=actual_reservation
+                    if actual_reservation['actual_outside_mm2']>1e-8:
+                        issues.append('actual silk ink remains outside physical board: '+str(actual_reservation['actual_outside_mm2']))
+                        fb('retryable_geometry','Reserve a separate owner-clear visible designator slot (never hide or shrink) during layout.',actual_reservation['actual_outside_refs'],(),{'actual_outside_mm2':actual_reservation['actual_outside_mm2']})
+
                 if ledger['counts'].get('unresolved',0):
                     issues.append('unresolved teardrop contacts: '+str(ledger['counts']['unresolved']))
                     rows=[x for x in ledger['contact_ledger'] if x['decision']=='unresolved']
